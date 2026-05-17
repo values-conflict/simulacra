@@ -53,6 +53,26 @@ the next implementor, not become an archaeological record.
 
 ---
 
+## Vocabulary
+
+Consistent terminology throughout this document and the codebase:
+
+- **simulation** — a running simulacra instance and its virtual kernel state. The unit of
+  isolation. Not a synonym for "container."
+- **guest** — any process running inside the simulation, under simulacra's syscall interception.
+  The guest believes it is talking to a real Linux kernel.
+- **supervisor** — the simulacra process itself. Intercepts guest syscalls and services them
+  from userspace.
+- **virtual** — describes state that exists only in simulacra's model and is not reflected on
+  the real host kernel (e.g. virtual UID, virtual path, virtual PID).
+- **host** — the real Linux system the supervisor runs on. Host paths, host PIDs, and host
+  UIDs are real kernel-visible values, as opposed to their virtual counterparts.
+- **container** — an OCI/Docker/runc container. A container is one possible guest workload;
+  it is not a synonym for the simulation itself. Do not use "container" where "guest" or
+  "simulation" is accurate.
+
+---
+
 ## Table of Contents
 
 0. [Foundational Constraints](#foundational-constraints)
@@ -1112,7 +1132,7 @@ Help system:
   Run-specific flag.
 
 --workdir flag:
-  --workdir /path  set the guest's initial working directory (in-container path).
+  --workdir /path  set the guest's initial working directory (in-guest path).
   Aliases: `--chdir` (systemd-nspawn, bubblewrap, GNU env, sudo convention), `-w` (Docker/Podman short form).
   Relative paths resolve relative to the base cwd (reverse-lookup of host `pwd`). Duplicate
   `--workdir` flags are a startup error. See Working directory section in Foundational
@@ -1328,7 +1348,7 @@ docker run --read-only \
 | Virtual PID 1 signal immunity only covers SIGTERM and SIGHUP; all other SIG_DFL=Terminate signals (SIGINT, SIGQUIT, SIGALRM, SIGUSR1, SIGUSR2, SIGPIPE, SIGABRT, and all SIGRTMIN..SIGRTMAX) can kill virtual PID 1 | Real Linux `SIGNAL_UNKILLABLE` immunizes init against ALL signals with SIG_DFL=Terminate; implementing full immunity requires checking signal disposition against SIG_DFL before delivery to virtual PID 1 | P3 deferred: systemd installs handlers for all relevant signals; affects simpler init implementations (tini, s6) receiving unexpected signals |
 | Phase 2 `close_range(CLOEXEC)` on passthrough fds: FD_CLOEXEC is NOT set on the real kernel fd until PTRACE_EVENT_EXEC time (deferred close injection) | Real kernel fd does not have FD_CLOEXEC between the `close_range` call and the next execve; a fork() before execve would let the child inherit these fds, AND the calling process's own exec does not close the real fd until PTRACE_EVENT_EXEC fires — meaning fds that should be CLOEXEC survive into the exec'd binary until the supervisor's injection runs at the ptrace stop. **Additional scope: fork-between-CLOEXEC-and-exec.** If the process forks after calling `close_range(CLOSE_RANGE_CLOEXEC)` but before execve, the forked child also inherits all affected passthrough fds without `FD_CLOEXEC` set. The child's subsequent exec does NOT close them (no deferred CLOEXEC injection runs for a child that execves before the supervisor sees its PTRACE_EVENT_EXEC). This means the forked child's exec'd binary receives all fds that should have been marked CLOEXEC — a more severe leak than the single-process exec path. | P2 Phase 2 known limitation: runc's `close_range(CLOEXEC)`-then-exec isolation is the primary affected case; the deferred injection means fds linger in the new binary image briefly until the PTRACE_EVENT_EXEC stop is processed. The fork-between-CLOEXEC-and-exec path results in permanent fd leakage into the forked child's exec'd binary (no recovery path). |
 | `/sys/fs/cgroup/*/cgroup.procs` reads use root PID namespace translation in Phase 2-5 | In Phase 6+ with nested PID namespaces, `cgroup.procs` reads should translate hostPID → virtualPID relative to the READER's PID namespace, not the root namespace; Phase 2-5 always uses the root namespace (only one exists) | P2 Phase 6+ gap: nested containers reading cgroup.procs see root-namespace PIDs instead of inner-namespace PIDs; add per-reader-namespace translation when Phase 6 nested PID namespaces are implemented |
-| `perf_event_open(pid, ...)` / `kcmp(pid1, pid2, ...)` / `process_madvise(pidfd, ...)` require virtualPID translation and are not in the interception set | P3 deferred: only profilers, CRIU, and user-space OOM killers use these; not needed for container workloads | Add interception when supporting CRIU or perf-based profiling inside guests |
+| `perf_event_open(pid, ...)` / `kcmp(pid1, pid2, ...)` / `process_madvise(pidfd, ...)` require virtualPID translation and are not in the interception set | P3 deferred: only profilers, CRIU, and user-space OOM killers use these; not needed for typical simulation workloads | Add interception when supporting CRIU or perf-based profiling inside guests |
 | `fcntl(F_SETOWN, virtualPID)` / `F_GETOWN` / `F_SETOWN_EX` not intercepted | `F_SETOWN` stores a PID for async SIGIO delivery; virtualPID stored into the kernel would target the wrong host process | P3 deferred: affects daemons using socket-driven SIGIO (rare in containers); do not use signal-driven I/O in guests until Phase 6+ |
 | `/proc/meminfo`, `/proc/loadavg`, `/proc/stat`, `/proc/cpuinfo`, `/sys/devices/system/cpu/cpu*/online`, and `sched_getaffinity()` are not virtualized to container's `cpuset.cpus` (return host values) | Full cgroup-aware CPU virtualization (LXCFS-style) is a substantial feature; `/proc/cpuinfo` and `/sys/cpu` topology expose host CPU count and model to guests. **`sched_getaffinity()` also returns the host-wide CPU affinity mask** — modern Go (runtime.NumCPU uses sched_getaffinity per CL 350849), Java, and containerized K8s components will over-provision goroutines/threads based on host CPU count even when `cpuset.cpus` is restricted. The spec virtualizes `getcpu` (line ~6065) for Phase 6+ cpuset, but `sched_getaffinity` is not similarly handled. | JVM heap auto-sizing, Go runtime goroutine scheduling, OpenMP, and PostgreSQL shared_buffers may over-provision based on host CPU count instead of container's CPU limit; mount an LXCFS-produced overlay or implement these in the VFS handler if needed; for Phase 6+ cpuset virtualization, also virtualize `sched_getaffinity`/`sched_setaffinity` to map to the virtual cpuset | P3 deferred |
 | `migrate_pages`, `move_pages`, `get_mempolicy`, `set_mempolicy` (NUMA syscalls) not intercepted | NUMA pid-argument translation not implemented; calls with non-zero pid return ESRCH or affect wrong process | P3 deferred: NUMA-aware workloads (databases with NUMA pinning) require Phase 6+ |
@@ -1542,8 +1562,8 @@ collection of all virtual kernel state). Goroutines communicate via Go channels 
 rather than IPC — there is no "netlink server process," no "VFS daemon," no separate processes
 of any kind. Everything is in-process goroutines.
 
-This matters for the "no init" constraint of container environments: simulacra IS the init. Every
-guest process is a child of the supervisor. No pre-existing daemons or sockets are needed.
+This matters for the simulation model: simulacra IS the init for every guest process tree.
+Every guest process is a child of the supervisor. No pre-existing daemons or sockets are needed.
 
 ### ptrace threading constraint
 
@@ -2465,7 +2485,7 @@ type Process struct {
     // user space. These fields should ideally be in sharedCreds to be process-wide.
     // As a pragmatic approximation for Phase 3, keep per-thread BUT always propagate
     // capset() changes to all threads in the group (matching libcap behavior, deviating
-    // from raw Linux kernel semantics but correct for container workloads).
+    // from raw Linux kernel semantics but correct for guest workloads).
     // **CRITICAL: `Process.threads` is only populated on the thread group LEADER** (the Process
     // whose hostPID == hostTGID). A non-leader thread calling capset must FIRST look up the
     // leader via `Simulation.Processes[process.hostTGID]`, then iterate `leader.Process.threads`
@@ -14704,13 +14724,13 @@ Specific cases:
   completion function without rewriting it per-tool, which is not feasible.
 - **`simulacra residual upgrade PATHS...`:** complete from filesystem paths (directories
   containing `.simulacra-residual.json`). Same for the `migrate` alias.
-- **In-container path flags** — flags whose value is a destination path inside the VFS.
+- **In-guest path flags** — flags whose value is a destination path inside the VFS.
   Use the same VFS-aware completion as `dst=` (non-overlay: lookup from the relevant `src`;
   overlay: layered merge; whiteout handling best-effort):
-  - `--workdir` / `--chdir` / `-w` — in-container working directory
-  - `--tmpfs PATH` — the PATH argument is the in-container mount destination
+  - `--workdir` / `--chdir` / `-w` — in-guest working directory
+  - `--tmpfs PATH` — the PATH argument is the in-guest mount destination
   - `--mount ...,dst=PATH` — covered separately above under `--mount` CSV completion
-  **Future:** `simulacra run [flags] BINARY` (the binary name) could complete from in-container
+  **Future:** `simulacra run [flags] BINARY` (the binary name) could complete from in-guest
   executables using VFS-aware path lookup instead of host `$PATH`; deferred until VFS
   completion infrastructure is built.
 - **Host path flags** (`--root`, `--overlay`, `--log-output`):
