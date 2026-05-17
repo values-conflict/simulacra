@@ -344,7 +344,16 @@ key=value pairs, standard Docker/OCI convention). These are separate parsing con
 
 --overlay flag:
   Shorthand for `--mount type=bind,src=PATH,dst=/,overlay`. Layers PATH over the entire root.
-  Supports `:ro` and `:rw` suffixes (same semantics as `--root`). See `--mount` for full layer-ordering semantics.
+  Supports `:ro` and `:rw` suffixes: `--overlay /foo:ro` → canonical form `--mount type=bind,src=/foo,dst=/,ro,overlay`;
+  `--overlay /foo:rw` → `--mount type=bind,src=/foo,dst=/,rw,overlay`. `:ro` sets
+  `Mount.ReadOnly = true` regardless of stack position — the same as for any other mount type
+  (see Mount.ReadOnly semantics section). When `:rw` is present but this overlay is NOT the
+  topmost layer, it is accepted with an info-level log (writes go to the upper layer
+  regardless). See `--mount` for full
+  layer-ordering semantics. **Ordering: `--overlay` is position-dependent** (unlike `--root`
+  and `--in-memory`). Multiple `--overlay` flags are ordered left-to-right: the first
+  `--overlay` is the lowest layer, the last is the highest (writable upper, unless
+  `--in-memory` is also present in which case `--in-memory` is always topmost).
 
 --in-memory flag:
   Takes NO positional argument (unlike `--root /path`, `--overlay /path`, `--tmpfs /path`).
@@ -538,21 +547,43 @@ key=value pairs, standard Docker/OCI convention). These are separate parsing con
     `--mount type=bind,src=/a,dst=/,overlay --in-memory` are also identical — `--in-memory`
     is the topmost `dst=/` layer regardless of whether the other layer was specified via
     `--overlay` shorthand or via the equivalent canonical `--mount` expansion.
-    **Why `/a` becomes read-only:** `--overlay` expands to `--mount type=bind,src=/a,dst=/,overlay`
+    **Why `/a` is effectively read-only:** `--overlay` expands to `--mount type=bind,src=/a,dst=/,overlay`
     which by itself is a writable bind overlay. When `--in-memory` is also present, it becomes
     the topmost layer (writable upper); the VFS write path routes writes to the topmost writable
-    layer only, so lower layers are **never written to** — they appear read-only from the guest's
-    perspective because writes are routed away, not because their `Mount.ReadOnly` field is set.
-    **Do NOT set `Mount.ReadOnly = true` on lower overlay layers** — doing so would break their
-    Residual tracking (which still operates correctly even for non-upper layers). The "read-only"
-    effect is purely from VFS write routing, not from struct fields. **`--overlay /a:rw` with `--in-memory`:** explicit `:rw` on
-    `--overlay /a` (which expands to `--mount type=bind,src=/a,dst=/,rw,overlay`) is silently
-    accepted but the `,rw` is superseded by `--in-memory` being topmost. Writes to paths under
+    layer only, so lower layers are **never targeted by writes**. If `/a` was specified with
+    `:ro`, `Mount.ReadOnly = true` is set on it (reflecting user intent), but this has no
+    behavioral effect since writes are routed away by the VFS regardless; it correctly preserves
+    intent so that if `/a` is ever promoted to topmost (e.g., by `umount` of the layer above),
+    EROFS is enforced.
+    **`:ro` on a non-topmost `--overlay`:** `ReadOnly = true` is set on the mount regardless of
+    stack position — the same as for any other mount type. Writes are routed to the upper layer
+    by the VFS; `ReadOnly = true` on a lower layer is a no-op for current write behavior but
+    preserves intent for future stack changes (e.g., `umount` promotion). No info-level log is
+    emitted for `:ro` on a non-topmost layer — this is valid and correct.
+    On the topmost overlay layer, `ReadOnly = true` actively enforces EROFS — no writable upper
+    layer exists to absorb writes, so writes are rejected.
+    **`Mount.ReadOnly` semantics (canonical definition):** `Mount.ReadOnly` always reflects the
+    mount's own explicit `,ro`/`,rw` flag, or the effective default applied by `--read-only`
+    (which changes the default for bind mounts from `rw` to `ro`). This applies uniformly to
+    all mount types and all overlay stack positions — there are no exceptions based on position.
+    `Mount.ReadOnly = true` means EROFS for any write targeting that layer directly; VFS write
+    routing (which routes writes to the topmost writable layer) operates independently of this
+    field. For non-topmost overlay layers, `ReadOnly = true` is a behavioral no-op for current
+    write routing but is correct and required for future-proof layer promotion semantics.
+    **`--overlay /a:rw` with `--in-memory`:** explicit `:rw` on
+    `--overlay /a` (which expands to `--mount type=bind,src=/a,dst=/,rw,overlay`) is accepted
+    (not a startup error) but the `,rw` is superseded by `--in-memory` being topmost; an
+    info-level log is emitted per the General rule below. Writes to paths under
     `/a` go to RAM, not to `/a`. This is NOT an error — `:rw` on a lower layer simply has no
     effect when a writable upper layer exists above it. **General rule (applies beyond
     `--in-memory`):** `:rw` on any `--overlay` that is not the final/topmost layer in the `dst=/`
-    stack is always silently accepted; the `,rw` has no effect. For example, `--overlay /a:rw
-    --overlay /b` (where `/b` is the writable upper) silently accepts `:rw` on `/a` as redundant.
+    stack is accepted (no startup error); the `,rw` has no effect. For example, `--overlay /a:rw
+    --overlay /b` (where `/b` is the writable upper) accepts `:rw` on `/a` as redundant, logging
+    at `info` level per the requirement below.
+    Log at `info` level whenever `:rw` is set on a non-topmost `--overlay`: "overlay `<path>`:
+    `:rw` has no effect — writes go to the upper layer, not to this layer". This is an
+    auto-derived-mode case: the user explicitly requested writable but got a different write
+    destination, so it qualifies for info-level transparency per the log level conventions.
     Specifying `--in-memory` more than once
     is a startup error; `WithInMemory()` called more than once is an error at `NewSimulation`.
     **`--in-memory` + explicit `--mount type=tmpfs,dst=/,overlay`:** `--in-memory` expands to
@@ -2551,7 +2582,9 @@ type Mount struct {
     Target      string       // virtual path where this mount is attached
     Source      string       // host path (for bind mounts, overlay lower, etc.)
     FSType      string       // "overlay", "tmpfs", "proc", "bind", "devtmpfs", etc.
-    ReadOnly    bool
+    ReadOnly    bool         // reflects explicit `,ro`/`:ro` flag or `--read-only` default (see
+                             // Mount.ReadOnly semantics section); uniform across all mount types
+                             // and overlay stack positions — never overridden based on layer position.
     NoSUID      bool         // MS_NOSUID: SUID/SGID bits on files in this mount are ignored during exec
     NoExec      bool         // MS_NOEXEC: executables in this mount cannot be executed
     NoDev       bool         // MS_NODEV: device files in this mount are not interpreted as devices
