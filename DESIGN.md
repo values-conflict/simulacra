@@ -114,7 +114,7 @@ go tool go-licenses check ./...
 # Generate license report for distribution
 go tool go-licenses report ./... > LICENSES.txt
 ```
-Add `go-licenses check` to the Phase 0 CI pipeline alongside `go build` and `go vet`.
+Add `go-licenses check` to the Phase 0 CI pipeline as step 2 (after `fmt`, before `test`) — it is cheap and should fail fast. The Phase 0 CI spec places it as the final step for readability but license checking SHOULD run early to avoid wasting compute on test runs that will fail on license violations.
 Run `go-licenses report` as a `go generate` target to keep `LICENSES.txt` current.
 If a dependency has an unknown or restricted license, it must be replaced before merging.
 
@@ -131,6 +131,43 @@ Exit codes:
   Guest exit code is propagated directly.
   Simulacra-specific errors use 125 (configuration error), 126 (cannot execute),
   127 (not found) — same convention as Docker and shell.
+  Exit code mapping:
+    125: any startup error (invalid flag value, conflicting flags, missing required argument,
+         invalid --log-output path, host kernel too old, license check failure, etc.)
+    126: guest binary found but not executable (EACCES from exec path resolution)
+    127: guest binary not found (ENOENT from exec path resolution). Note: explicit --workdir
+         pointing to a non-existent VFS path is NOT a hard failure — the supervisor logs WARN
+         and uses the path as-is (see Working directory section).
+    1:   supervisor internal crash (T_ptrace goroutine panic after recovery — see T_ptrace
+         section). This is an exception to the general principle of reserving 1 for guests;
+         internal crashes use 1 as a deliberate choice (Go panics exit with 2 by default,
+         not 1; exit code 1 is reserved here for T_ptrace-recovered crashes specifically).
+         **Ambiguity:** if the guest exits with code 1, the caller cannot distinguish this
+         from a supervisor crash. This ambiguity is accepted. Exit code 1 is chosen to keep
+         T_ptrace crashes distinct from watchdog deadlocks (2) at the SUPERVISOR level, even
+         though both remain ambiguous from the CALLER's perspective when a guest could also
+         exit with 1 or 2.
+    2:   watchdog deadlock (the watchdog goroutine detected a T_ptrace processing stall and
+         called syscall.Exit(2)).
+         **Watchdog specification:** a background goroutine started at supervisor startup
+         that monitors T_ptrace goroutine liveness. The T_ptrace goroutine must process at
+         least one ptrace event every N seconds (N=30 recommended (30-second stall timeout)). The watchdog sends a
+         periodic heartbeat request to T_ptrace via an internal channel; T_ptrace must
+         acknowledge within the timeout. If T_ptrace fails to acknowledge (goroutine panic,
+         deadlock, or stuck in a blocking ptrace call), the watchdog calls `syscall.Exit(2)`
+         (NOT os.Exit — cleanup hooks may deadlock). The watchdog runs independently of
+         B_pid goroutines; a slow child does not trigger the watchdog (only T_ptrace stalls
+         do). Implementation: use a `time.NewTicker(30*time.Second)` heartbeat channel with a 30-second acknowledgment timeout per tick (worst-case stall detection = 60s: one 30s tick interval + one 30s ack window; the N=30 threshold refers to the ack window, not total detection time) with
+         a `select` in T_ptrace's event loop acknowledging each tick.
+         **Ambiguity:** if the guest exits with code 2, the caller cannot distinguish this
+         from a watchdog deadlock. This is a known limitation of the exit code design.
+  Note: exit codes 1, 2, 125, 126, 127 are simulator-controlled (supervisor crash, watchdog
+  deadlock, and startup errors respectively). Exit code 0 and any code not listed in this
+  table (3–124, 128+) come from the guest process propagated directly.
+  **Ambiguity for 125/126/127:** if a guest process successfully starts and then exits with
+  code 125, 126, or 127, the caller cannot distinguish this from a simulacra startup error.
+  This is the same ambiguity as for codes 1 and 2, but is less likely in practice (guests
+  that use these codes conventionally are shell-like programs).
 
 Signal handling:
   Proxy every interceptable signal to the guest's virtual PID 1.
@@ -158,6 +195,17 @@ Log output:
     --log-level=warn|info|debug (default: warn). Invalid values: startup error with clear message.
     `--log-level=off` is not a valid value — it errors the same as any other invalid value
     (e.g. `--log-level=verbose`). Use `--log-output=/dev/null` to suppress all log output.
+    **Gap entries bypass `--log-level`:** GapLogger output (unhandled syscalls, unrecognized
+    modules, etc.) is always emitted regardless of `--log-level`. To suppress all output
+    including gaps, use `--log-output=/dev/null`. This is intentional — gaps indicate unexpected
+    behavior that operators must always be able to observe.
+    **`--log-level=error` is intentionally absent** even though the plugin logging wire format
+    includes an `error` severity level. Plugin `error`-level messages are treated as always-
+    visible (they bypass the `--log-level` filter at any setting) because they indicate
+    unexpected plugin failures the operator must always see. There is therefore no useful
+    `--log-level=error` mode — the three-level `warn|info|debug` progression is the
+    intentional user-facing contract. Operators who want minimal output should use
+    `--log-level=warn` (the default), not a hypothetical `error` level.
     --log-output=PATH redirect simulacra's own log output to PATH instead of stderr.
       Special values (exact string match only — no path normalization):
         /dev/null  installs a discard slog.Handler (Enabled() always false); no file opened;
@@ -169,9 +217,10 @@ Log output:
       Only the exact string `/dev/null` (not `//dev/null`, `../../dev/null`, symlinks, etc.)
       is special-cased as described above.
       **Startup failure:** if PATH cannot be opened (permission denied, parent directory
-      missing, etc.), simulacra exits at startup with a clear error message and non-zero exit
-      code — the same behaviour as an invalid --log-level value. Never silently fall back to
-      stderr; a failed --log-output open means the operator's intent cannot be honoured.
+      missing, etc.), simulacra exits at startup with a clear error message and exit code 125
+      (configuration error — same as any startup error; see exit code table). Never silently
+      fall back to stderr; a failed --log-output open means the operator's intent cannot be
+      honoured.
       **Runtime write failure:** if a write to the open log file fails during operation
       (ENOSPC, EIO, network filesystem disconnect, etc.), the slog.Handler must:
       (1) write one diagnostic message directly to os.Stderr — "simulacra: log write failed:
@@ -189,7 +238,7 @@ Log output:
 
   `warn` (default, always visible): something unexpected happened that may affect correctness
   or produce surprising behavior. The user should know about it even without asking for
-  verbosity. Examples: cwd not found in VFS (defaulting to `/`), log write failure switching to discard,
+  verbosity. Examples: implicit cwd not found in VFS (defaulting to `/`), explicit --workdir path not found in VFS (used as-is), log write failure switching to discard,
   unhandled syscall in Phase 1.
 
   `info` (opt-in verbosity): significant operational decisions that affect simulation behavior
@@ -274,7 +323,7 @@ Environment:
   Run-specific flag. Repeatable. Format: `--plugin name=path[,key=value,key=value,...]`.
   Plugin NAME must match `[a-zA-Z][a-zA-Z0-9_-]*` (same pattern as key names). Names are
   used in env var prefixes: a name like `my-plugin` maps to `SIMULACRA_PLUGIN_MY_PLUGIN_*`
-  (hyphens uppercased and converted to underscores). Names are case-insensitive for env var
+  (hyphens converted to underscores, then the whole string uppercased). Names are case-insensitive for env var
   lookup (both `FOO` and `foo` map to `SIMULACRA_PLUGIN_FOO_*`) but the CLI stores the name
   verbatim for error messages and help output.
   Plugins receive configuration via `--plugin name=path,key=value,key=value` or
@@ -295,8 +344,14 @@ Environment:
   error — "duplicate plugin name `foo`: `--plugin foo=...` specified more than once;
   each plugin name must be unique within a single invocation." Specifying the same name
   twice is unambiguously contradictory; there is no correct last-wins interpretation.
+  **Duplicate detection is CASE-SENSITIVE**: `--plugin Foo=p1 --plugin foo=p2` is NOT a
+  duplicate error (different CLI names), even though both map to `SIMULACRA_PLUGIN_FOO_*`
+  env vars. Plugin authors should avoid names that differ only by case to prevent env var
+  collisions that are not caught as duplicate errors.
   The same rule applies to `WithPlugin` in the library API: `NewSimulation` returns an
-  error if the same plugin name is registered more than once.
+  error if the same plugin name is registered more than once: "duplicate plugin name
+  `<name>`: WithPlugin called more than once for the same name; each plugin name must
+  be unique per simulation."
   **Key → env var name mapping:** uppercase the plugin name and key; replace hyphens with
   underscores. Example:
   `--plugin foo=path,max-size=100` → env var `SIMULACRA_PLUGIN_FOO_MAX_SIZE=100`.
@@ -350,7 +405,10 @@ key=value pairs, standard Docker/OCI convention). These are separate parsing con
   `src=/,dst=/` base. Example: `simulacra run --overlay /state bash → base=/, upper=/state` (writes
   go to /state; the implicit / is the read-only lower). Only a non-overlay `dst=/` mount (i.e.,
   `--root PATH` or `--mount type=bind,src=PATH,dst=/` without `,overlay`) suppresses the implicit.
-  If PATH does not exist: startup error. Supports `:ro` and `:rw` suffixes:
+  If PATH does not exist: startup error. **Collision with canonical form:** `--root PATH` +
+  `--mount type=bind,src=OTHER,dst=/` (no overlay) is TWO non-overlay `dst=/` mounts — a
+  startup error per the "exactly one non-overlay mount per dst" rule (see `--mount` section).
+  Supports `:ro` and `:rw` suffixes:
   - `--root /foo:ro` → `--mount type=bind,src=/foo,dst=/,ro`
   - `--root /foo:rw` → `--mount type=bind,src=/foo,dst=/,rw` (overrides `--read-only` default)
   - `--root /foo` (no suffix) → `--mount type=bind,src=/foo,dst=/` (mode follows `--read-only` default)
@@ -378,7 +436,10 @@ key=value pairs, standard Docker/OCI convention). These are separate parsing con
   **position-independent topmost ordering** — `--in-memory` is always the topmost `dst=/` layer
   regardless of argv position. A literal desugar of `--in-memory` into `--mount type=tmpfs,dst=/,overlay`
   would LOSE this invariant (the explicit canonical form is ordered by declaration, not position-independent).
-  Implementation must track a `fromInMemory bool` on the mount entry to distinguish the two forms. The tmpfs is
+  **There is NO canonical `--mount` form that faithfully reproduces `--in-memory` semantics.**
+  Library users must call `WithInMemory()` — there is no `WithMount(...)` call that
+  replicates the position-independent-topmost guarantee. Implementation must track a
+  `fromInMemory bool` on the mount entry to distinguish the two forms. The tmpfs is
   backed by in-process memory (MemBackend) — this IS the implementation of `type=tmpfs` in
   simulacra, since a real kernel tmpfs requires root privileges the supervisor does not have.
   All writes go to in-process memory; nothing persists after the simulation exits.
@@ -398,15 +459,26 @@ key=value pairs, standard Docker/OCI convention). These are separate parsing con
   `dst`/`target`, `ro`, `rw`, `residual`, `overlay`), the supervisor consumes it first — the
   plugin never sees it in `MountOptions.Extra`. Plugin authors must avoid these names. **`residual=` on
   plugin mount types is a startup error** — `residual=` is a supervisor-level option meaningful
-  only for `type=bind`; the error message: "`residual=<value>` is not supported for
-  `type=<plugin-name>`; `residual=` is only valid on `type=bind` mounts (note: `residual=off`
-  is also accepted on `type=tmpfs` as the default/only value, but that does not apply here)."
+  only for `type=bind`; it produces the generic unknown-option error on plugin types.
   **Standard mount options on plugin types:** `,ro` and `,rw` are parsed at the supervisor level
-  and passed to the plugin via `MountOptions.ReadOnly bool`. `,overlay` on a plugin mount type
+  and passed to the plugin via `MountOptions.ReadOnly bool`. **`--read-only` flag effect on
+  plugin mounts:** `--read-only` changes the default access mode for plugin mounts from `rw` to
+  `ro`, the same as for bind mounts. Explicit `,rw` on a specific plugin `--mount` overrides
+  the `--read-only` default for that mount. `,overlay` on a plugin mount type
   means the supervisor applies the same overlay-layer semantics as for bind/tmpfs — the plugin
   mount is stacked as an overlay layer rather than replacing the current content at `dst=`. Plugin
   authors should handle the `ReadOnly` field; the `overlay` flag is handled by the supervisor's
   VFS layer, not by the plugin itself.
+  **Plugin overlay read-fallthrough:** when a plugin mount has `,overlay`, the supervisor
+  implements fallthrough using the same VFS read path as bind/tmpfs overlays. On a VFS read
+  at a path served by the plugin overlay layer, the supervisor calls `plugin.VFSMount.Stat(path)`
+  (or `Lstat`, `ReadDir`, `OpenFile` as appropriate). If the plugin returns `ENOENT` (or the
+  equivalent fs-not-found), the supervisor falls through to the next layer below in the mount
+  stack (longest-prefix-match, next overlay layer, or base). The plugin is NOT responsible for
+  fallthrough — it must only serve what it owns. Whiteouts in plugin layers: if the plugin's
+  VFS implementation supports whiteout semantics (returning a special marker on `Stat`), the
+  supervisor honors those by stopping fallthrough at the whiteout. If the plugin does not
+  implement whiteouts, ENOENT on the plugin always falls through.
   (CSV-style) within a single flag argument. `src`/`dst` are canonical; `source`/`target`
   accepted as aliases for Docker compatibility.
   **Tab completion:** the CSV micro-format supports position-aware shell completion — the
@@ -417,16 +489,30 @@ key=value pairs, standard Docker/OCI convention). These are separate parsing con
 
   `--mount type=bind,src=PATH,dst=PATH[,ro][,rw][,residual=VALUE][,overlay]`
     Valid `residual=` values: `on` (aliases: `true`), `off` (aliases: `false`, `ignore`), `ro`.
-    Reserved (accepted syntactically but startup error today): `recursive`, `ro-recursive`.
-    See residual= values section for exact error messages.
-  `--mount type=tmpfs,dst=PATH[,ro][,rw][,overlay]`  (type=tmpfs: in-process MemBackend; no src=
-  allowed; `,rw` accepted as redundant no-op since tmpfs is always writable by default)
+    Any other value (including `recursive` and `ro-recursive`, which are reserved for future
+    use) produces the generic invalid-value error.
+  `--mount type=tmpfs,dst=PATH[,ro][,rw][,overlay][,size=N][,nr_inodes=N][,mode=OCTAL]`
+  `              [,uid=N][,gid=N][,noatime][,relatime][,strictatime][,noexec][,nosuid]`
+  `              [,nodev][,mpol=POLICY][,huge=VALUE]`
+  (type=tmpfs: in-process MemBackend; no src= allowed; `,rw` accepted as redundant no-op
+  since tmpfs is always writable by default; see "Tmpfs-specific options" below for full
+  semantics of each option. `residual=` is also parsed on type=tmpfs but only to produce
+  a specific error message — only `residual=off` is accepted on tmpfs; any other value
+  produces: "`residual=<value>` is not valid for type=tmpfs; only residual=off is accepted
+  on tmpfs mounts (or omit residual= to use the default residual=off)."
+  **Explicit `residual=off` on type=tmpfs is VALID** (accepted as a redundant no-op,
+  producing no error). A user writing `--mount type=tmpfs,...,residual=off` explicitly is
+  confirming the default and this must not produce an error.)
   **`src=` on `type=tmpfs` is a startup error:** "src= is not valid for type=tmpfs; tmpfs mounts
   have no source path." Silently ignoring `src=` is wrong — it would hide a likely configuration
   error (e.g., a user who mistakenly writes `--mount type=tmpfs,src=/foo,dst=/tmp`).
-  Note: `residual=` is also parsed for type=tmpfs (for correct error messages) even though the
-  canonical syntax above omits it. The parser must accept `residual=<value>` on tmpfs and reject
-  any value other than `residual=off` with the specific tmpfs error message (not "unknown key").
+  **Tmpfs-specific options on `type=bind`:** `size=`, `nr_inodes=`, `mode=`, `uid=`, `gid=`,
+  `noatime`, `relatime`, `strictatime`, `noexec`, `nosuid`, `nodev`, `mpol=`, `huge=` are
+  valid only on `type=tmpfs`. Any of these options on `type=bind` produces the generic
+  unknown-option error.
+  Note: `residual=` is also parsed for type=tmpfs even though the canonical syntax above omits
+  it. The parser must accept `residual=<value>` on tmpfs and reject any value other than
+  `residual=off` with the generic invalid-value error.
 
   `residual=on` is the default **for `type=bind`** (aliases: `true`). Residual is consulted for both
   readable and writable bind mounts — `ro` mounts still reflect recorded metadata. `residual=on`
@@ -448,8 +534,10 @@ key=value pairs, standard Docker/OCI convention). These are separate parsing con
   - **`size=N`:** byte count with optional suffix (all base-2 — IEC preferred: `KiB`, `MiB`,
     `GiB`, `TiB`; kernel short forms `k`/`K`, `m`/`M`, `g`/`G` also accepted; no suffix =
     exact bytes). Normalized to bytes before passing to kernel (avoids ambiguity with missing
-    `t`/`T` suffix). Tier 3 enforces via supervisor byte counter. Tier 2 skipped when `size=`
-    is specified — falls straight to tier 3. **`size=` and mmap (Phase 3+):** mmapped dirty
+    `t`/`T` suffix). **Unrecognized suffix letters are a startup error:** "invalid size= value
+    '`<value>`': unrecognized suffix '`<c>`'; valid suffixes are k/K/m/M/g/G or KiB/MiB/GiB/TiB."
+    This includes `t`/`T` (not a valid kernel short form). Tier 3 enforces via supervisor byte
+    counter. Tier 2 skipped when `size=` is specified AND tier 1 is unavailable — falls straight to tier 3 (tier 1 enforces size= natively via the kernel; tier 2 cannot enforce it). **`size=` and mmap (Phase 3+):** mmapped dirty
     pages accumulate before `msync`/`munmap` — enforcement becomes best-effort in that window;
     known Phase 3 limitation.
   - **`nr_inodes=N`:** max inode count. Same suffix rules as `size=`. Tier 3 enforces via
@@ -478,16 +566,19 @@ key=value pairs, standard Docker/OCI convention). These are separate parsing con
   For tier 1, all options are passed verbatim to the kernel mount options string (with `size=`
   normalized to bytes). The kernel enforces everything natively.
   Future: `residual=recursive` and `residual=ro-recursive` (walk parent directories of `src`
-  to find additional Residual files) are not yet defined — they error as unrecognized values
-  the same as any other invalid `residual=` string.
-  Missing src on type=bind: startup error (not auto-created).
+  to find additional Residual files) are reserved names — treated as unrecognized values today,
+  producing the generic invalid-value error.
+  Missing src on type=bind: startup error (not auto-created): "src= is required for
+  type=bind; a bind mount must specify a source path (e.g., --mount type=bind,src=/host/path,dst=/guest/path)."
   Missing dst: synthesized as a virtual directory in the VFS — simulacra intercepts all VFS
   syscalls, so no real kernel mount target is needed; the path need not exist in any layer.
   **Explicit path syntax:** `src=` and `dst=` values must be `.`, `..`, or start with `/`,
   `./`, or `../`. Bare values (`foo/bar`) and hidden-file names (`.foo`) are startup errors
   (see Working directory section for the full rule and error message). `src=`
   relative paths resolve against the real host `$PWD`; `dst=` relative paths resolve against
-  the virtual working directory (from `--workdir` or the base cwd reverse-lookup).
+  the virtual working directory (from `--workdir` or the base cwd reverse-lookup). Log at
+  `debug` whenever a relative path is resolved — see Working directory section for the logging
+  rule.
 
   **`,overlay` option** — layers this source ON TOP of what already exists at `dst` in the
   VFS, rather than replacing it. Reads prefer this layer; misses fall through to prior layers.
@@ -504,7 +595,15 @@ key=value pairs, standard Docker/OCI convention). These are separate parsing con
   **Multiple mounts at the same `dst` (CLI startup validation):** exactly ONE non-overlay mount
   per `dst` is allowed in the CLI flag set — it is the base layer. All additional mounts at the
   same `dst` MUST have `,overlay`; a second non-overlay mount at the same `dst` is a **startup
-  error** regardless of argv position. **This is a CLI parsing rule, NOT a VFS runtime invariant.**
+  error** regardless of argv position: "duplicate base mount at `<dst>`: only one non-overlay
+  mount is allowed per destination; add `,overlay` to stack an additional layer."
+  **Fully identical duplicate `--mount` flags** (same type, src, dst, and all options) where
+  both have `,overlay` are valid — they produce two redundant overlay layers stacked on top of
+  each other. This is unusual but not an error; the layers are VFS-identical and the duplication
+  is detectable only by reading both entries. **Identity is determined AFTER alias normalization:**
+  `--mount type=bind,src=/foo,dst=/bar,overlay` and `--mount type=bind,source=/foo,target=/bar,overlay`
+  are identical (both normalize to the same canonical form). The duplicate-check must normalize
+  `source`→`src` and `target`→`dst` before comparing. **This is a CLI parsing rule, NOT a VFS runtime invariant.**
   At runtime, guest `mount()` syscalls CAN create stacked entries at the same target (MS_BIND,
   MS_REC, etc.) — the VFS explicitly allows this via Mount.ID ordering (newest wins). An
   implementer must NOT enforce the "exactly one non-overlay" rule at VFS level; doing so would
@@ -553,7 +652,13 @@ key=value pairs, standard Docker/OCI convention). These are separate parsing con
     (before the `dst=/etc` mount was applied) becomes inaccessible once the sub-path mount is
     in place — the `dst=/etc` mount now handles all `/etc` paths via longest-prefix-match, and
     the in-memory layer's `/etc/` content is shadowed. This is the correct longest-prefix-match
-    behavior but should be understood when designing mount ordering.
+    behavior but should be understood when designing mount ordering. **After guest `umount /etc`
+    (guest-created mounts only):** for guest-created `dst=/etc` mounts (`SupervisorOwned=false`),
+    the VFS removes the Mount entry on umount; longest-prefix-match then routes `/etc` via the
+    `dst=/` stack including the in-memory overlay — the previously shadowed content becomes
+    visible again. **Note:** CLI-configured mounts (`--mount type=bind,src=/X,dst=/etc`) are
+    `SupervisorOwned=true` and reject guest `umount /etc` with EPERM; the content-restoration
+    scenario above only applies to guest-created sub-path mounts.
     `--in-memory --overlay /a` and `--overlay /a --in-memory` are identical: `/a` is a
     read-only lower, RAM is the writable upper. **This position-independence extends to the
     canonical `--mount` form:** `--in-memory --mount type=bind,src=/a,dst=/,overlay` and
@@ -612,27 +717,36 @@ key=value pairs, standard Docker/OCI convention). These are separate parsing con
     explicit `--mount type=tmpfs,dst=/,overlay` flags is also valid — all explicit forms stack
     as lowers beneath `--in-memory` in declaration order. NOT a startup error.
     **Cobra implementation note:** cobra boolean flags are idempotent (setting `--in-memory` twice
-    just sets the bool to `true` twice). To detect duplication, use a counter instead of a bool:
-    register `--in-memory` as an integer flag that increments on each occurrence, and produce a
-    startup error if the count exceeds 1. Alternatively, register a custom `Value` implementation
-    that errors on the second `Set()` call.
+    just sets the bool to `true` twice). To detect duplication, use a **custom `Value`
+    implementation** (NOT an integer flag — an integer flag would display `--in-memory int` in
+    help output, confusing users). The custom `Value` type stores a bool internally and returns
+    an error from `Set()` on the second call: `errors.New("WithInMemory called more than once...")`.
+    This appears as `--in-memory` (no type shown) in `--help`, matching user expectations for a
+    boolean-style flag that takes no argument.
 
   **`--tmpfs` shorthand:** `--tmpfs /path` = `--mount type=tmpfs,dst=/path` (replaces, no
   overlay). To layer a writable tmpfs OVER existing content: `--tmpfs /path:overlay` or
   `--mount type=tmpfs,dst=/path,overlay`. These are different: replace vs layer.
 
-  **`--read-only`:** changes the default access mode for bind mounts from `rw` to `ro`.
-  Tmpfs mounts are always `rw` regardless (or `,ro` if explicitly requested). Explicit `,rw`
-  on any specific `--mount` still overrides the default. `--read-only --in-memory` is valid:
-  bind layers are ro by default while `--in-memory` provides a writable ephemeral upper.
+  **`--read-only`:** changes the default access mode for bind mounts AND plugin mounts from
+  `rw` to `ro`. Tmpfs mounts are always `rw` regardless (or `,ro` if explicitly requested).
+  Explicit `,rw` on any specific `--mount` still overrides the default. `--read-only --in-memory`
+  is valid: bind layers are ro by default while `--in-memory` provides a writable ephemeral upper.
   Docker equivalent: `docker run --read-only` (same semantics — makes the entire root read-only with writable sub-mounts as exceptions).
   **`--read-only` without any writable upper** (no `--in-memory`, no explicit `:rw` override)
   is valid — the user is being explicit about wanting a fully read-only simulation where all
   write syscalls return EROFS. This is not a startup error; it is the intended behavior.
 
   **Shorthand `:flags` syntax** — valid suffixes per shorthand:
-  - `--root`: `:ro`, `:rw` — override the default access mode for this mount
-  - `--overlay`: `:ro`, `:rw` — same as `--root`
+  - `--root`: `:ro`, `:rw` — override the default access mode for this mount. **`:overlay` is
+    not a valid suffix for `--root`** (startup error: `:overlay` would be redundant/conflicting
+    since a second overlay mount must be separate from the base).
+  - `--overlay`: `:ro`, `:rw` — same as `--root`. **`:overlay` is not a valid suffix for
+    `--overlay`** (startup error: `:overlay` is already implicit in the shorthand). **Note:**
+    when `:rw` is specified on an
+    `--overlay` that is not the topmost layer (e.g. because `--in-memory` is present), it is
+    silently accepted but has no effect; an `info`-level log is emitted per the `--in-memory`
+    interaction spec.
   - `--tmpfs`: `:overlay` (layer over existing content), `:ro` (read-only tmpfs), `:rw` (accepted, redundant — tmpfs is writable by default)
   - `--in-memory`: no suffix accepted (always a writable tmpfs at dst=/)
   Example: `--root /foo:ro --overlay /bar` (root is ro, overlay is rw by default).
@@ -655,7 +769,12 @@ key=value pairs, standard Docker/OCI convention). These are separate parsing con
 
 --user flag:
   Format: UID:GID (numeric only, e.g. 0:0 or 1000:1000). GID is required.
-  Invalid formats (missing GID, non-numeric, negative values, values exceeding uint32 max): startup error with clear message. (This error set will shrink when username lookup is added.)
+  Invalid formats: startup error with specific messages:
+  - Missing GID (e.g. `--user 1000`): "invalid --user value '1000': GID is required; use UID:GID format (e.g. 1000:1000)."
+  - Non-numeric (e.g. `--user root`): "invalid --user value 'root': username lookup is not yet supported; use numeric UID:GID (e.g. 0:0)."
+  - Negative or non-integer values: "invalid --user value '<input>': UID and GID must be non-negative integers."
+  - Values exceeding uint32 max (4294967295): "invalid --user value '<input>': UID/GID exceeds uint32 maximum (4294967295)."
+  (The non-numeric error will change to "resolved via /etc/passwd" when username lookup is added.)
   Default: 0:0 (virtual root).
   **Supplementary groups:** always empty at simulation start (`sharedCreds.virtualGroups = []`) unless the OCI `config.json` `process.user.additionalGids` field is non-empty, in which case those GIDs are loaded into `virtualGroups` during OCI spec application. No CLI flag for this yet (`--group-add` equivalent is future work). **Library API gap:** there is no `WithSupplementaryGroups(groups []uint32) SimulationOption` — library users cannot set supplementary groups via the Go API. The OCI runtime path (`config.json`) is the only current mechanism; a future `WithSupplementaryGroups` option will be added.
   Future: username form (`--user www-data`). Resolution requires parsing `/etc/passwd` from
@@ -688,7 +807,9 @@ key=value pairs, standard Docker/OCI convention). These are separate parsing con
   log file. Implementation: perform `isatty()` check on the actual open log file descriptor, not
   on os.Stderr. **Exception for `/dev/null`:** `--log-output=/dev/null` installs a discard handler
   with no real file fd — there is no fd to call `isatty()` on. In this case, treat color as `never`
-  (no color). Same applies to any handler path with no open fd.
+  (no color). Same applies to any handler path with no open fd. **`--log-output=-` (stdout):**
+  log output goes to `os.Stdout`; `--color=auto` performs `isatty()` on `os.Stdout.Fd()` (not
+  on `os.Stderr`). If stdout is a TTY, color is enabled; if it is a pipe or file, no color.
 
 --hostname flag:
   Default: delegates to the live host hostname (via the UTSNamespace delegation chain — NOT
@@ -760,12 +881,17 @@ key=value pairs, standard Docker/OCI convention). These are separate parsing con
   **Effect on BPF syscall classification (Phase 2+):** the BPF filter is compiled at
   `NewSimulation` time with `--kernel-version` known. Each entry in the syscall classification
   table (see `--unknown-syscall` flag and the module registry pattern) carries a `Since`
-  (and optional `Until`) kernel version. For any syscall where `Since > kernelVersion &&
-  Since <= hostVersion`, the BPF filter emits `SECCOMP_RET_ERRNO(ENOSYS)` instead of
-  `SCMP_ACT_ALLOW` or `SECCOMP_RET_USER_NOTIF` — the syscall exists on the host but is
-  hidden from the simulated version. Syscalls where `Since > hostVersion` return ENOSYS
-  naturally from the real kernel; no BPF rule is needed. This gives `--kernel-version` real
-  enforcement at the syscall boundary, not just at the `uname()` return value.
+  (and optional `Until`) kernel version. The BPF classification uses both conditions:
+  - **`Since` gating (syscall added after virtual version):** For any syscall where
+    `Since > kernelVersion && Since <= hostVersion`, emit `SECCOMP_RET_ERRNO(ENOSYS)` —
+    the syscall exists on the host but is hidden from the simulated version.
+  - **`Until` gating (syscall removed before virtual version):** For any syscall where
+    `Until != {0,0,0} && Until <= kernelVersion`, also emit `SECCOMP_RET_ERRNO(ENOSYS)` —
+    the syscall was removed before the virtual version, so the simulated kernel cannot have
+    it (symmetrical with Since gating).
+  Syscalls where `Since > hostVersion` return ENOSYS naturally from the real kernel; no BPF
+  rule is needed. This gives `--kernel-version` real enforcement at the syscall boundary, not
+  just at the `uname()` return value.
 
 Invocation:
   simulacra run [flags] [--] command [args...]  (primary form; `--` optional unless the
@@ -777,13 +903,19 @@ Invocation:
                                                  silently ignored in this form) may appear
                                                  before `--`. Run-specific flags (--root,
                                                  --user, --cap-add, etc.) cannot be used in
-                                                 this form — use `simulacra run` instead. NOTE: `--root` appearing before `--`
-                                                 is an error even though `--root` is also
-                                                 registered at root level for OCI compat; the
-                                                                                              root-level `--root` activates ONLY for the
-                                                 `oci-runtime` subcommand tree; for all others
-                                                 (including the `--` shorthand and `run`) it
-                                                 is rejected. Note: `simulacra fuse` registers
+                                                 this form — use `simulacra run` instead.
+                                                 **`--root` before `--` — phase-dependent
+                                                 behavior:** In pre-Phase-7 builds, `--root`
+                                                 is NOT registered at root level, so cobra
+                                                 produces a generic "unknown flag: --root"
+                                                 error. In Phase-7+ builds, `--root` IS
+                                                 registered as a root-level PersistentFlag
+                                                 for OCI compat; the PersistentPreRunE check
+                                                 then rejects it with: "simulacra: --root
+                                                 cannot be used before `--`; use `simulacra
+                                                 run --root ...` instead." The Phase-7+
+                                                 root-level `--root` activates ONLY for the
+                                                 `oci-runtime` subcommand tree. Note: `simulacra fuse` registers
                                                  its own separate LOCAL `--root` flag (for VFS
                                                  semantics), which shadows the root-level one
                                                  within the fuse subcommand — that is a distinct
@@ -806,11 +938,20 @@ Invocation:
     `--root` is NOT a global flag in pre-Phase-7 builds; it is a `run`-only mount shorthand.
     The root-level `PersistentFlag` registration (for OCI `--root <statedir>` compat) is
     Phase 7 work; see the Open Questions and Future Work section for the full design.
-  - Run-specific flags (--tmpfs, --cap-add, --ulimit, etc.): must appear under `run` and
-    before the first non-flag positional argument (the command name). **Exception: `--root`
-    and `--in-memory` are position-independent shorthands** — they may appear anywhere in
-    the run-specific flag list and their argv position does NOT determine their layer role
-    (see Layer ordering section). This is an intentional exception to left-to-right ordering.
+  - **VFS-configuration flags** (--root, --overlay, --in-memory, --tmpfs, --mount,
+    --read-only): accepted under BOTH `simulacra run` AND `simulacra fuse`. When used under
+    `run`, they must appear before the first non-flag positional (same as run-specific flags).
+  - **Run-specific flags** (--cap-add, --cap-drop, --ulimit, --env, --env-unset, --env-clear,
+    --user, --workdir, --time, --time-mode, --kernel-version, --uname-machine, --hostname,
+    --pid, --cgroup-mode, --abstract-sockets, --unknown-syscall, --plugin, --network): must
+    appear under `run` and before the first non-flag positional argument (the command name).
+    **Note on VFS-configuration flags mixed with run-specific flags:** `--root` and `--in-memory`
+    are VFS-configuration flags (registered on both `run` and `fuse`), not run-specific. When
+    used under `simulacra run`, they are position-independent shorthands — their argv position
+    does NOT determine their layer role (see Layer ordering section). This applies to all
+    VFS-configuration flags under `run`: they may appear before or after run-specific flags
+    without changing their mount semantics. **`--network` (Phase 5+):** when defined, `--network` is a
+    run-specific flag; it must appear in this list at the placement rules table.
   - First non-flag positional after `run` starts the command+args boundary. Everything after
     it is passed verbatim to the guest — never parsed as simulacra flags.
     `simulacra run echo --log-level=warn` runs `echo` with argument `--log-level=warn`.
@@ -825,11 +966,12 @@ Invocation:
     mount shorthand — it is not registered at the root command level.
     **`--` shorthand path special case:** the `simulacra [global-flags] -- command` shorthand
     invokes root command `RunE` directly (no named subcommand). Since `runCmd.PersistentPreRunE`
-    does not fire for the root-command path, a separate check is required: in root command's
-    `RunE` (before delegating to `run`), check whether the root-level `--root` was set; if so,
-    reject with the same error message. Alternatively, move the `--root` rejection check to root
-    command's own `PersistentPreRunE` (which fires for ALL cobra invocations including the `--`
-    shorthand) and check that the active command chain is not under `oci-runtime`.
+    does not fire for the root-command path, a separate check is required. **Canonical approach:**
+    add the `--root` rejection check to root command's own `PersistentPreRunE` (which fires for
+    ALL cobra invocations including the `--` shorthand), checking that the active command chain
+    is not under `oci-runtime` before rejecting. This is the authoritative approach — it covers
+    both the `--` shorthand and any future root-command entry points without duplicating the
+    check in `RunE`.
 
 Help system:
   cobra's default help shows only direct subcommands (one level). We override with a custom
@@ -863,23 +1005,44 @@ Help system:
                    any host-backed layer path (bind mount, overlay upper, upgrade-path tmpfs).
                    Atomic (write+fsync+rename). Original preserved until upgrade confirmed.
   FUSE view:       simulacra fuse DEST [flags]
-                   Mounts a read-only FUSE filesystem at DEST exposing the simulation's virtual
-                   VFS. DEST is the only positional argument; cobra flag parsing works
+                   Mounts a FUSE filesystem at DEST exposing the simulation's virtual VFS,
+                   with writability determined by the VFS-configuration flags (same rules as
+                   `simulacra run`; full write op support is Phase N+ implementation work). DEST is the only positional argument; cobra flag parsing works
                    normally for all flags (unlike `simulacra run`, there is no "stop at the
                    first non-flag positional argument" boundary — DEST is consumed as the
                    subcommand's single positional argument and all remaining tokens are flags).
                    Accepted flags: --root, --overlay, --in-memory, --tmpfs, --mount,
                    --read-only (the VFS-configuration flags that define what the FUSE view
-                   exposes), plus all global flags (--log-level, --log-output, --color). Flags
+                   exposes), plus all global flags (--log-level, --log-output, --color).
+                   All flag suffix semantics transfer from `simulacra run` to `simulacra fuse`:
+                   `--root /foo:ro`, `--overlay /bar:rw`, `--tmpfs /tmp:overlay,ro` all work
+                   identically under both subcommands.
+                   **Relative `dst=` path resolution under `simulacra fuse`:** since `--workdir`
+                   is rejected under `fuse`, relative `dst=` paths in `--mount` (e.g.,
+                   `dst=./foo`) are resolved against the SUPERVISOR'S real `$PWD` (the
+                   directory where `simulacra fuse` was invoked), NOT against a virtual working
+                   directory. Use absolute paths in `--mount` flags under `simulacra fuse` to
+                   avoid ambiguity. Relative `src=` paths also resolve against the supervisor
+                   real `$PWD`, consistent with `simulacra run` behavior.
+                   **Layer ordering:** all layer ordering rules from `simulacra run` apply
+                   identically to `simulacra fuse` — position-independence of `--root` and
+                   `--in-memory`, declaration-order priority for `--overlay`, longest-prefix-
+                   match for cross-destination scoping. The resulting VFS seen by FUSE is
+                   identical to what a guest would see under `simulacra run` with the same
+                   VFS-config flags.
                    **Acceptance rule:** accept flags that configure VFS layer structure (what
                    the FUSE view shows); reject flags that configure guest process execution.
                    **Cobra implementation:** ALL accepted VFS-configuration flags (`--root`,
                    `--overlay`, `--in-memory`, `--tmpfs`, `--mount`, `--read-only`) must be
                    registered on the `simulacra fuse` subcommand independently — they cannot be
                    shared only via `simulacra run`. In particular, `--root` must be registered
-                   as a local flag to shadow the root-level OCI PersistentFlag (see OCI flag
-                   collision note); without this, `simulacra fuse --root /path /mnt` would use
-                   the OCI state-directory meaning. Similarly, if `--overlay`, `--in-memory`,
+                   as a local flag on the `fuse` subcommand directly (independent of
+                   `runCmd.Flags()`) — cobra flags do not transfer across sibling subcommands,
+                   so without local registration `simulacra fuse --root /path /mnt` fails with
+                   "unknown flag". From Phase 7 onwards this local registration will additionally
+                   shadow the root-level OCI PersistentFlag (see OCI flag collision note) so
+                   that fuse's `--root` retains mount-shorthand semantics rather than the OCI
+                   state-directory meaning. Similarly, if `--overlay`, `--in-memory`,
                    etc. are only registered under `runCmd.Flags()`, they will produce "unknown
                    flag" errors under `simulacra fuse`.
                    Rejected flags (register all of these on the fuse subcommand for custom
@@ -887,27 +1050,50 @@ Help system:
                    --user, --cap-add, --cap-drop, --ulimit (no guest process limits apply),
                    --env, --env-unset,
                    --env-clear, --time, --time-mode, --pid, --cgroup-mode, --abstract-sockets,
-                   --unknown-syscall, --hostname, --uname-machine, --kernel-version, --workdir,
+                   --unknown-syscall, --hostname, --uname-machine, --kernel-version,
+                   --workdir with aliases --chdir and -w (register ONE flag with all three
+                   names via cobra's `Aliases` mechanism, NOT as three independent flags —
+                   independent registration would break alias semantics where -w and --chdir
+                   share the same storage as --workdir),
+                   --plugin (register this too — see Special case note below for the custom
+                   error message; without registration, cobra produces generic "unknown flag"),
                    --network (TBD — omit from cobra registration until --network is defined;
                    users get cobra's generic "unknown flag" for --network until then).
                    **Special case for `--plugin`:** `--plugin` is rejected (fuse has
                    no guest process execution), but `--mount type=<plugin-name>,...` ALSO
                    implies a plugin — if `--plugin` is rejected, plugin mount types in `--mount`
-                   must also be rejected with: "plugin mount types require `--plugin`; `--plugin`
-                   is not accepted by `simulacra fuse`." Attempting to use any other rejected flag is a startup error
+                   must also be rejected with: "plugin mount types are not supported by
+                   `simulacra fuse`; plugin mounts require a running guest process — use
+                   `simulacra run` for plugin-backed mounts." Attempting to use any other rejected flag is a startup error
                    with a message listing valid flags. The FUSE view is a filesystem projection,
                    not a simulation invocation. **Cobra implementation note:** cobra emits a
                    generic "unknown flag" error for flags that are never registered. To produce
                    the custom "listing valid flags" message, ALL rejected flags must be registered
                    on the `simulacra fuse` subcommand (so cobra doesn't say "unknown flag"), then
                    rejected with the custom message in `fuse`'s `PersistentPreRunE` or `RunE`
-                   after parsing completes. **TBD flags:** `--network` is currently TBD with no
+                   after parsing completes. **Mark all registered-but-rejected flags as hidden**
+                   via `cmd.Flags().MarkHidden("flag-name")` so they do not appear in
+                   `simulacra fuse --help`; users must see only the accepted VFS-configuration
+                   flags. **TBD flags:** `--network` is currently TBD with no
                    defined flag type; omit it from the fuse rejection registration until it is
                    defined (it will produce cobra's generic "unknown flag" error in the interim,
                    which is acceptable until the flag is specified).
                    Error if DEST does not exist or is not an empty directory.
-                   Daemon-mode integration: when a daemon is running, `simulacra fuse` connects
-                   to it for the simulation's current VFS state rather than constructing a new one.
+                   `simulacra fuse` builds a new VFS from the provided flags — with the
+                   writability of each layer determined by those flags exactly as it would be
+                   for `simulacra run` — and exposes a FUSE view of the resulting merged VFS
+                   at DEST. FUSE write operations (create, write, mkdir, unlink, rename, etc.)
+                   follow the same writability rules: `--read-only` → EROFS; writable upper
+                   configured (e.g. `--in-memory`, `--overlay /path`) → writes route to that
+                   upper layer; no writable upper → EROFS for paths on read-only lower layers.
+                   **Implementation note:** full FUSE write op support (open O_WRONLY, write,
+                   create, mkdir, unlink, rename, truncate, setattr) is Phase N+ work; the
+                   initial implementation may expose a read-only subset pending that work, but
+                   the spec does not constrain writability architecturally.
+                   Future: a separate attach mechanism will allow providing a FUSE view of an
+                   already-running simulation's live VFS state; the plugin, VFS, and simulation
+                   interfaces are designed not to preclude this (particularly fd-passing
+                   across mount namespaces), but the attach mechanism itself is unspecified.
 
 --tmpfs flag:
   --tmpfs /path         shorthand for --mount type=tmpfs,dst=/path (replaces; no overlay)
@@ -919,22 +1105,46 @@ Help system:
   The colon separates the path from options; options after the colon are comma-separated and
   map directly to mount option keys: `--tmpfs /path:opt1,opt2` desugars to
   `--mount type=tmpfs,dst=/path,opt1,opt2`. The same applies to `--root` and `--overlay`:
-  `--root /foo:ro` and `--overlay /bar:overlay,ro` follow the same colon+comma syntax.
-  Valid option tokens are the same as the valid keys in the canonical `--mount` form for each
-  type (e.g. `--tmpfs /foo:size=128m,ro` desugars to `--mount type=tmpfs,dst=/foo,size=128m,ro`).
-  Contradictory options (e.g., `:ro,rw`) are a startup error. Colon-separated combined
-  suffixes (e.g., `--tmpfs /path:overlay:ro`) are NOT supported — only the comma form after
-  a single colon is valid. `:overlay` is not a valid option for `--root` or `--overlay` (it
-  would be redundant/conflicting with their defined semantics — startup error).
-  The valid-option table for each shorthand is exhaustive.
+  `--root /foo:ro` and `--overlay /bar:ro` follow the same colon+comma syntax. (Note:
+  `:overlay` is NOT a valid suffix for `--root` or `--overlay` — see the prohibition below.)
+  Valid option tokens follow the valid keys for the shorthand's canonical `--mount` type, with
+  shorthand-specific exclusions; the valid-option table for each shorthand is exhaustive and
+  authoritative (e.g. `--tmpfs /foo:size=128m,ro` desugars to `--mount type=tmpfs,dst=/foo,size=128m,ro`).
+  Contradictory options (e.g., `:ro,rw`) are a startup error regardless of shorthand type.
+  Duplicate options (e.g., `:overlay,overlay` on `--tmpfs`, `:ro,ro` on `--root`) are also
+  a startup error regardless of shorthand type: "duplicate option '<opt>' in suffix; each
+  option may appear at most once per shorthand flag." This applies to all shorthands
+  (`--root`, `--overlay`, `--in-memory`, `--tmpfs`).
+  **Token ordering within the suffix is order-independent:** `:overlay,ro` and `:ro,overlay`
+  on `--tmpfs` are equivalent. The suffix is parsed as a set of comma-separated key(=value)
+  tokens; order has no semantic significance. Contradictory combinations (`:ro,rw`) are still
+  a startup error regardless of order.
+  Colon-separated combined suffixes (e.g., `--tmpfs /path:overlay:ro`) are NOT supported —
+  only the comma form after a single colon is valid. `:overlay` is not a valid option for
+  `--root` or `--overlay` (it would be redundant/conflicting with their defined semantics —
+  startup error). Implementing code must derive valid suffix tokens from the per-shorthand
+  specification (not solely from the canonical `--mount` key set): for `--root` and
+  `--overlay` the valid tokens are `:ro` and `:rw` (the `:flags` suffix table above); for
+  `--tmpfs` the valid tokens are those of `type=tmpfs` (see "Tmpfs-specific options" section)
+  including `size=`, `nr_inodes=`, `mode=`, `uid=`, `gid=`, `noatime`, `relatime`,
+  `strictatime`, `noexec`, `nosuid`, `nodev`, `ro`, `rw`, `overlay`. `--in-memory` accepts
+  no colon-suffix tokens. **Tier-1 constraint applies to suffix tokens:** `mpol=` and `huge=`
+  suffixes on `--tmpfs` (e.g., `--tmpfs /path:mpol=N`) produce the same tier-1 error
+  as `--mount type=tmpfs,...,mpol=N` when tier 1 (real mount with CAP_SYS_ADMIN) is unavailable.
+  **Timing note:** because tier detection is lazy in non-daemon mode (deferred to first tmpfs
+  mount), this error is emitted at MOUNT TIME, not at flag-parse time, even though it is called
+  a "startup error." An implementer should emit it when the tmpfs mount is first attempted
+  and tier 1 is found to be unavailable, not during CLI flag parsing.
+  Completion should offer `mpol=` and `huge=` for `--tmpfs` suffixes but note the tier requirement.
 
 --read-only flag:
   VFS-configuration flag (accepted by both `simulacra run` and `simulacra fuse`). Boolean. Default: false.
-  When true: changes the default access mode for bind mounts from rw to ro. Tmpfs mounts are
-  NOT affected (always rw by default unless explicitly `:ro`). Explicit `,rw` on a specific
-  `--mount` overrides the `--read-only` default for that mount. Compatible with `--in-memory`
-  (bind lowers become ro, in-memory upper remains writable). Using `--read-only` without any
-  writable upper is valid — all writes return EROFS (fully read-only simulation).
+  When true: changes the default access mode for bind mounts AND plugin mounts from rw to ro.
+  Tmpfs mounts are NOT affected (always rw by default unless explicitly `:ro`). Explicit `,rw`
+  on a specific `--mount` overrides the `--read-only` default for that mount. Compatible with
+  `--in-memory` (bind lowers become ro, in-memory upper remains writable). Using `--read-only`
+  without any writable upper is valid — all writes return EROFS (fully read-only simulation).
+  See also: the `--mount` spec for exact plugin mount behavior under `--read-only`.
   API: WithReadOnly()
 
 --cap-add / --cap-drop flags:
@@ -1013,6 +1223,16 @@ Help system:
   The library API uses `math.MaxUint64` for RLIM_INFINITY internally; the CLI parser translates
   `-1` → `math.MaxUint64` before passing to `WithUlimit`.
   Sets initial virtual resource limits (stored in sharedRlimits).
+  **`RLIMIT_RSS` (rss, value 5):** accepted by the CLI and stored in sharedRlimits (virtual
+  tracking only). The Linux kernel silently ignores `RLIMIT_RSS` (since 2.6.0 — it is a
+  no-op in modern kernels). `getrlimit(RLIMIT_RSS)` returns the set value, but no memory
+  enforcement is done by the kernel. Operators using `--ulimit rss=N` for memory limits
+  should use `--ulimit as=N` or cgroup-based memory limits instead.
+  **`RLIMIT_NPROC` (nproc):** MUST NOT be enforced via real `prlimit64` injection. RLIMIT_NPROC
+  is a per-HOST-UID limit, not per-process — injecting it would affect ALL processes running
+  as the same host UID, breaking isolation between concurrent simulacra instances. Accept and
+  store in sharedRlimits for virtual tracking only (so getrlimit returns the correct value),
+  but never call `prlimit64` for RLIMIT_NPROC. See RuntimeCaps notes for more context.
   **`RLIMIT_SIGPENDING` and `RLIMIT_MSGQUEUE`:** accepted by the CLI and stored in sharedRlimits
   (virtual tracking only). They are NOT enforced via real `prlimit64` injection — the real
   kernel ignores cross-process writes to these limits for non-root callers, and enforcement
@@ -1043,14 +1263,18 @@ Help system:
               /proc content is otherwise unvirtualized.
               Equivalent to Docker --pid=host. Useful for debugging tools that need to see
               real host PIDs. Default: virtual PID namespace (always, unless --pid=host).
-              Invalid values (any value other than `host`): startup error with clear message.
+              Invalid values (any value other than `host`): startup error:
+              "invalid --pid value '<value>'; only 'host' is accepted."
               Run-specific flag.
 
 --time flag:
   Sets the virtual REALTIME clock. Full value format and semantics: see the Time Virtualization
   section ("`--time VALUE`" and "`--time-mode`" subsections). Run-specific flag.
   **Invalid values:** startup error with clear message. This includes: empty string, unparseable
-  format, pre-epoch or post-2262 absolute timestamps, values with unrecognized units. The exact
+  format, absolute timestamps before ~year 1678 (below int64 nanoseconds minimum) or after
+  ~year 2262 (above int64 nanoseconds maximum), values with unrecognized units. Note: pre-1970
+  (pre-Unix-epoch) timestamps in the range 1678–1969 ARE valid — the lower bound is ~1678,
+  not 1970. The exact
   error message format follows the pattern from ParseTime: "invalid --time value `<input>`: <reason>".
 
 --time-mode flag:
@@ -1097,9 +1321,10 @@ Help system:
     the frozen value (Phase 3 deliverable). **At startup: set `RootTimeNS.clockOwned=true`,
     initialize `RootTimeNS.virtualEpoch` to the current wall-clock time, AND capture
     `RootTimeNS.monotonicAnchor = CLOCK_MONOTONIC_now` (same requirement as `paused`).**
-    `settimeofday()` under `--time-mode stopped` also returns EPERM (not just `clock_settime()`):
-    both syscalls attempt to change the clock, and both are blocked in stopped mode. The difference
-    from `paused` is only in clock-settime-family handling (EPERM vs Mode 2 transition).
+    `settimeofday()` and `adjtimex()` write operations under `--time-mode stopped` also return
+    EPERM (not just `clock_settime()`): all syscalls that attempt to change the clock are blocked
+    in stopped mode. The difference from `paused` is only in clock-settime-family handling
+    (EPERM vs Mode 2 transition).
   Full semantics: see Time Virtualization section. Run-specific flag. Invalid values: startup
   error with clear message. **CLI implementation — tracking explicit vs. default:** the CLI flag
   binding MUST use `cmd.Flags().Changed("time-mode")` to detect whether the operator explicitly
@@ -1133,7 +1358,9 @@ Help system:
   Default: inherit the supervisor's environment.
   **Duplicate keys: last value wins.** `--env FOO=bar --env FOO=baz` → `FOO=baz`.
   This is the universal rule for all key=value flags (`--env`, `--plugin`, etc.); no flag
-  deviates from last-wins without an explicit note. Run-specific flag.
+  deviates from last-wins without an explicit note. **Exception: `--mount`** deviates for
+  non-overlay mounts at the same `dst=` — those are startup errors, not last-wins (see
+  the `--mount` section "Multiple mounts at the same dst"). Run-specific flag.
   **Future:** `--env-raw KEY=VAL` will append to the environ list without deduplication, for
   cases where truly duplicate or order-sensitive environ entries are needed (unusual; semantics
   are program-defined per POSIX). Not yet implemented.
@@ -1148,8 +1375,9 @@ Help system:
   - `--env-unset FOO --env FOO` (bare) → FOO is re-added from supervisor's environment
     (bare `--env FOO` comes after `--env-unset FOO` in argv order and last-wins applies;
     the bare form passes through FOO from the supervisor's env at that point in processing)
-  KEY must not contain `=`; a startup error if it does (suggest `--env-unset` takes the key
-  name only, not a key=value pair). Run-specific flag. API: `WithEnvUnset(key string)`.
+  KEY must not contain `=`; a startup error if it does: "invalid --env-unset value '<value>':
+  KEY must not contain '='; did you mean `--env-unset KEY` (without a value)?". Run-specific
+  flag. API: `WithEnvUnset(key string)`.
 
 --env-clear flag:
   Start the guest from an empty environment instead of inheriting the supervisor's env.
@@ -1203,7 +1431,11 @@ Help system:
   - isolate         mangle names per-Simulation (no logging; use isolate+log for visibility)
   - isolate+log     mangle + log (DEFAULT — prevents cross-Simulation leakage while maintaining
                     visibility; D-Bus, PulseAudio, and X11 work correctly under this mode)
-  - deny            return EACCES for all abstract socket operations
+  - deny            return EACCES for all abstract socket operations (no logging)
+  - deny+log        return EACCES + log the attempt (6 valid values total; completion must offer all 6)
+  **Combinator ordering is canonical:** `isolate+log` and `deny+log` are the only valid forms;
+  reversed forms (`log+isolate`, `log+deny`) are invalid and produce a startup error. The
+  first component is the primary action; `+log` appends logging. Case-sensitive; no spaces.
   Invalid values: startup error with clear message. Run-specific flag.
 
 --unknown-syscall flag:
@@ -1213,6 +1445,8 @@ Help system:
   - enosys+log       log the syscall number and return ENOSYS (auditing without side effects)
   - enosys           return ENOSYS without logging
   - passthrough      pass through silently (no log)
+  **Combinator ordering is canonical:** `passthrough+log` and `enosys+log` are the only valid
+  combined forms; reversed forms (`log+passthrough`, `log+enosys`) are invalid startup errors.
   Invalid values: startup error with clear message. Run-specific flag.
   **Phase 2+ implementation — BPF catch-all:** the Phase 2 BPF filter classifies every known
   Linux syscall as either `SECCOMP_RET_USER_NOTIF` (intercepted) or `SCMP_ACT_ALLOW`
@@ -1231,6 +1465,8 @@ Help system:
   Log at `debug` level a BPF filter compile summary: total entries, count per action
   (USER_NOTIF / ALLOW / ENOSYS-version-gated / ENOSYS-removed). Useful for verifying the
   filter matches expectations, especially when debugging `--kernel-version` gating behavior.
+  **This is an ordinary debug-level log, NOT a gap entry** — it is subject to `--log-level`
+  filtering and is suppressed at `--log-level=warn` or `--log-level=info`.
   **Each classification entry also carries `Since` / `Until` kernel versions** (same pattern
   as the module registry — see `Since:` / `Until:` on `ModuleImpl`). These drive the
   `--kernel-version` BPF gating: syscalls introduced after the virtual version get
@@ -1313,6 +1549,12 @@ Syscall injection mechanism (for setrlimit, clock adjustments, etc.):
   pendingRlimit queue (the queue is a legacy Phase 1 PTRACE_SYSCALL injection fallback only;
   both Phase 1 and Phase 2 use direct Prlimit calls per the prlimit64 handler section —
   UID equality makes direct Prlimit valid in Phase 1 as well).**
+  **CRITICAL EXCLUSION — RLIMIT_NPROC (resource == 6):** MUST NOT be injected via `unix.Prlimit`.
+  RLIMIT_NPROC is a per-HOST-UID limit, not per-process; calling `prlimit64(hostPID, RLIMIT_NPROC, ...)`
+  would affect ALL processes sharing the same host UID across ALL concurrent simulacra instances,
+  breaking cross-container isolation. For RLIMIT_NPROC: store in `sharedRlimits` for virtual
+  tracking only (so guest `getrlimit(RLIMIT_NPROC)` returns the correct value), but skip
+  the `unix.Prlimit` call entirely. This applies to BOTH Phase 1 and Phase 2.
 
 Cgroup <pid>:
   In all cgroup paths (e.g. /sys/fs/cgroup/simulacra-<pid>/), <pid> is the
@@ -1327,18 +1569,23 @@ Plugin logging wire format:
   4-byte big-endian uint32 length, followed by that many bytes of JSON.
   JSON schema: {"type":"log","level":"warn","msg":"...","fields":{"key":"value",...}}
   Valid levels: "debug", "info", "warn", "error". Unknown levels treated as "info".
-  **`--log-level` applies to plugin log messages:** the supervisor applies the same
-  `--log-level` filter to messages received from plugins as to its own internal log messages.
-  `--log-level=warn` suppresses plugin `debug` and `info` messages; `error`-level plugin
-  messages pass through at all log-level settings (error > warn > info > debug).
+  **`--log-level` applies to plugin log messages:** the supervisor applies `--log-level`
+  filtering to plugin `debug`, `info`, and `warn` messages — the same filter as for its own
+  internal messages. **Exception:** plugin `error`-level messages bypass the filter and pass
+  through at all `--log-level` settings (including `--log-level=warn`). The effective
+  priority ordering is: error (always visible) > warn > info > debug (suppressed by warn).
+  **`--log-output=/dev/null` still suppresses plugin error messages** — they route through
+  the normal slog handler. The "bypass" applies only to `--log-level` filtering, not to
+  `--log-output`. To see plugin error messages, do not use `--log-output=/dev/null`.
 ```
 
 **Single static binary.** simulacra must be deployable by copying a single binary into a
 container image. No external runtime dependencies, no shared libraries, no plugin binaries
 required for core functionality (external plugins are optional extensions).
 
-**Read-only mode (`--read-only`).** Changes the default access mode for bind mounts from
-`rw` to `ro`; tmpfs mounts are always `rw` regardless. Explicit `,rw` on a specific
+**Read-only mode (`--read-only`).** Changes the default access mode for bind mounts AND
+plugin mounts from `rw` to `ro`; tmpfs mounts are always `rw` regardless. Explicit `,rw`
+on a specific
 `--mount` overrides the default. When all bind mounts are `ro` and no writable tmpfs exists,
 write syscalls (to those `ro` mounts) return `EROFS` — this is a consequence of the mounts
 being read-only, not a simulation-level flag effect. `--read-only` +
@@ -1403,18 +1650,18 @@ docker run --read-only \
 | `NETLINK_SOCK_DIAG` (protocol 4) not implemented in the netlink server | `ss`, `lsof`, modern `netstat`, and runc/containerd's `libnetwork` use SOCK_DIAG to verify network namespace isolation; SOCK_DIAG requests receive no response, causing `ss` to hang (waiting for `NLMSG_DONE`) during container network setup | P2 Phase 5: implement SOCK_DIAG by returning a proper `NLMSG_DONE` response where the `nlmsghdr` fields **echo the request's `nlmsg_seq`** and set `nlmsg_pid = 0` (kernel-originated message identity — do NOT use the supervisor's real PID or echo the request's nlmsg_pid; `nlmsg_pid = 0` identifies the response as kernel-originated, which is what libmnl and `ss` expect), AND set `nlmsg_flags = NLM_F_MULTI` — without `NLM_F_MULTI`, tools like `ss` (using mnl library) do not recognize the response as end of a multipart stream and continue blocking indefinitely. Response format: `nlmsg_type=NLMSG_DONE(3), nlmsg_flags=NLM_F_MULTI, nlmsg_seq=request.nlmsg_seq, nlmsg_pid=0, nlmsg_len=20` (16-byte header + 4-byte int payload set to 0; Linux kernel's NLMSG_DONE always includes a 4-byte errno payload — sending nlmsg_len=16 without the payload is technically malformed). Not `NLMSG_ERROR` (causes runc to fail); `NLMSG_DONE` with NLM_F_MULTI and correct header fields signals "no sockets in this namespace" |
 | `SO_PEERCRED` rewriting not specified for Phase 2-4 passthrough sockets | In Phase 2-4, `getsockopt(SO_PEERCRED)` on a passthrough guest-created Unix socket cannot be virtualized: FLAG_CONTINUE returns the real host peer credentials (hostPID/uid/gid), and the supervisor has no exit stop to rewrite them; full emulation requires a supervisor hostFD unavailable for Phase 2-4 passthrough sockets. Similar to the SCM_CREDENTIALS Phase 2-4 limitation. For supervisor-created sockets (e.g., supervisory API socket), a supervisor hostFD IS available and full emulation works. | P2 known limitation for Phase 2-4: on passthrough guest-created sockets, `SO_PEERCRED` returns real host credentials unmodified. dockerd API client authentication relies on SO_PEERCRED; Phase 2-4 deployments may see real hostPIDs instead of virtual PIDs in peer credential checks. Phase 5+ resolves via supervisor hostFD. |
 | `SCM_CREDENTIALS` sendmsg delivers no peer credentials in Phase 2-4 for passthrough sockets | In Phase 2-4, `sendmsg` with `SCM_CREDENTIALS` on a passthrough guest-created socket uses FLAG_CONTINUE; the kernel fills the cmsg with the supervisor's real credentials (supervisor TGID, UID 1000). The recv-side isolation check drops these credentials (supervisor TGID not in `Simulation.Processes`), so the receiver sees NO ancillary credentials. Affects dockerd API client authentication (which checks peer credentials on its Unix socket) — Phase 2-4 dockerd deployments using guest-created sockets will silently lose peer cred data. Phase 5+: supervisor holds socket hostFDs (NOTIF_ADDFD at creation time) enabling in-guest injection for correct credential delivery. | P2 known limitation for Phase 2-4: document that Phase 2-4 SCM_CREDENTIALS sendmsg on passthrough sockets delivers no peer credentials. Phase 5+ resolves via hostFD + in-guest injection path. |
-| `VFSMount.OpenFile` interface lacks process context — Phase 6 cgroup.procs will require API-breaking change | The `VFSMount.OpenFile(name string, flag int, perm fs.FileMode) (VFSFile, error)` interface has no process context parameter. Phase 4 cgroup.procs read implementation will be built against this signature. Phase 6 nested-PID-namespace cgroup.procs reads require per-reader PID namespace context — the interface must gain a `ctx *SyscallCtx` parameter (or equivalent). Without pre-planning this, Phase 4 cgroup.procs will be implemented to the current signature and Phase 6 will require an API-breaking change across all VFSMount implementations. | P2 interface design gap: pre-add `ctx *SyscallCtx` parameter to VFSMount.OpenFile before implementing Phase 4 cgroup.procs, or use a side-channel (e.g., per-goroutine context in a sync.Map) to avoid the breaking change. The spec body notes this in the Simulation Abstraction section but the table entry is added for planning visibility. |
+| `VFSMount.OpenFile` interface context parameter | The Simulation Abstraction section has already resolved this: `VFSMount.OpenFile(ctx *SyscallCtx, name string, flag int, perm fs.FileMode) (VFSFile, error)` — `ctx` is pre-added before Phase 4. Phase 1–3 implementations pass ctx but may not use it. | P2 resolved — `ctx *SyscallCtx` was pre-added to the interface definition in the Simulation Abstraction section. No API-breaking change needed at Phase 6. |
 | `PTHREAD_MUTEX_ROBUST` silently broken in Phase 2 `set_tid_address` synthesis | In Phase 2, `set_tid_address(tidptr)` is intercepted and the virtual TID is returned via USER_NOTIF synthesis (no kernel execution). The kernel's `clear_child_tid` pointer is therefore NOT updated to the glibc robust-list registration address. **`pthread_join` is NOT affected:** `pthread_join` correctness depends on `CLONE_CHILD_CLEARTID` set at clone() time (which IS registered by the kernel via FLAG_CONTINUE for clone()), not on `set_tid_address`. **What IS broken: PTHREAD_MUTEX_ROBUST cleanup.** The root cause is a TID mismatch: glibc calls `set_tid_address()` and stores the returned virtualTID in `pd->tid`, then writes that virtualTID into the mutex's `__data.__owner` field. `set_robust_list(head, len)` (a separate syscall) IS passed through and correctly registers the robust list with the kernel. On thread exit, the kernel walks the registered robust list and compares `current->pid` (hostTID) against `__owner & FUTEX_TID_MASK` (virtualTID) — they do NOT match, so the kernel does not recognize ownership, fails to write `FUTEX_OWNER_DIED` to the mutex word, and does not wake waiters. Any thread holding a `PTHREAD_MUTEX_ROBUST` mutex that exits fails to release it, so any waiter blocks indefinitely. **Do NOT confuse this with `set_tid_address()` "registering" the robust list — it does not. The robust list is correctly registered; it is the owner-TID mismatch that breaks cleanup.** See lines ~7390-7409 for the detailed root cause and fix architecture. This affects multithreaded C/C++ programs using `PTHREAD_MUTEX_ROBUST` — primarily PostgreSQL (crash recovery via robust mutexes in shared memory) and any server daemon using POSIX robust mutexes for crash-safe state. Redis does NOT use `PTHREAD_MUTEX_ROBUST` (Redis uses a single-threaded event loop and its own crash-safety via fork-based RDB/AOF). | P2 known limitation for Phase 2-4: the spec body at the `set_tid_address` handler section describes this limitation and the virtualTID divergence root cause; adding a table entry for operator visibility. Phase 5+ hybrid model or PTRACE_SYSEMU approach can address this. |
 | `/proc/PID/limits` not virtualized | Passthrough returns the supervisor's real rlimits, not the guest's virtual rlimits (set via intercepted setrlimit/prlimit64); tools like `prlimit`, `docker inspect` resource limits view, and Kubernetes resource accounting may see supervisor limits instead of container limits | P3 deferred: add `/proc/PID/limits` to /proc virtualization, reading from Process.virtualRlimits |
 | `rt_sigtimedwait` / `sigwaitinfo` (syscall 128) not intercepted | These syscalls synchronously dequeue a signal from the process's pending signal set; with a virtual `pendingSignals` queue, passing through to the real kernel means the guest blocks waiting for real signals that may never arrive (the supervisor synthesizes SIGCHLD and other signals into the virtual queue, not the real kernel queue). Result: `sd_event_add_signal` and security daemons using synchronous signal collection miss virtually-synthesized signals | P3 deferred: add `rt_sigtimedwait` to the interception set, draining from the virtual `pendingSignals` queue; required for systemd-based workloads |
-| `rt_sigpending` (syscall 127) is intercepted and correctly returns virtual pending signals | The interception set entry for `rt_sigpending` specifies the correct handler. This table entry is retained for historical tracking: prior to spec completion, `rt_sigpending` was unintercepted. The handler now specified in the interception set section returns `thread.pendingSignals | (pendingSIGCHLDSynthesis ? SIGCHLD_BIT : 0)` AND'd against `thread.blockedSigMask`. No remaining gap. | P2 resolved. |
+| `rt_sigpending` (syscall 127) is intercepted and correctly returns virtual pending signals | P2 resolved. The handler returns `thread.pendingSignals | (pendingSIGCHLDSynthesis ? SIGCHLD_BIT : 0)` — ALL pending signals (no mask filtering: the kernel pending set IS the set of blocked-and-raised signals; applying ~blockedSigMask would remove exactly what sigpending should return). See the interception set section for the full formula. |
 | `statmount`/`listmount` (syscalls 457/458, Linux 6.8+) not in interception set | New mount-enumeration syscalls added in Linux 6.8. If not intercepted, they return real host mount table entries, breaking namespace isolation for any container tool that uses them. Currently absent from the interception set and not in the BPF filter. | P3 uncertain: verify whether runc/containerd/dockerd have adopted these syscalls yet; add to interception set before any Phase targeting Linux 6.8+ hosts |
 | `name_to_handle_at` / `open_by_handle_at` (syscalls 303/304) not in interception set | These bypass normal path resolution, returning/consuming kernel-opaque file handles. `open_by_handle_at` could open real host files that should be hidden by the overlay VFS. Moby's default seccomp profile blocks these with EPERM, so standard `docker run` is not affected; but containers with unconfined or custom seccomp profiles are exposed. Not mentioned in the interception set or known-limitations. | P3: low urgency under default seccomp (blocked by Moby profile); add ENOSYS/EPERM return to the interception set for safety |
 | `mseal` (syscall 462, Linux 6.10+) not in interception set | Memory sealing prevents write access to sealed memory regions. If a guest calls `mseal()` on its own stack or heap, subsequent `process_vm_writev` calls by the supervisor (e.g., for auxv zeroing, register-value injection via red zone, seccomp BPF rewriting) may fail or be silently rejected. Not mentioned anywhere in the spec. | P3 uncertain: verify whether `process_vm_writev` (which uses a separate kernel code path) is blocked by `mseal`; if so, supervisor operations on sealed guest memory would fail silently; add to interception set with ENOSYS until verified safe |
 | `clone3` emulation required for runc 1.2+ (Alpine Linux is unaffected) | runc 1.2+ uses `clone3(CLONE_INTO_CGROUP)` for atomic cgroup placement; without `clone3` emulation the supervisor returns ENOSYS and runc falls back to the non-atomic `clone()` path (losing the `CLONE_INTO_CGROUP` guarantee). **Alpine Linux / musl libc are NOT affected:** musl 1.2.5 (Alpine 3.23, verified by downloading upstream musl-1.2.5.tar.gz and running `grep -rn clone3 src/` — zero results; additionally, Docker's default seccomp profile already blocks clone3 with ENOSYS and Alpine containers run correctly on Docker in production, providing continuous real-world confirmation) does not use `clone3` at all — thread creation goes through the classic `clone()` syscall. The earlier claim that musl 1.2.4+ uses clone3 unconditionally with no ENOSYS fallback was incorrect. **Before reverting this finding, re-verify against upstream musl source: `grep -rn clone3 src/` should return no results.** Alpine containers fork and create threads without any `clone3` involvement, so they work correctly under the always-ENOSYS policy | P2 known limitation: `clone3` emulation is required for runc 1.2+ to use the atomic `CLONE_INTO_CGROUP` placement guarantee (see next row). Alpine Linux support does not require clone3 emulation |
 | `clone3` emulation of `CLONE_INTO_CGROUP` is not atomic — the child appears in the parent's cgroup momentarily | The emulation forks with `clone()` then writes the child's PID to the target cgroup's `cgroup.procs` fd. Between fork and the cgroup write, the child exists in the parent's cgroup. Real `CLONE_INTO_CGROUP` guarantees the child starts directly in the target cgroup with zero window in the parent's cgroup. runc 1.2+ uses `CLONE_INTO_CGROUP` to atomically place the container init in the container's cgroup, ensuring `pids.max` is enforced at fork time without any window in the supervisor's cgroup | P2 known limitation for Phase 6+ (clone3 emulation): in the worst case, a fork under tight `pids.max` enforcement may transiently succeed or fail incorrectly during the cgroup-write window (~10–50µs); fix requires either always-PTRACE_SYSEMU mode for clone3 or a pre-creation cgroup.procs write before `clone()` (not possible with current model) |
 | `pendingStops` channel fill — potential supervisor deadlock under extreme fork storms | If a newly-forked child generates 256+ ptrace events before its parent goroutine (B_parent) handles `PTRACE_EVENT_FORK`, the `pendingStops[childPid]` buffered channel (capacity 256) fills and T_ptrace blocks on the send. While T_ptrace is blocked, it cannot service `ptraceReqCh`; B_parent, needing `PTRACE_GETEVENTMSG` to complete `PTRACE_EVENT_FORK` handling, also blocks. Deadlock. Requires a burst of 256+ syscalls from a child before the parent goroutine runs — extremely unlikely in practice but theoretically possible under extreme fork-and-exec storms | P3 deferred: increase pendingStops capacity (non-blocking drain is NOT a viable fix — dropping ptrace events corrupts the per-thread state machine; the implementation section explicitly rejects this approach); affects only pathological fork rates |
-| Mount table topology not modeled — MNT_DETACH subtree removal is approximate | The virtual mount table is a flat list of `Mount{Target, FSInstance}` entries with no parent-child relationship. **EBUSY detection:** Linux's `umount` returns EBUSY when the target superblock has any remaining mount references (other mounts of the same superblock, open files, etc.) — this is a superblock refcount check in `may_umount_tree()`. The spec's current EBUSY condition (FSInstance sharing / refCount > 1) is **correct** for this: a sibling bind mount of a subpath (`mount --bind /mnt/foo/bar /mnt/bar`) references the same superblock, holding a reference that makes `umount /mnt/foo` return EBUSY. The spec's FSInstance check matches real Linux behavior for this common case. **Real limitation (MNT_DETACH topology):** `umount --lazy /oldroot` in the pivot_root sequence should remove all mounts that were children of the old root (e.g., `/proc`, `/sys`, `/dev` mounted before pivot_root), but the flat table cannot express this parent-child topology and those mounts remain as stale entries. `pivot_root` also fails to relocate pre-existing mounts that were NOT under `new_root` — they should be reachable at `put_old + original_target` but instead retain their original Target strings. The EBUSY detection itself is correct; it is the lazy-umount subtree cleanup and pivot_root relocation that are unimplemented. **Stale-entry VFS behavior:** stale mount entries (those that should have been removed but remain due to flat-table limitations) MUST be treated as invisible to path resolution: any lookup that resolves into a stale mount entry must return ENOENT, matching real Linux behaviour where a MNT_DETACH'd mount is gone from the namespace. Serving stale entries as live would allow paths like `/oldroot/proc/self/status` to succeed after `umount --lazy /oldroot`, which runc does not expect. Mark stale entries with a `stale bool` field set when MNT_DETACH fires on the parent. | P2 known limitation for Phase 6+ (Phase 1-5 rarely exercises the pivot_root edge cases): add parent-child tracking to the Mount struct (a `ParentMountID` field) or use path-prefix computation to infer topology; this is required for correct MNT_DETACH subtree handling and pivot_root relocation before Phase 6 container setup is complete |
+| Mount table topology not modeled — MNT_DETACH subtree removal is approximate | The virtual mount table is a flat list of `Mount{Target, FSInstance}` entries with no parent-child relationship. **EBUSY detection:** Linux's `umount` returns EBUSY when the target superblock has any remaining mount references (other mounts of the same superblock, open files, etc.) — this is a superblock refcount check in `may_umount_tree()`. The spec's current EBUSY condition (FSInstance sharing within the SAME namespace ONLY — NOT refCount > 1 across namespaces) is **correct** per the umount section (which explicitly says NOT to use refCount > 1) for this: a sibling bind mount of a subpath (`mount --bind /mnt/foo/bar /mnt/bar`) references the same superblock, holding a reference that makes `umount /mnt/foo` return EBUSY. The spec's FSInstance check matches real Linux behavior for this common case. **Real limitation (MNT_DETACH topology):** `umount --lazy /oldroot` in the pivot_root sequence should remove all mounts that were children of the old root (e.g., `/proc`, `/sys`, `/dev` mounted before pivot_root), but the flat table cannot express this parent-child topology and those mounts remain as stale entries. `pivot_root` also fails to relocate pre-existing mounts that were NOT under `new_root` — they should be reachable at `put_old + original_target` but instead retain their original Target strings. The EBUSY detection itself is correct; it is the lazy-umount subtree cleanup and pivot_root relocation that are unimplemented. **Stale-entry VFS behavior:** stale mount entries (those that should have been removed but remain due to flat-table limitations) MUST be treated as invisible to path resolution: any lookup that resolves into a stale mount entry must return ENOENT, matching real Linux behaviour where a MNT_DETACH'd mount is gone from the namespace. Serving stale entries as live would allow paths like `/oldroot/proc/self/status` to succeed after `umount --lazy /oldroot`, which runc does not expect. Mark stale entries with a `stale bool` field set when MNT_DETACH fires on the parent. | P2 known limitation for Phase 6+ (Phase 1-5 rarely exercises the pivot_root edge cases): add parent-child tracking to the Mount struct (a `ParentMountID` field) or use path-prefix computation to infer topology; this is required for correct MNT_DETACH subtree handling and pivot_root relocation before Phase 6 container setup is complete |
 | Virtual cgroupv1 `cgroup.procs` read handler steps (Phase 2-5) are not detailed in the spec body | The known-limitations table notes that Phase 2-5 uses root-PID-namespace translation for cgroup.procs reads, but the spec body does not describe the read handler's implementation: (1) look up the CgroupNode at the requested path; (2) read `CgroupNode.Procs` (the list of **host TGIDs only** — Linux `cgroup.procs` lists only thread-group leaders, never individual thread TIDs; thread TIDs appear only in the `tasks` file. `CgroupNode.Procs` MUST store hostTGIDs only. Do NOT store thread TIDs in this list, even for multithreaded processes — no Process.cgroupPath field exists); (3) translate each hostTGID → virtualTGID using the reader's PID namespace (look up Simulation.Processes[hostTGID], then Process.virtualPIDs[readerPIDNS]). **Do NOT translate hostTGID → hostTGID** — since Procs stores TGIDs already, that step is a no-op; the only translation needed is hostTGID → virtualTGID for the reader's namespace. Phase 2-5: use root PID namespace (Phase 2-5: single namespace = straightforward lookup); (4) return the list as newline-separated decimal integers. Write to cgroup.procs: translate the written virtualTGID → hostTGID (the process leader's host PID), update CgroupNode.Procs (no Process.cgroupPath field exists — membership tracked on CgroupNode) | P2 documentation gap: implementers of Phase 4 cgroup virtualization need these steps explicitly |
 | Guest seccomp rules for intercepted syscalls are silently weakened (`SCMP_ACT_ERRNO`, `SCMP_ACT_KILL_THREAD`, `SCMP_ACT_KILL_PROCESS`, `SCMP_ACT_TRAP`); and in Phase 1, `SCMP_ACT_TRACE` on passthrough syscalls is silently treated as ALLOW | **Phase 1 TRACE weakness (additional):** Phase 1 `PTRACE_SETOPTIONS` does NOT include `PTRACE_O_TRACESECCOMP`. Without it, a guest's `SCMP_ACT_TRACE` rule on any passthrough syscall is silently treated as `ALLOW` by the kernel — no PTRACE_EVENT_SECCOMP stop is generated and the nested sandbox loses its observation point. **Any program with a guest seccomp filter that uses `SCMP_ACT_TRACE` for passthrough syscalls is affected** — not just nested sandbox architectures. A container running its own security monitoring tool (Falco-style audit, custom TRACE-based syscall logging) that installs a BPF filter with TRACE rules for passthrough syscalls gets zero events with no diagnostic in Phase 1. This includes nested seccomp-unotify or ptrace sandboxes, but also any guest-installed filter using TRACE for anomaly detection or audit of passthrough syscalls. Phase 2+ adds `PTRACE_O_TRACESECCOMP` and correctly routes TRACE. **The supervisor rewrites** `SCMP_ACT_ERRNO → SCMP_ACT_ALLOW`, `SCMP_ACT_KILL_THREAD → SCMP_ACT_ALLOW`, `SCMP_ACT_KILL_PROCESS → SCMP_ACT_ALLOW`, and `SCMP_ACT_TRAP → SCMP_ACT_ALLOW` for all intercepted syscalls so that USER_NOTIF can fire. After intercept, the supervisor applies its own virtual handling without enforcing the guest's original BPF policy. A guest using KILL_PROCESS as a tripwire for `mount()` — or ERRNO to deny `open()` — finds its policy silently defeated. The violation occurs whenever the supervisor's error code diverges from the guest's intended action, not only when the supervisor returns success. **Fix architecture (important — the naive "apply after" approach is wrong):** For `SCMP_ACT_ERRNO(n)`: the correct fix is for the supervisor to check (at handler dispatch time) whether the guest's BPF intended ERRNO for this syscall and, if so, **return that errno AS the virtual result** — NOT "apply the errno after the supervisor's own handling completes" (returning two different values at a single PTRACE_SYSEMU stop is architecturally impossible). The supervisor's virtual handling logic must be aware of the guest's intended BPF action and honour it by synthesising the requested error. For `SCMP_ACT_KILL_THREAD`: after the supervisor synthesises its virtual result (writes RAX), it can issue a kill (e.g., `tgkill(hostTID, SIGKILL)`) to the thread before resuming it — the thread receives the kill without seeing the synthetic return value. **Important architectural limitation for KILL_THREAD/KILL_PROCESS:** the virtual handler EXECUTES FIRST (performing mount table mutations, namespace state changes, etc.) and the kill is issued afterward. This means any side-effects of the intercepted syscall escape into the virtual state even though the guest's policy intended to kill before the syscall ran. In real Linux, KILL_THREAD fires before the syscall executes (no side-effects). Guests using KILL_THREAD as a pre-execution tripwire (e.g., to prevent a mount() from completing) will find that the mount has already been processed in the virtual state before the thread is killed. This is a fundamental architectural constraint of the PTRACE_SYSEMU model: the handler must run once to produce a return value, and the kill can only be issued after. ERRNO avoids this problem because it skips the handler entirely. For `SCMP_ACT_KILL_PROCESS`: same as KILL_THREAD but targeting the whole thread group. For `SCMP_ACT_TRAP`: deliver SIGSYS to the thread group after synthesising the result. **Data structure required for fix architecture:** add `guestBPFIntendedAction map[uint32]uint32` to the `Process` struct (syscall number → original SCMP action constant). During the seccomp BPF rewriting step (in the `seccomp()` and `prctl(PR_SET_SECCOMP)` handlers), for each BPF instruction that is rewritten from ERRNO/KILL_THREAD/KILL_PROCESS/TRAP → ALLOW, record `process.guestBPFIntendedAction[syscallNum] = originalSCMPAction`. At handler dispatch time (before executing the virtual handler), check this map: if the original action was ERRNO(n), return error n as the virtual result instead of executing the normal handler. Without this data structure, the dispatch-time check described above cannot be implemented. | P2 known limitation: nested container runtimes may have their sandbox policies violated for any syscall in simulacra's interception set, regardless of which BPF action they intended |
 | `SO_PEERSEC` returns AppArmor-format label on SELinux-enforcing hosts | `getsockopt(SO_PEERSEC)` always returns `"unconfined\0"` (11 bytes, AppArmor format). On SELinux hosts (RHEL, Fedora, Rocky Linux), the real label uses `type:role:domain:level` format (e.g., `"unconfined_u:unconfined_r:unconfined_t:s0"`, 35+ bytes). Programs that parse the response with libselinux (D-Bus peer auth, polkitd, systemd credential checks) receive a string that is not a valid SELinux context and may reject the connection or silently fall back to no-MAC enforcement | P2 known limitation: predominantly affects containers running on SELinux-enforcing hosts; Docker runs predominantly on Ubuntu/Debian (AppArmor), so impact is limited in practice; fix requires runtime detection of host LSM and selection of appropriate unconfined-label string |
