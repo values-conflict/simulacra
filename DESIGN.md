@@ -221,19 +221,28 @@ Log output:
 
 Working directory:
   Default: translate the supervisor's real `pwd` into a virtual path using the VFS mount table.
-  **Reverse-lookup algorithm:** iterate mount entries in registration order; for each bind
-  mount whose `src` is a prefix of `pwd`, compute the candidate virtual path as
-  `dst + (pwd − src)`. Use the first candidate whose virtual path exists in the VFS.
+  **Reverse-lookup algorithm:** for each bind mount whose `src` is a prefix of `pwd`, compute
+  the candidate virtual path as `dst + (pwd − src)`. Selection rules, applied in order:
+  1. **Longest `src` prefix wins** — the most specific mount for the host path. If `src=/foo/bar`
+     and `src=/foo` both match `$PWD=/foo/bar/baz`, `src=/foo/bar` wins (candidate `dst_b + /baz`
+     rather than `dst_a + /bar/baz`). Log at `debug` when a longer prefix beats a shorter one:
+     "cwd reverse-lookup: src '<longer>' is more specific than '<shorter>'; using '<longer>'."
+  2. **Among equal-length `src` ties, newest registration wins** — consistent with VFS path
+     resolution (newest-wins). Log at `info` when a tie is broken: "ambiguous cwd mapping:
+     src '<src>' matched dst '<a>' and '<b>' (and possibly others); using newest '<b>'; use
+     --workdir to be explicit."
   `type=tmpfs` mounts have no `src` and never participate in this lookup. The implicit
   `src=/,dst=/` base mount always matches as a last resort, mapping `pwd` unchanged.
-  **Ambiguous mappings** (same `src`, multiple `dst`): first-registration wins; log at `debug`
-  that multiple mappings exist and which was chosen.
-  **No match / path not in VFS:** log WARN "cwd <path> does not exist in VFS; defaulting to /",
-  use `/`. Never fail hard on a missing cwd.
-  **Relative path resolution:** relative paths in in-container path flags (`--workdir ./subdir`,
+  **No match / path not in VFS (implicit CWD from reverse-lookup):** log WARN "cwd <path>
+  does not exist in VFS; defaulting to /", use `/`. Never fail hard on a missing cwd.
+  **No match for explicit `--workdir /path` (user-specified CWD):** accept the path as-is and
+  log WARN: "WARNING: --workdir '<path>' does not exist in VFS; using as-is. Check your VFS
+  configuration or use a valid in-guest path." Relative-path syscalls will return ENOENT
+  until the guest creates the directory; once created, paths resolve normally.
+  **Relative path resolution:** relative paths in in-guest path flags (`--workdir ./subdir`,
   `--mount ...,dst=./foo`) resolve relative to the working directory. Evaluation order:
   (1) compute base cwd via reverse-lookup above; (2) resolve `--workdir` relative to base cwd
-  if `--workdir` is itself relative; (3) resolve all other relative in-container paths relative
+  if `--workdir` is itself relative; (3) resolve all other relative in-guest paths relative
   to the resolved `--workdir`. Absolute paths bypass this entirely.
   Override: `--workdir /path` (see flag definition below).
   **`--workdir` specified more than once:** startup error — "duplicate --workdir; specify only
@@ -251,6 +260,10 @@ Working directory:
   or `../`.
   `src=` relative paths resolve against the real host `$PWD` (not affected by `--workdir`).
   `dst=` and `--workdir` relative paths resolve against the resolved virtual working directory.
+  **Debug logging for relative paths:** whenever any path-valued flag is given as a relative
+  path, log at `debug` the original value and the resolved absolute path (e.g., `--workdir
+  './bar' resolved to '/foo/bar'`, `src='./data' resolved to '/home/user/data'`). Absolute
+  paths are not logged — the user already knows the value.
 
 Environment:
   Default: inherit supervisor's environment. Override with `--env KEY=VAL` (repeatable;
