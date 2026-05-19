@@ -11,8 +11,7 @@ The name comes from Jean Baudrillard's concept of the simulacrum, directly cited
 simulacra builds: a kernel interface with no kernel underneath.
 
 **Pronunciation:** *sim-yoo-LAH-kra* ('a' as in "father", stress on the third syllable).
-Latin plural of *simulacrum* (*sim-yoo-LAH-krum*). The companion project **simulacra-nt**
-appends the letters N and T: *sim-yoo-LAH-kra-enn-tee*.
+Latin plural of *simulacrum* (*sim-yoo-LAH-krum*).
 
 Module path: `github.com/values-conflict/simulacra`
 
@@ -339,7 +338,7 @@ Environment:
   are allowed; commas, `=`, dots, slashes, spaces, and all other characters are a startup
   error. (Values are less restricted: they may contain any character except commas. **Values
   MAY contain `=`** — parsing splits each comma-separated token on the FIRST `=` only, so
-  `key=val=ue` gives value `val=ue`. The previous wording "may not contain `=`" was wrong.)
+  `key=val=ue` gives value `val=ue`.)
   **Duplicate plugin names** (two `--plugin foo=...` flags with the same name): startup
   error — "duplicate plugin name `foo`: `--plugin foo=...` specified more than once;
   each plugin name must be unique within a single invocation." Specifying the same name
@@ -1870,10 +1869,6 @@ that called `PTRACE_ATTACH` or whose child attached via `PTRACE_TRACEME`. This i
 - waitCollect: one goroutine (NOT locked), calls wait4(-1, WALL) and feeds T_ptrace via channel
 - B_pid: one goroutine per guest thread (NOT locked), handles event logic and sends ptrace
   requests to T_ptrace via ptraceReqCh
-
-**Important correction:** The prior text said "one locked goroutine per guest thread" — this is
-WRONG. Only T_ptrace is locked to an OS thread. B_pid goroutines are NOT locked. All ptrace()
-calls route through T_ptrace. See the Phase 1 section for the complete three-goroutine model.
 
 ---
 
@@ -5172,7 +5167,6 @@ share a pointer to the same instance. Reads/writes lock via the instance's mutex
 Without this mirroring, dockerd sees stale/empty `cgroup.procs` on controllers it did not
 write to, breaking per-controller container tracking.
 
-
 ### Writes and enforcement
 
 When the guest writes to cgroup files (e.g., `echo 512m > memory.limit_in_bytes`), we accept
@@ -7475,8 +7469,7 @@ real kernel. Key members (not exhaustive):
       in the `seccomp_notif_addfd` struct to add close-on-exec to the injected fd automatically.
       **NOTE:** there is NO `SECCOMP_ADDFD_FLAG_ALLOW_SEND_RECV` constant — that flag does not exist
       in Linux. Valid addfd flags: `SECCOMP_ADDFD_FLAG_SETFD=0x1` (force specific fd number, 5.9+),
-      `SECCOMP_ADDFD_FLAG_SEND=0x2` (inject while handling the notif, **5.14+** — NOT 5.12+ as
-      previously stated; commit `7cf30eff6de2` landed this in Linux 5.14).
+      `SECCOMP_ADDFD_FLAG_SEND=0x2` (inject while handling the notif, **5.14+**; commit `7cf30eff6de2`).
       **Phase version gate for FLAG_SEND:** Any phase feature that uses `SECCOMP_ADDFD_FLAG_SEND`
       (combining ADDFD + NOTIF_SEND in one ioctl) requires Linux 5.14+. Phase 2 minimum is 5.9.
       On 5.9-5.13 kernels, call `SECCOMP_IOCTL_NOTIF_ADDFD` first (without FLAG_SEND), then
@@ -8028,8 +8021,7 @@ real kernel. Key members (not exhaustive):
       (target already exec'd after being created — regardless of session).
       So EACCES fires when: target is a child, same session, AND target has exec'd. Bash sets up
       pipelines BEFORE children exec (did_exec=false during pipeline setup), so EACCES does NOT
-      break normal shell pipeline setup. The previous incorrect spec said "only EACCES in different
-      session" which was wrong — EACCES fires in SAME session too when did_exec=true. (3) Update Process.pgid = pgid AND propagate to all CLONE_THREAD siblings (same
+      break normal shell pipeline setup. (3) Update Process.pgid = pgid AND propagate to all CLONE_THREAD siblings (same
       pattern as setsid propagation: look up the target thread group leader via
       `Simulation.Processes[target.hostTGID]`, iterate `leader.threads`, update `Process.pgid`
       on each sibling). In Linux, `pgid` lives in `task-&gt;signal` (a per-TGID shared struct), so
@@ -8921,9 +8913,7 @@ real kernel. Key members (not exhaustive):
       **ALLOW put_old == new_root** — the real
       Linux kernel (3.2+) accepts `pivot_root(".", ".")` where both new_root and put_old resolve
       to the same path (i.e., `is_path_reachable` allows put_old on the same mount as new_root).
-      This is the canonical runc/crun sequence: `chdir(new_root); pivot_root(".", ".")`. The
-      previous restriction saying "Do NOT allow put_old == new_root — kernel rejects with
-      EBUSY/EINVAL" was incorrect and would break every runc and crun container startup.
+      This is the canonical runc/crun sequence: `chdir(new_root); pivot_root(".", ".")`.
       **put_old does NOT need to be a mount point** (Linux 3.2+
       relaxed this requirement; OCI runtimes create put_old as a plain directory, not a mount
       point). The old requirement (Linux < 3.2) is not a concern for simulacra's kernel version
@@ -13590,6 +13580,8 @@ hooks into the emulator's syscall path. Linux ABI layer unchanged. Overhead 10�
   - `pkg/net/link/wintun`: WinTun link endpoint for Windows raw frames
 
 ### simulacra-nt (Windows binary support)
+
+**Pronunciation:** *sim-yoo-LAH-kra-enn-tee* (appends the letters N and T to the base name).
 
 A companion project for running Windows binaries on Linux. The name `simulacra-nt` encodes:
 - The Matrix reference (same project family)
