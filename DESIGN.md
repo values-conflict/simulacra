@@ -110,7 +110,10 @@ impossible today. Existing approaches all require host cooperation:
 
 - **User namespaces** (`CLONE_NEWUSER`): blocked by Docker's default seccomp profile.
 - **rootlesskit / slirp4netns**: require user namespaces; networking is slow and limited.
-- **gVisor (ptrace sandbox)**: requires `CAP_SYS_PTRACE`; its networking requires TUN/TAP.
+- **gVisor (ptrace sandbox)**: requires `CAP_SYS_PTRACE` for `PTRACE_ATTACH`; its networking
+  requires TUN/TAP. simulacra uses the same `PTRACE_SYSEMU` mechanism but starts guest
+  processes under ptrace from birth (`PTRACE_TRACEME`), which requires no special capability
+  in Docker 23.0+ where ptrace is unconditionally allowed on kernel ≥ 4.8.
 - **Kata Containers**: requires KVM or bare-metal hardware access.
 - **Docker-in-Docker (`--privileged`)**: requires `--privileged`, which is a security disaster.
 
@@ -188,7 +191,8 @@ subset of interception-set syscalls that also have outer ERRNO rules (hybrid mod
 or (c) document the degraded feature set (UTS virtualization, mount ops, modules) as Phase 2 limitations
 in vanilla `docker run` (same limitation as other seccomp-unotify implementations like rootlesskit).
 With PTRACE_SYSEMU, we can intercept and emulate `bpf()` and `io_uring_setup()` even in vanilla
-`docker run`. This is the same mechanism gVisor uses in its ptrace sandbox mode.
+`docker run`. This is the same underlying mechanism as gVisor's ptrace sandbox mode (see
+Problem Statement for the distinction between PTRACE_TRACEME and PTRACE_ATTACH).
 
 ### Default capabilities
 
@@ -943,7 +947,7 @@ Default: 0:0 (virtual root).
 **Library API gap:** there is no `WithSupplementaryGroups(groups []uint32) SimulationOption` — library users cannot set supplementary groups via the Go API. The OCI runtime path (`config.json`) is the only current mechanism; a future `WithSupplementaryGroups` option will be added.
 Future: username form (`--user www-data`). Resolution requires parsing `/etc/passwd` from
 the guest's VFS, which isn't available at flag-parse time. Shell expansion is the idiomatic
-workaround: `--user $(getent passwd www-data | cut -d: -f3,4)`. Also raises questions about
+workaround: `--user "$(getent passwd www-data | cut -d: -f3,4)"`. Also raises questions about
 supplementary groups and nsswitch/LDAP. Both are future work.
 
 #### --color flag
@@ -1004,7 +1008,7 @@ Docker equivalent: `docker run --hostname`.
 alongside the hostname. It is the NIS/YP domain name — NOT the DNS search domain (that is
 `/etc/resolv.conf` `search`). On modern systems it is almost always `""` or `"(none)"` and
 is unused. Simulacra always initialises the virtual domainname to `"(none)"` regardless of
-the host value (inheriting the host's NIS domain into containers would be surprising).
+the host value (inheriting the host's NIS domain into the guest would be surprising).
 No `--domainname` CLI flag is provided since NIS is not relevant to most simulation workloads;
 library users may set it via `WithDomainname` if needed.
 
@@ -5843,7 +5847,7 @@ For passthrough traffic: our supervisor holds a raw `AF_PACKET` socket on the re
 the gVisor netstack link endpoint. This socket sees ALL traffic on the interface, including
 passthrough socket traffic. We route copies from that fd to active capture taps.
 
-Result: `simulacra tcpdump -i eth0` sees both virtual and passthrough traffic, with zero overhead
+Result: `simulacra run tcpdump -i eth0` sees both virtual and passthrough traffic, with zero overhead
 when no capture is active.
 
 ### DNS
