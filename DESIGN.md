@@ -74,9 +74,9 @@ Consistent terminology throughout this document and the codebase:
 
 ## Table of Contents
 
-0. [Foundational Constraints](#foundational-constraints)
-1. [Problem Statement](#problem-statement)
-2. [Constraints: Vanilla docker run](#constraints-vanilla-docker-run)
+0. [Problem Statement](#problem-statement)
+1. [Constraints: Vanilla docker run](#constraints-vanilla-docker-run)
+2. [Foundational Constraints](#foundational-constraints)
 3. [Core Architecture](#core-architecture)
 4. [The Shim: --there-is-no-spoon](#the-shim-there-is-no-spoon)
 5. [Virtual Process Model](#virtual-process-model)
@@ -99,6 +99,131 @@ Consistent terminology throughout this document and the codebase:
 22. [Naming Conventions](#naming-conventions)
 23. [The Simulation Abstraction](#the-simulation-abstraction)
 24. [Open Questions and Future Work](#open-questions-and-future-work)
+
+---
+
+## Problem Statement
+
+Running privileged workloads — old Docker versions, full systemd, OS installers, Android
+userspaces, FUSE implementations — inside a stock unprivileged Docker container is effectively
+impossible today. Existing approaches all require host cooperation:
+
+- **User namespaces** (`CLONE_NEWUSER`): blocked by Docker's default seccomp profile.
+- **rootlesskit / slirp4netns**: require user namespaces; networking is slow and limited.
+- **gVisor (ptrace sandbox)**: requires `CAP_SYS_PTRACE`; its networking requires TUN/TAP.
+- **Kata Containers**: requires KVM or bare-metal hardware access.
+- **Docker-in-Docker (`--privileged`)**: requires `--privileged`, which is a security disaster.
+
+simulacra's goal: make `docker run --user 1000:1000 --security-opt no-new-privileges debian:trixie-slim
+/simulacra run --user 0:0 dockerd` work correctly, with no special outer privileges, no host kernel
+cooperation, no `--privileged`.
+
+The key insight is that the combination of ptrace (allowed in default Docker) and `PTRACE_SYSEMU`
+gives us the ability to intercept and service every syscall a guest process makes before the kernel
+ever sees it — including syscalls that Docker's seccomp profile would otherwise block, because
+PTRACE_SYSEMU: with `_TIF_SYSCALL_EMU` set, `syscall_trace_enter()` calls the ptrace hook then returns -1L immediately — seccomp is NEVER reached for PTRACE_SYSEMU intercepted syscalls. The outer Docker seccomp filter simply does not evaluate these syscalls.
+
+---
+
+## Constraints: Vanilla docker run
+
+### What the Moby default seccomp profile actually allows
+
+Analyzed directly from `vendor/github.com/moby/profiles/seccomp/default.json` and
+`vendor/github.com/moby/profiles/seccomp/default_linux.go` in the Moby repository.
+
+**Unconditionally allowed (kernel >= 4.8, no capability required):**
+- `ptrace`, `process_vm_readv`, `process_vm_writev`
+
+  These were initially believed to be capability-gated, but the profile has two separate rules: an
+  unconditional allow on kernel >= 4.8 (the common case), and a second rule that adds `kcmp`,
+  `pidfd_getfd`, and `process_madvise` when `CAP_SYS_PTRACE` is present. The unconditional allow
+  is what makes simulacra's core mechanism work without special capabilities.
+
+- `seccomp` (the prctl/syscall): always allowed. This lets us install our own seccomp filters on
+  guest processes.
+
+**Blocked without `CAP_SYS_ADMIN`:**
+- `mount`, `umount`, `umount2`, `unshare`, `clone3`, `bpf`, `fanotify_init`, `fsconfig`, `fsmount`,
+  `fsopen`, `fspick`, `syslog`, `setdomainname`, `sethostname`, `setns`
+
+**`clone()` and namespace creation:**
+The profile uses `SCMP_CMP_MASKED_EQ` with `Value = ALL_NAMESPACE_FLAGS` and `ValueTwo = 0`. This
+means `(flags & ALL_NAMESPACE_FLAGS) == 0` — clone() is allowed only when NO namespace creation
+flags are set. Any namespace-creating clone() (even just `CLONE_NEWPID`) is blocked without
+`CAP_SYS_ADMIN`. This rules out real Linux namespaces entirely.
+
+  Note: `clone3` is special — it returns `ENOSYS` (errno 38) unconditionally (Moby's default
+  seccomp profile returns ENOSYS for all clone3 calls regardless of capability, forcing fallback
+  to clone()), which is the
+  standard signal for "fall back to clone()". **glibc handles ENOSYS gracefully (falls back to clone()).
+  musl libc (Alpine Linux) is also unaffected: musl 1.2.5 (Alpine 3.23, verified against upstream source)
+  does not use clone3 at all — thread/process creation uses the classic clone() syscall. Alpine containers
+  work correctly under the always-ENOSYS policy.** clone3 emulation is required only for runc 1.2+
+  CLONE_INTO_CGROUP atomic cgroup placement; see the known limitation entry for details.
+
+**Completely blocked (not in allowlist, default action is `SCMP_ACT_ERRNO`):**
+- `pivot_root`, `io_uring_setup` (and related), `init_module`, `finit_module`
+- **`userfaultfd` (syscall 323) — treat as ALLOW in Phase 2 BPF filter** (not in the blocked list).
+  Moby's default seccomp profile has included `userfaultfd` in its allowlist since Docker 23.0
+  (Moby commit adding gVisor support). Older Moby versions (pre-23.0) blocked it with ERRNO.
+  For Phase 2 targeting Docker 23.0+: classify as ALLOW (not USER_NOTIF — uffd creates a real
+  kernel fd that must be injected via NOTIF_ADDFD if intercepted; since simulacra has no uffd
+  virtualization, ALLOW is correct: the real kernel handles it, the guest gets a real fd). If
+  running on older Docker: uffd is blocked by outer ERRNO before USER_NOTIF fires — same as
+  io_uring. The Phase 2 BPF filter should ALLOW uffd; hybrid mode (PTRACE_SYSEMU) must intercept
+  it if injection is needed later. Default classification: ALLOW (passthrough to real kernel).
+
+**Key insight for eBPF and io_uring:** These are blocked by the outer seccomp with ERRNO. However,
+`ERRNO > USER_NOTIF` in seccomp priority ordering, so seccomp-unotify cannot intercept them.
+BUT: with `PTRACE_SYSEMU`, seccomp never runs — the kernel's `_TIF_SYSCALL_EMU` path returns early before seccomp evaluation. **Phase 2 limitation:** when the supervisor uses PTRACE_CONT instead of PTRACE_SYSEMU, seccomp DOES run for syscalls that go through as ALLOW; outer Docker seccomp ERRNO rules permanently block those syscalls even if simulacra has USER_NOTIF rules for them.
+**Extended Phase 2 impact:** This affects not just bpf()/io_uring/pivot_root, but ALL syscalls in the
+interception set that the outer Docker seccomp also blocks with ERRNO: `mount`, `umount`, `umount2`,
+`unshare` (ALL flags — Moby blocks the entire unshare syscall regardless of namespace flag), `fanotify_init`, `sethostname`, `setdomainname`, `init_module`, `finit_module`.
+In Phase 2 with vanilla `docker run`, these syscalls would get ERRNO from the outer seccomp before
+reaching USER_NOTIF — defeating UTS virtualization, virtual mount tables, fanotify, and module loading.
+**Resolution:** For Phase 2 to fully support these features, one of: (a) retain PTRACE_SYSEMU for the
+subset of interception-set syscalls that also have outer ERRNO rules (hybrid mode — adds complexity),
+(b) require `--security-opt seccomp=unconfined` in the docker run command for full Phase 2 feature set,
+or (c) document the degraded feature set (UTS virtualization, mount ops, modules) as Phase 2 limitations
+in vanilla `docker run` (same limitation as other seccomp-unotify implementations like rootlesskit).
+With PTRACE_SYSEMU, we can intercept and emulate `bpf()` and `io_uring_setup()` even in vanilla
+`docker run`. This is the same mechanism gVisor uses in its ptrace sandbox mode.
+
+### Default capabilities
+
+From `daemon/pkg/oci/caps/defaults.go`:
+
+```
+CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_FSETID, CAP_FOWNER, CAP_MKNOD, CAP_NET_RAW,
+CAP_SETGID, CAP_SETUID, CAP_SETFCAP, CAP_SETPCAP, CAP_NET_BIND_SERVICE,
+CAP_SYS_CHROOT, CAP_KILL, CAP_AUDIT_WRITE
+```
+
+Notable: `CAP_NET_RAW` is present **in the bounding/permitted set**. This enables `AF_PACKET`
+raw ethernet sockets for simulacra's Phase 5 networking foundation.
+**CAP_NET_RAW under --user 1000:1000:** when simulacra starts as UID 1000, the effective
+capability set is empty (no file caps, no ambient caps set by default). `socket(AF_PACKET, ...)` 
+requires CAP_NET_RAW in the **effective** set and returns EPERM without it. Phase 5 networking
+therefore requires EITHER: (a) running as UID 0 (`docker run --user 0:0`), OR (b) ambient
+capability setup — but NEITHER option is available for `--user 1000:1000` without extra configuration.
+**Option (b) [ambient capability setup] does NOT work for `--user 1000:1000`:** `PR_CAP_AMBIENT_RAISE`
+requires CAP_NET_RAW to already be in BOTH inheritable AND permitted sets. With `--user 1000:1000`
+and no file caps, the permitted set is empty — caps cannot be moved from bounding to permitted
+without CAP_SETPCAP in the effective set (which is also empty). `--cap-add NET_RAW` adds to
+bounding only. So option (b) is infeasible without additional setup (e.g., SUID file cap or
+Docker --cap-add with special cap-set manipulation). The practical prerequisite for Phase 5:
+run as UID 0 inside the container (`--user 0:0`), OR accept EPERM from AF_PACKET and fall back
+to TUN/TAP (if CAP_NET_ADMIN is available) or virtual-only networking. Document Phase 5
+prerequisites clearly in user-facing documentation.
+
+Not present: `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, `CAP_NET_ADMIN`, `CAP_BPF`.
+
+### Yama ptrace_scope
+
+With `ptrace_scope=1` (the common default on most Linux hosts), a process can ptrace its own
+descendants. Since simulacra forks the guest process, it IS the ancestor and can ptrace freely.
+This does not require `CAP_SYS_PTRACE`.
 
 ---
 
@@ -1666,131 +1791,6 @@ docker run --read-only \
 | Several `/proc` files and `prctl` subcodes pass through unvirtualized, exposing host-side state | (1) `/proc/self/pagemap` — passes through, exposing host physical page frame numbers to guests; security concern in multi-tenant deployments. (2) `/proc/PID/smaps` and `/proc/PID/smaps_rollup` — not virtualized; return host overlay paths inside the guest (also affects `/proc/PID/maps`, which the spec body notes is required before Phase 6 but lacks a known-limitations table entry). (3) `prctl(PR_SET_MM, PR_SET_MM_ARG_START/END/ENV_START/ENV_END/BRK, ...)` — requires `CAP_SYS_RESOURCE`; containers lack this so passthrough returns `EPERM` (correct behavior). For privileged containers: successful passthrough updates the GUEST process's own mm metadata, changing `/proc/<guestHostPID>/cmdline` on the host — NOT the supervisor's mm. Should be intercepted and no-op'd in privileged deployments to prevent information leakage via host-visible process metadata. (4) `/proc/PID/oom_adj` (deprecated since Linux 3.5) — on unprivileged containers, returns EPERM; on privileged containers, adjusts the guest process's own OOM adjustment visible on the host. | P3 deferred: low priority for container workloads; (1) and (3) are security-relevant for shared deployments and should be intercepted (no-op or virtual) before any multi-tenant Phase 6 deployment |
 | UTSNamespace hostname/domainname delegation is intentionally "better than the kernel" — Linux UTS namespaces snapshot the parent hostname at clone time; simulacra delegates to the parent chain until the child explicitly calls `sethostname()` | Any guest that creates a UTS namespace and reads hostname before calling `sethostname()` will observe the current live host hostname (including subsequent host-side changes), rather than the snapshot value that the real kernel would return. This diverges from real Linux behaviour: `clone(CLONE_NEWUTS)` in the kernel copies the parent's current hostname into the child's isolated buffer; later changes to the parent's hostname do NOT propagate. Workloads like `nsenter --uts` followed by hostname inspection, or container runtimes that probe UTS namespace isolation correctness, may observe the wrong value under simulacra's delegation model. | P2 known divergence: intentional design decision documented in the UTSNamespace type comment; affects any workload that relies on UTS namespace isolation being a snapshot. Workaround: the divergence is only visible before the child calls `sethostname()` — once owned, the namespace behaves identically to Linux. |
 | `clone(CLONE_NEWPID|CLONE_VM, ...)` is not rejected with EINVAL | Real Linux (since 3.8) rejects this flag combination in `copy_process()` with an explicit check: sharing a virtual address space (`CLONE_VM`) with a process in a different PID namespace (`CLONE_NEWPID`) is architecturally invalid and forbidden. This is a direct kernel-level prohibition, not a side-effect of exit-signal byte overlap (that explanation applies only to `clone(CLONE_NEWTIME)`, which is unrelated). Simulacra does not detect and reject this combination. | P3: OCI runtimes (runc, containerd, dockerd) never combine CLONE_NEWPID with CLONE_VM; affects only non-standard usage. Add EINVAL check at clone() entry when both CLONE_NEWPID and CLONE_VM are present in flags. |
-
----
-
-## Problem Statement
-
-Running privileged workloads — old Docker versions, full systemd, OS installers, Android
-userspaces, FUSE implementations — inside a stock unprivileged Docker container is effectively
-impossible today. Existing approaches all require host cooperation:
-
-- **User namespaces** (`CLONE_NEWUSER`): blocked by Docker's default seccomp profile.
-- **rootlesskit / slirp4netns**: require user namespaces; networking is slow and limited.
-- **gVisor (ptrace sandbox)**: requires `CAP_SYS_PTRACE`; its networking requires TUN/TAP.
-- **Kata Containers**: requires KVM or bare-metal hardware access.
-- **Docker-in-Docker (`--privileged`)**: requires `--privileged`, which is a security disaster.
-
-simulacra's goal: make `docker run --user 1000:1000 --security-opt no-new-privileges debian:trixie-slim
-/simulacra run --user 0:0 dockerd` work correctly, with no special outer privileges, no host kernel
-cooperation, no `--privileged`.
-
-The key insight is that the combination of ptrace (allowed in default Docker) and `PTRACE_SYSEMU`
-gives us the ability to intercept and service every syscall a guest process makes before the kernel
-ever sees it — including syscalls that Docker's seccomp profile would otherwise block, because
-PTRACE_SYSEMU: with `_TIF_SYSCALL_EMU` set, `syscall_trace_enter()` calls the ptrace hook then returns -1L immediately — seccomp is NEVER reached for PTRACE_SYSEMU intercepted syscalls. The outer Docker seccomp filter simply does not evaluate these syscalls.
-
----
-
-## Constraints: Vanilla docker run
-
-### What the Moby default seccomp profile actually allows
-
-Analyzed directly from `vendor/github.com/moby/profiles/seccomp/default.json` and
-`vendor/github.com/moby/profiles/seccomp/default_linux.go` in the Moby repository.
-
-**Unconditionally allowed (kernel >= 4.8, no capability required):**
-- `ptrace`, `process_vm_readv`, `process_vm_writev`
-
-  These were initially believed to be capability-gated, but the profile has two separate rules: an
-  unconditional allow on kernel >= 4.8 (the common case), and a second rule that adds `kcmp`,
-  `pidfd_getfd`, and `process_madvise` when `CAP_SYS_PTRACE` is present. The unconditional allow
-  is what makes simulacra's core mechanism work without special capabilities.
-
-- `seccomp` (the prctl/syscall): always allowed. This lets us install our own seccomp filters on
-  guest processes.
-
-**Blocked without `CAP_SYS_ADMIN`:**
-- `mount`, `umount`, `umount2`, `unshare`, `clone3`, `bpf`, `fanotify_init`, `fsconfig`, `fsmount`,
-  `fsopen`, `fspick`, `syslog`, `setdomainname`, `sethostname`, `setns`
-
-**`clone()` and namespace creation:**
-The profile uses `SCMP_CMP_MASKED_EQ` with `Value = ALL_NAMESPACE_FLAGS` and `ValueTwo = 0`. This
-means `(flags & ALL_NAMESPACE_FLAGS) == 0` — clone() is allowed only when NO namespace creation
-flags are set. Any namespace-creating clone() (even just `CLONE_NEWPID`) is blocked without
-`CAP_SYS_ADMIN`. This rules out real Linux namespaces entirely.
-
-  Note: `clone3` is special — it returns `ENOSYS` (errno 38) unconditionally (Moby's default
-  seccomp profile returns ENOSYS for all clone3 calls regardless of capability, forcing fallback
-  to clone()), which is the
-  standard signal for "fall back to clone()". **glibc handles ENOSYS gracefully (falls back to clone()).
-  musl libc (Alpine Linux) is also unaffected: musl 1.2.5 (Alpine 3.23, verified against upstream source)
-  does not use clone3 at all — thread/process creation uses the classic clone() syscall. Alpine containers
-  work correctly under the always-ENOSYS policy.** clone3 emulation is required only for runc 1.2+
-  CLONE_INTO_CGROUP atomic cgroup placement; see the known limitation entry for details.
-
-**Completely blocked (not in allowlist, default action is `SCMP_ACT_ERRNO`):**
-- `pivot_root`, `io_uring_setup` (and related), `init_module`, `finit_module`
-- **`userfaultfd` (syscall 323) — treat as ALLOW in Phase 2 BPF filter** (not in the blocked list).
-  Moby's default seccomp profile has included `userfaultfd` in its allowlist since Docker 23.0
-  (Moby commit adding gVisor support). Older Moby versions (pre-23.0) blocked it with ERRNO.
-  For Phase 2 targeting Docker 23.0+: classify as ALLOW (not USER_NOTIF — uffd creates a real
-  kernel fd that must be injected via NOTIF_ADDFD if intercepted; since simulacra has no uffd
-  virtualization, ALLOW is correct: the real kernel handles it, the guest gets a real fd). If
-  running on older Docker: uffd is blocked by outer ERRNO before USER_NOTIF fires — same as
-  io_uring. The Phase 2 BPF filter should ALLOW uffd; hybrid mode (PTRACE_SYSEMU) must intercept
-  it if injection is needed later. Default classification: ALLOW (passthrough to real kernel).
-
-**Key insight for eBPF and io_uring:** These are blocked by the outer seccomp with ERRNO. However,
-`ERRNO > USER_NOTIF` in seccomp priority ordering, so seccomp-unotify cannot intercept them.
-BUT: with `PTRACE_SYSEMU`, seccomp never runs — the kernel's `_TIF_SYSCALL_EMU` path returns early before seccomp evaluation. **Phase 2 limitation:** when the supervisor uses PTRACE_CONT instead of PTRACE_SYSEMU, seccomp DOES run for syscalls that go through as ALLOW; outer Docker seccomp ERRNO rules permanently block those syscalls even if simulacra has USER_NOTIF rules for them.
-**Extended Phase 2 impact:** This affects not just bpf()/io_uring/pivot_root, but ALL syscalls in the
-interception set that the outer Docker seccomp also blocks with ERRNO: `mount`, `umount`, `umount2`,
-`unshare` (ALL flags — Moby blocks the entire unshare syscall regardless of namespace flag), `fanotify_init`, `sethostname`, `setdomainname`, `init_module`, `finit_module`.
-In Phase 2 with vanilla `docker run`, these syscalls would get ERRNO from the outer seccomp before
-reaching USER_NOTIF — defeating UTS virtualization, virtual mount tables, fanotify, and module loading.
-**Resolution:** For Phase 2 to fully support these features, one of: (a) retain PTRACE_SYSEMU for the
-subset of interception-set syscalls that also have outer ERRNO rules (hybrid mode — adds complexity),
-(b) require `--security-opt seccomp=unconfined` in the docker run command for full Phase 2 feature set,
-or (c) document the degraded feature set (UTS virtualization, mount ops, modules) as Phase 2 limitations
-in vanilla `docker run` (same limitation as other seccomp-unotify implementations like rootlesskit).
-With PTRACE_SYSEMU, we can intercept and emulate `bpf()` and `io_uring_setup()` even in vanilla
-`docker run`. This is the same mechanism gVisor uses in its ptrace sandbox mode.
-
-### Default capabilities
-
-From `daemon/pkg/oci/caps/defaults.go`:
-
-```
-CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_FSETID, CAP_FOWNER, CAP_MKNOD, CAP_NET_RAW,
-CAP_SETGID, CAP_SETUID, CAP_SETFCAP, CAP_SETPCAP, CAP_NET_BIND_SERVICE,
-CAP_SYS_CHROOT, CAP_KILL, CAP_AUDIT_WRITE
-```
-
-Notable: `CAP_NET_RAW` is present **in the bounding/permitted set**. This enables `AF_PACKET`
-raw ethernet sockets for simulacra's Phase 5 networking foundation.
-**CAP_NET_RAW under --user 1000:1000:** when simulacra starts as UID 1000, the effective
-capability set is empty (no file caps, no ambient caps set by default). `socket(AF_PACKET, ...)` 
-requires CAP_NET_RAW in the **effective** set and returns EPERM without it. Phase 5 networking
-therefore requires EITHER: (a) running as UID 0 (`docker run --user 0:0`), OR (b) ambient
-capability setup — but NEITHER option is available for `--user 1000:1000` without extra configuration.
-**Option (b) [ambient capability setup] does NOT work for `--user 1000:1000`:** `PR_CAP_AMBIENT_RAISE`
-requires CAP_NET_RAW to already be in BOTH inheritable AND permitted sets. With `--user 1000:1000`
-and no file caps, the permitted set is empty — caps cannot be moved from bounding to permitted
-without CAP_SETPCAP in the effective set (which is also empty). `--cap-add NET_RAW` adds to
-bounding only. So option (b) is infeasible without additional setup (e.g., SUID file cap or
-Docker --cap-add with special cap-set manipulation). The practical prerequisite for Phase 5:
-run as UID 0 inside the container (`--user 0:0`), OR accept EPERM from AF_PACKET and fall back
-to TUN/TAP (if CAP_NET_ADMIN is available) or virtual-only networking. Document Phase 5
-prerequisites clearly in user-facing documentation.
-
-Not present: `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, `CAP_NET_ADMIN`, `CAP_BPF`.
-
-### Yama ptrace_scope
-
-With `ptrace_scope=1` (the common default on most Linux hosts), a process can ptrace its own
-descendants. Since simulacra forks the guest process, it IS the ancestor and can ptrace freely.
-This does not require `CAP_SYS_PTRACE`.
 
 ---
 
