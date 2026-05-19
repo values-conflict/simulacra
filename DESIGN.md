@@ -125,7 +125,6 @@ requires CGo must be rejected or replaced. This is a hard constraint, not a pref
 
 **CLI and library UX conventions:**
 
-```
 Exit codes:
   Guest exit code is propagated directly.
   Simulacra-specific errors use 125 (configuration error), 126 (cannot execute),
@@ -1576,7 +1575,6 @@ Plugin logging wire format:
   **`--log-output=/dev/null` still suppresses plugin error messages** — they route through
   the normal slog handler. The "bypass" applies only to `--log-level` filtering, not to
   `--log-output`. To see plugin error messages, do not use `--log-output=/dev/null`.
-```
 
 **Single static binary.** simulacra must be deployable by copying a single binary into a
 container image. No external runtime dependencies, no shared libraries, no plugin binaries
