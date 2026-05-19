@@ -273,9 +273,32 @@ Do not mix the two in the same constructor.
 
 ### Error handling
 
-Return errors; do not panic except for programmer errors (nil dereference,
-index out of bounds, invalid state that should never occur). A library
-that panics on bad input forces callers to use `recover`.
+Return errors. **Do not panic in library code** — not even for programmer
+errors. A panic in an exported function forces callers to use `recover`, which
+is fragile and untestable. A panic in a goroutine owned by a library
+terminates the whole process; callers cannot recover across goroutine
+boundaries. Always return a descriptive error instead.
+
+The only acceptable use of `panic` is in unexported package-level init
+expressions (`var _ = mustCompile(...)`, `init()`) where there is genuinely no
+caller to receive an error and the failure indicates a deployment
+misconfiguration that should halt the process at startup.
+
+Every `must*`/`Must*` helper must have a non-panic counterpart that returns an
+error. The panicking form is a thin wrapper:
+
+```go
+func compile(s string) (*regexp.Regexp, error) { return regexp.Compile(s) }
+func mustCompile(s string) *regexp.Regexp {
+    re, err := compile(s)
+    if err != nil { panic(err) }
+    return re
+}
+```
+
+Tests cover `compile` (the real logic); `mustCompile` is trivially verifiable
+by inspection. A `Must*` with no testable counterpart is untestable by
+definition and should not exist.
 
 Wrap errors with context using `fmt.Errorf("operation: %w", err)`. The `%w`
 verb makes the original error unwrappable via `errors.Is` and `errors.As`.
