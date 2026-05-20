@@ -1679,8 +1679,8 @@ Invalid values: startup error with clear message. Duplicate: startup error. Run-
 #### --unknown-syscall flag
 Controls behaviour when the guest executes a syscall that is neither in the interception set
 (USER_NOTIF) nor in the explicit ALLOW list. Valid values (case-sensitive):
-- **`passthrough+log`** — log the syscall number and pass through to the real kernel (DEFAULT)
-- **`enosys+log`** — log the syscall number and return ENOSYS (auditing without side effects)
+- **`passthrough+log`** — log the syscall number and pass through to the real kernel
+- **`enosys+log`** — log the syscall number and return ENOSYS (DEFAULT)
 - **`enosys`** — return ENOSYS without logging
 - **`passthrough`** — pass through silently (no log)
 
@@ -1701,8 +1701,10 @@ overhead is near-zero for standard workloads.
 every known Linux syscall at the time of implementation — no syscall may be silently
 unclassified. This serves a dual purpose: (1) it makes the catch-all a genuine safety net
 rather than a gap-filler, and (2) the classification process forces a design review of
-each syscall to determine whether it requires virtualization behavior. `passthrough+log` is
-the DEFAULT precisely because it makes classification gaps visible without breaking things.
+each syscall to determine whether it requires virtualization behavior. `enosys+log` is the
+DEFAULT because it makes classification gaps visible AND fails safely — unknown syscalls return
+ENOSYS rather than silently reaching the real kernel. `passthrough+log` remains available as an
+explicit opt-in for compatibility exploration where isolation is not required.
 Log at `debug` level a BPF filter compile summary: total entries, count per action
 (USER_NOTIF / ALLOW / ENOSYS-version-gated / ENOSYS-removed). Useful for verifying the
 filter matches expectations, especially when debugging `--kernel-version` gating behavior.
@@ -6458,7 +6460,7 @@ things during implementation. Any new "native fallback" must be explicitly revie
 - **`/proc/sys/net/*`**, **`/proc/sys/kernel/*`** — netns-wide or kernel-wide; sysctl writes affect shared state. Must be virtual.
 - **Kernel module loading** (`init_module`) — affects the host kernel; module loads affect the entire host kernel. Must be virtual.
 - **Abstract Unix socket namespace** — shared by all processes in the same outer container's network namespace. Must be virtual (or isolated via `--abstract-sockets`).
-- **Kernel keyring** (session/user/group keyrings) — shared beyond process boundary; `keyctl`/`add_key`/`request_key` are NOT intercepted under the default `--unknown-syscall=passthrough+log` policy — guest calls land directly on the host's user/session keyring and leak across simulacra instances. **This isolation gap is policy-dependent:** with `--unknown-syscall=enosys`, these syscalls return ENOSYS and do NOT leak; with `--unknown-syscall=passthrough+log` (the default), they passthrough and leak.
+- **Kernel keyring** (session/user/group keyrings) — shared beyond process boundary; `keyctl`/`add_key`/`request_key` are not yet in the interception set. With the default `--unknown-syscall=enosys+log` policy, these syscalls return ENOSYS and do NOT leak. **This isolation gap is policy-dependent:** with `--unknown-syscall=passthrough+log`, guest calls land directly on the host's user/session keyring and leak across simulacra instances. Virtual keyring implementation is planned future work — see "Virtual Keyring (Future Work)" in this section.
 - **`/proc/sys/kernel/randomize_va_space`** — container-wide; ASLR setting affects all container processes. Must be virtual.
 - **eBPF programs on real interfaces** — outer container's network namespace; TC/XDP hooks affect all traffic through the interface. Must be virtual.
 - **Real `sysfs` writes** (`/sys/`) — kernel-wide; most sysfs paths are kernel-global state. Must be virtual.
@@ -6497,6 +6499,13 @@ if caps.IsUID0 && caps.HasMknod {
 }
 ```
 
+**Supervisor file access rule:** Any supervisor file operation where the path is derived from
+guest-provided input (syscall register arguments, guest memory buffers, or paths constructed
+from guest state) MUST route through the VFS/`os.Root` pipeline. Direct host `open`/`openat`
+calls using guest-derived path strings are forbidden. A handler that needs a host file open
+bypassing the overlay requires an `// ISOLATION:` comment explaining the justification. See
+`coding-standards-go.md` § Security Invariants for the enforcement pattern in handler code.
+
 ### simulacra provides compatibility isolation, not security sandboxing (by default)
 
 simulacra is primarily a compatibility and capability-expansion tool. By default it is NOT a
@@ -6511,7 +6520,76 @@ guarantees for adversarial code. However, the gaps are addressable as opt-in har
 | Abstract Unix sockets shared across Simulations | Medium | **In-scope, Phase 2** — per-Simulation name mangling, default: `isolate+log` (matches `--abstract-sockets` flag default) |
 | SysV IPC shared across Simulations | Medium | Future work — virtualize per-Simulation (same pattern as PID namespaces) |
 | Network passthrough shares outer container's network namespace | Medium | Intentional in passthrough mode; virtual networking mode (planned as `--network=virtual` or similar — exact flag syntax is TBD for Phase 5) provides full isolation |
-| Supervisor bugs break all isolation | Inherent | Fundamental tradeoff of userspace kernel emulation; not fixable |
+| Supervisor bugs break all isolation | Inherent | Fundamental tradeoff of userspace kernel emulation. Blast radius is limited by capability drop post-setup and `openat2(RESOLVE_IN_ROOT)` for guest-derived paths — see "Capability drop lifecycle" below. |
+| Seccomp filter on supervisor (gVisor Sentry pattern) | Architecture | Known future hardening path; deferred indefinitely — Go runtime syscall usage makes maintaining a tight BPF filter impractical without a custom runtime build. |
+
+### Capability drop lifecycle
+
+After the overlay mount completes and ptrace attach begins (but before the event loop starts),
+the supervisor drops all capabilities not needed for ongoing operation. Retained capabilities:
+
+- **`CAP_SYS_PTRACE`** — always; required for all ptrace operations on the supervised process tree
+- **`CAP_MKNOD`** — required for device node creation in the overlay upper directory
+- **`CAP_CHOWN`** — required for file ownership operations in the overlay (fakeroot)
+- **`CAP_NET_ADMIN`** — retained only when virtual networking is active; dropped otherwise
+
+**`CAP_SYS_ADMIN`** is needed for the overlay mount itself and is dropped immediately after
+mount — before ptrace attach. All other capabilities (`CAP_SYS_MODULE`, `CAP_SYS_TIME`,
+`CAP_SYS_RAWIO`, `CAP_NET_RAW` except in virtual networking mode, etc.) are dropped at startup.
+
+Drop mechanism: `prctl(PR_SET_SECUREBITS, SECBIT_NO_SETUID_FIXUP | SECBIT_NOROOT |
+SECBIT_NOROOT_LOCKED | SECBIT_NO_SETUID_FIXUP_LOCKED)` followed by clearing the
+permitted/effective/inheritable capability sets to exactly the retained set. This is
+kernel-enforced: a capability dropped from the permitted set cannot be re-acquired.
+
+**Intent:** a supervisor bug that is exploited cannot leverage capabilities beyond what is
+listed above. An attacker controlling the supervisor cannot load kernel modules, manipulate the
+host network configuration, or perform other privileged operations outside the retained set.
+
+### Virtual Keyring (Future Work)
+
+Kernel keyring syscalls (`add_key` / syscall 248, `request_key` / 249, `keyctl` / 250) are
+not yet in the interception set. Under the default `--unknown-syscall=enosys+log` policy they
+return ENOSYS and do not leak. Under `--unknown-syscall=passthrough+log` they reach the real
+kernel and leak across simulation instances.
+
+**When implemented,** the virtual keyring will be a per-simulation in-memory store isolated at
+the simulation boundary. Design notes for the implementor:
+
+**Interception set:** `add_key` (248), `request_key` (249), `keyctl` (250).
+
+**Per-simulation keyring hierarchy:**
+
+| Special keyring | Real kernel meaning | Virtual model |
+|---|---|---|
+| `@t` (thread) | per-thread | per-guest-thread; not inherited across fork |
+| `@p` (process) | per-process | per-virtual-process |
+| `@s` (session) | shared across login session | per-simulation isolation boundary |
+| `@u` (user) | per-UID | per-simulation virtual-UID |
+| `@us` (user-session) | per-UID | per-simulation virtual-UID |
+| `@g` (group) | per-GID | per-simulation virtual-GID |
+
+Session/user/user-session/group keyrings are inherited by reference (refcounted) across fork.
+Thread keyring is not inherited.
+
+**`keyctl` commands — implement:** `KEYCTL_GET_KEYRING_ID`, `KEYCTL_JOIN_SESSION_KEYRING`,
+`KEYCTL_UPDATE`, `KEYCTL_REVOKE`, `KEYCTL_DESCRIBE`, `KEYCTL_CLEAR`, `KEYCTL_LINK`,
+`KEYCTL_UNLINK`, `KEYCTL_SEARCH`, `KEYCTL_READ`, `KEYCTL_SETPERM`, `KEYCTL_CHOWN`,
+`KEYCTL_GET_SECURITY` (stub with empty label).
+
+**`keyctl` commands — ENOSYS:** `KEYCTL_INSTANTIATE`, `KEYCTL_NEGATE`,
+`KEYCTL_ASSUME_AUTHORITY` (request-key daemon protocol), `KEYCTL_SESSION_TO_PARENT`,
+`KEYCTL_REJECT`, DH/asymmetric operations.
+
+**Key types — implement:** `user` (arbitrary byte payload), `keyring` (link list), `logon`
+(write-only by design; treat as `user` with read restricted). `big_key` aliases to `user`.
+
+**Key types — ENOSYS for payload operations:** `asymmetric`, `pkcs8`, `dns_resolver`,
+`rxrpc_s`.
+
+**Data structure:** `map[int32]*virtualKey` per simulation; serial numbers from a
+per-simulation counter starting at 1 (0 is reserved for special-keyring aliases by the real
+kernel); GC on revoke and on unlink from all keyrings.
 
 **`SECCOMP_USER_NOTIF_FLAG_CONTINUE`:** when the supervisor wants to allow a USER_NOTIF
 syscall to actually execute in the real kernel (passthrough mode via seccomp-unotify), it
@@ -14823,10 +14901,10 @@ const (
 
 type UnknownSyscallPolicy int
 const (
-    UnknownSyscallPassthroughLog UnknownSyscallPolicy = iota  // log + passthrough (DEFAULT)
-    UnknownSyscallEnosysLog                                    // log + ENOSYS
-    UnknownSyscallEnosys                                       // ENOSYS without logging
-    UnknownSyscallPassthrough                                  // passthrough silently
+    UnknownSyscallEnosysLog      UnknownSyscallPolicy = iota  // log + ENOSYS (DEFAULT)
+    UnknownSyscallPassthroughLog                              // log + passthrough
+    UnknownSyscallEnosys                                      // ENOSYS without logging
+    UnknownSyscallPassthrough                                 // passthrough silently
 )
 
 type ResidualMode int

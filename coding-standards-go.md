@@ -743,6 +743,43 @@ package's purpose and the main entry points.
 
 ---
 
+## Security Invariants
+
+These are hard correctness and security requirements for syscall handler code, not style
+preferences. Violating them introduces TOCTOU vulnerabilities.
+
+### Copy-once for guest memory
+
+All reads from guest process memory (`process_vm_readv` or equivalent) MUST happen exactly
+once per syscall dispatch, at entry, before any handling logic runs. Work only from the
+resulting Go struct or byte slice — never re-read from guest memory after the initial copy.
+
+**Why:** the guest runs concurrently with the supervisor. Memory that is read and validated may
+be modified by the guest before it is acted on. This is the classic double-fetch / TOCTOU
+pattern and it is exploitable.
+
+**API implication:** the syscall dispatcher must pass pre-copied argument structs to handlers,
+not raw guest addresses. A handler receiving a `SyscallArgs` struct cannot accidentally
+re-read guest memory because the interface provides no way to do so. Additional memory reads
+within a handler (e.g. reading an `iovec` array pointed to by a register argument) must go
+through a single-use `GuestMemReader` that returns a copy and cannot be called again for the
+same dispatch.
+
+### All guest-derived paths must route through the overlay
+
+Any supervisor file open where the path is derived from a guest-provided argument MUST be
+routed through the VFS overlay pipeline. Direct host `open`/`openat` calls using guest-derived
+path strings are forbidden.
+
+The VFS layer enforces this structurally via `os.Root` / `openat2(RESOLVE_IN_ROOT)`. If a
+handler appears to need a host file open that bypasses the overlay, reconsider the design —
+do not add a direct open with a comment.
+
+Exceptions require an `// ISOLATION:` comment explaining which invariant was checked and why
+the bypass is safe.
+
+---
+
 ## Notes for LLM Assistants
 
 When generating or editing Go code in this project:
