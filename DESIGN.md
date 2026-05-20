@@ -432,11 +432,13 @@ entry with no `=`):** if a comma-separated token in the `--plugin` value has no 
 it is a startup error: "invalid plugin option `&lt;token&gt;`; expected key=value format." **Key character restrictions:**
 keys must match `[a-zA-Z][a-zA-Z0-9_-]*` — only alphanumerics, underscores, and hyphens
 are allowed; commas, `=`, dots, slashes, spaces, and all other characters are a startup
-error. (Values are less restricted: they may contain any character except commas.
+error. (Values are less restricted: they may contain any character except unquoted commas.
+A value enclosed in double quotes may contain commas and literal `=` signs;
+RFC 4180 doubling (`""`) represents a literal double-quote inside a quoted value.
 
-**Values
-MAY contain `=`** — parsing splits each comma-separated token on the FIRST `=` only, so
-`key=val=ue` gives value `val=ue`.)
+**Values MAY contain `=`** — parsing splits each comma-separated token on the FIRST `=`
+only, so `key=val=ue` gives value `val=ue`. This applies outside quotes; inside a quoted
+value the first-`=` rule does not apply since the token boundary is the closing quote.)
 
 **Duplicate plugin names** (two `--plugin foo=...` flags with the same name): startup
 error — "duplicate plugin name `foo`: `--plugin foo=...` specified more than once;
@@ -616,10 +618,20 @@ of the partial comma-separated string.
 
 ```
 --mount type=bind,src=PATH,dst=PATH[,ro][,rw][,residual=VALUE][,overlay]
+              [,nodev][,noexec][,nosuid]
 --mount type=tmpfs,dst=PATH[,ro][,rw][,overlay][,size=N][,nr_inodes=N][,mode=OCTAL]
               [,uid=N][,gid=N][,noatime][,relatime][,strictatime][,noexec][,nosuid]
               [,nodev][,mpol=POLICY][,huge=VALUE]
 ```
+
+**Quoted values in mount options:** a value enclosed in double quotes may contain commas
+and literal `=` signs. RFC 4180 CSV quoting applies: a literal double-quote inside a
+quoted value is represented as `""` (two consecutive double-quotes), NOT `\"`. This is
+the same format produced by jq's `@csv` filter and parsed by Go's `encoding/csv`. Examples:
+`--mount 'type=bind,src=/foo,dst=/bar,label="my,label"'` (comma in value);
+`--mount 'type=bind,src=/foo,dst=/bar,desc="say ""hello"""'` (`""` encodes a literal `"`).
+The same CSV quoting rules apply
+to `--plugin` key-value pairs.
 
 Valid `residual=` values for `type=bind`: `on` (aliases: `true`), `off` (aliases: `false`, `ignore`), `ro`. Any other value (including `recursive` and `ro-recursive`, which are reserved for future use) produces the generic invalid-value error.
 (type=tmpfs: in-process MemBackend; no src= allowed; `,rw` accepted as redundant no-op
@@ -637,10 +649,17 @@ confirming the default and this must not produce an error.)
 have no source path." Silently ignoring `src=` is wrong — it would hide a likely configuration
 error (e.g., a user who mistakenly writes `--mount type=tmpfs,src=/foo,dst=/tmp`).
 
-**Tmpfs-specific options on `type=bind`:** `size=`, `nr_inodes=`, `mode=`, `uid=`, `gid=`,
-`noatime`, `relatime`, `strictatime`, `noexec`, `nosuid`, `nodev`, `mpol=`, `huge=` are
-valid only on `type=tmpfs`. Any of these options on `type=bind` produces the generic
-unknown-option error.
+**Mount flags valid on `type=bind` and `type=<plugin>`:** `nodev`, `noexec`, `nosuid`
+are accepted on `type=bind` and plugin mount types. Enforcement is VFS-level (identical
+to `type=tmpfs`):
+- **`nodev`:** EACCES when a guest opens a device node (S_IFBLK or S_IFCHR) on this mount.
+- **`noexec`:** EACCES at `execve()` for any file on this mount.
+- **`nosuid`:** setuid/setgid bits are cleared on exec from this mount.
+Phase 2+ implementation note — VFS enforcement required at the relevant syscall handlers.
+
+**Tmpfs-specific options not valid on `type=bind`:** `size=`, `nr_inodes=`, `mode=`,
+`uid=`, `gid=`, `noatime`, `relatime`, `strictatime`, `mpol=`, `huge=` are valid only on
+`type=tmpfs`. Any of these options on `type=bind` produces the generic unknown-option error.
 Note: `residual=` is also parsed for type=tmpfs even though the canonical syntax above omits
 it. The parser must accept `residual=<value>` on tmpfs and reject any value other than
 `residual=off` with the generic invalid-value error.
@@ -706,6 +725,10 @@ normalized to bytes). The kernel enforces everything natively.
 Future: `residual=recursive` and `residual=ro-recursive` (walk parent directories of `src`
 to find additional Residual files) are reserved names — treated as unrecognized values today,
 producing the generic invalid-value error.
+Future: uid/gid mapping for `type=bind` (e.g. a `uid-shift=N` option to remap file
+ownership on-access without per-file Residual entries). Useful for mounting host directories
+owned by different UIDs into a virtual-root guest. Interaction with the Residual is not yet
+designed; deferred.
 Missing src on type=bind: startup error (not auto-created): "src= is required for
 type=bind; a bind mount must specify a source path (e.g., --mount type=bind,src=/host/path,dst=/guest/path)."
 Missing dst: synthesized as a virtual directory in the VFS — simulacra intercepts all VFS
