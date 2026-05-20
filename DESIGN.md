@@ -308,6 +308,7 @@ and assert on log output.
     `--log-level=error` mode — the three-level `warn|info|debug` progression is the
     intentional user-facing contract. Operators who want minimal output should use
     `--log-level=warn` (the default), not a hypothetical `error` level.
+Duplicate: startup error.
 
 **`--log-output=PATH`** — redirect simulacra's own log output to PATH instead of stderr. Special values (exact string match only — no path normalization):
 
@@ -321,6 +322,7 @@ Any other value (including `//dev/null`, symlinks resolving to /dev/null, etc.) 
 **Runtime write failure:** if a write to the open log file fails during operation (ENOSPC, EIO, network filesystem disconnect, etc.), the `slog.Handler` must: (1) write one diagnostic message directly to `os.Stderr` — `simulacra: log write failed: <err>; further log output will be discarded` — then (2) permanently switch to the discard handler for all subsequent log calls. The supervisor continues running. Do NOT crash on log write failure; logs are observability, not correctness. Do NOT retry or re-open the file; that complexity is not worth the risk of masking the actual error. Implementation: the custom `slog.Handler` (with its atomic discard-on-failure logic) is constructed once at startup; all other code calls slog normally, without knowledge of the output destination or the failure-switch mechanism.
 
 `--log-level=off` is not valid; use `--log-output=/dev/null` to suppress all log output.
+Duplicate: startup error.
 
 **Log level conventions — apply these when adding any new log call:**
 
@@ -949,6 +951,7 @@ Future: username form (`--user www-data`). Resolution requires parsing `/etc/pas
 the guest's VFS, which isn't available at flag-parse time. Shell expansion is the idiomatic
 workaround: `--user "$(getent passwd www-data | cut -d: -f3,4)"`. Also raises questions about
 supplementary groups and nsswitch/LDAP. Both are future work.
+Duplicate: startup error.
 
 #### --color flag
 --color=auto|always|never  (default: auto)
@@ -984,6 +987,7 @@ with no real file fd — there is no fd to call `isatty()` on. In this case, tre
 **`--log-output=-` (stdout):**
 log output goes to `os.Stdout`; `--color=auto` performs `isatty()` on `os.Stdout.Fd()` (not
 on `os.Stderr`). If stdout is a TTY, color is enabled; if it is a pipe or file, no color.
+Duplicate: startup error.
 
 #### --hostname flag
 Default: delegates to the live host hostname (via the UTSNamespace delegation chain — NOT
@@ -1011,6 +1015,7 @@ is unused. Simulacra always initialises the virtual domainname to `"(none)"` reg
 the host value (inheriting the host's NIS domain into the guest would be surprising).
 No `--domainname` CLI flag is provided since NIS is not relevant to most simulation workloads;
 library users may set it via `WithDomainname` if needed.
+Duplicate: startup error.
 
 #### --kernel-version flag
 Format: MAJOR.MINOR[.PATCH] (e.g. 5.15 or 5.15.0). PATCH defaults to 0 if omitted.
@@ -1078,6 +1083,7 @@ table (see `--unknown-syscall` flag and the module registry pattern) carries a `
 Syscalls where `Since > hostVersion` return ENOSYS naturally from the real kernel; no BPF
 rule is needed. This gives `--kernel-version` real enforcement at the syscall boundary, not
 just at the `uname()` return value.
+Duplicate: startup error.
 
 #### Invocation
 simulacra run [flags] [--] command [args...]  (primary form; `--` optional unless the
@@ -1340,7 +1346,7 @@ non-capability-name token; any other non-cap-name value is an error.
 --ulimit type=soft:hard  (e.g. --ulimit nofile=1024:1024)
 Single-value form `--ulimit nofile=1024` (no colon) sets both soft and hard to the same
 value, matching Docker syntax. Multiple --ulimit flags allowed; duplicate resource names
-follow last-wins per the universal key=value flag rule.
+are a startup error: `"duplicate --ulimit resource '<name>': specified more than once; use a single --ulimit <name>=soft:hard to set the value."`
 
 **Unlimited/infinity:** use `-1` to set RLIM_INFINITY, matching Docker CLI syntax:
 `--ulimit nofile=1024:-1` (soft=1024, hard=unlimited) or `--ulimit nofile=-1` (both unlimited).
@@ -1393,7 +1399,7 @@ dedicated flag given that path is left for Phase 5 design.
               real host PIDs. Default: virtual PID namespace (always, unless --pid=host).
               Invalid values (any value other than `host`): startup error:
               `invalid --pid value '<value>'; only 'host' is accepted.`
-              Run-specific flag.
+              Duplicate: startup error. Run-specific flag.
 
 #### --time flag
 Sets the virtual REALTIME clock. Full value format and semantics: see the Time Virtualization
@@ -1405,6 +1411,7 @@ format, absolute timestamps before ~year 1678 (below int64 nanoseconds minimum) 
 (pre-Unix-epoch) timestamps in the range 1678–1969 ARE valid — the lower bound is ~1678,
 not 1970. The exact
 error message format follows the pattern from ParseTime: "invalid --time value `<input>`: <reason>".
+Duplicate: startup error.
 
 #### --time-mode flag
 Controls virtual clock behaviour: `paused` (no aliases — the clock starts at a fixed value
@@ -1472,6 +1479,7 @@ supplied `--time-mode`. Only when Changed is true should `timeModeExplicit=true`
 `NewSimulation`. This is required for the absolute-timestamp → paused default logic: if Changed
 is false AND `--time @absolute` is given, NewSimulation applies the default (paused); if Changed
 is true, the explicit value wins.
+Duplicate: startup error.
 
 #### --cgroup-mode flag
 Valid values: v1, v2, hybrid (case-sensitive). Default: v2.
@@ -1482,7 +1490,7 @@ Valid values: v1, v2, hybrid (case-sensitive). Default: v2.
     by default; necessary when the target workload probes for both v1 controllers and the v2
     unified interface simultaneously)
 
-Invalid values: startup error with clear message. Run-specific flag.
+Invalid values: startup error with clear message. Duplicate: startup error. Run-specific flag.
 
 #### --env flag
 - **`--env KEY=VAL`** — set an environment variable in the guest. Repeatable.
@@ -1491,12 +1499,31 @@ Invalid values: startup error with clear message. Run-specific flag.
 Default: inherit the supervisor's environment.
 
 **Duplicate keys: last value wins.** `--env FOO=bar --env FOO=baz` → `FOO=baz`.
-This is the universal rule for all key=value flags (`--env`, `--plugin`, etc.); no flag
-deviates from last-wins without an explicit note.
+**`--env` is the only repeatable flag where last-wins for a duplicate key is
+intentionally correct** — `--env FOO=bar --env FOO=baz` → `FOO=baz` is the expected
+and useful behavior. No other flag shares this semantic; `--env` is the explicit exception.
 
-**Exception: `--mount`** deviates for
-non-overlay mounts at the same `dst=` — those are startup errors, not last-wins (see
-the `--mount` section "Multiple mounts at the same dst"). Run-specific flag.
+All other repeatable flags accumulate distinct entries (each occurrence adds a layer,
+mount, or resource by position or unique key) and treat same-key duplicates as startup
+errors: `--plugin` errors on duplicate names, `--ulimit` errors on duplicate resource
+names, `--mount` errors on duplicate non-overlay `dst=` values.
+
+**Bitset flags** (`--cap-add`, `--cap-drop`) are set operations: each occurrence unions
+its argument into the add or drop set. Conflict detection applies (see
+`--cap-add`/`--cap-drop` section); the rules there supersede this general description.
+
+**Single-valued flags** (flags that set one scalar value) are a **startup error** if
+specified more than once. Affected flags: `--hostname`, `--user`, `--log-level`,
+`--log-output`, `--color`, `--kernel-version`, `--uname-machine`, `--abstract-sockets`,
+`--unknown-syscall`, `--pid`, `--time`, `--time-mode`, `--cgroup-mode`, and `--ulimit`
+for the same resource name.
+
+**Boolean flags** (`--read-only`, `--in-memory`, `--env-clear`) are idempotent —
+specifying twice is equivalent to specifying once; no error.
+
+**Exception: `--mount`** deviates for non-overlay mounts at the same `dst=` — those
+are startup errors, not last-wins (see the `--mount` section "Multiple mounts at the
+same dst"). Run-specific flag.
 
 **Future:** `--env-raw KEY=VAL` will append to the environ list without deduplication, for
 cases where truly duplicate or order-sensitive environ entries are needed (unusual; semantics
@@ -1560,6 +1587,7 @@ Unlike `--hostname`, there is NO delegation chain for `machine`: the default rea
 host uname() once at startup and stores it. This is correct because machine architecture is
 static (unlike hostname, which can change on the host). NOTE: `machine` is NOT per-UTS-
 namespace — all processes in all UTS namespaces see the same machine string from uname().
+Duplicate: startup error.
 
 #### --abstract-sockets flag
 Controls isolation of abstract Unix domain sockets (names beginning with \0).
@@ -1574,7 +1602,7 @@ Valid values (case-sensitive):
 **Combinator ordering is canonical:** `isolate+log` and `deny+log` are the only valid forms;
 reversed forms (`log+isolate`, `log+deny`) are invalid and produce a startup error. The
 first component is the primary action; `+log` appends logging. Case-sensitive; no spaces.
-Invalid values: startup error with clear message. Run-specific flag.
+Invalid values: startup error with clear message. Duplicate: startup error. Run-specific flag.
 
 #### --unknown-syscall flag
 Controls behaviour when the guest executes a syscall that is neither in the interception set
@@ -1586,7 +1614,7 @@ Controls behaviour when the guest executes a syscall that is neither in the inte
 
 **Combinator ordering is canonical:** `passthrough+log` and `enosys+log` are the only valid
 combined forms; reversed forms (`log+passthrough`, `log+enosys`) are invalid startup errors.
-Invalid values: startup error with clear message. Run-specific flag.
+Invalid values: startup error with clear message. Duplicate: startup error. Run-specific flag.
 
 **Phase 2+ implementation — BPF catch-all:** the Phase 2 BPF filter classifies every known
 Linux syscall as either `SECCOMP_RET_USER_NOTIF` (intercepted) or `SCMP_ACT_ALLOW`
