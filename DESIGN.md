@@ -1226,7 +1226,9 @@ entirely additive — cobra's flag formatting code is unchanged and maintained u
 Man pages and web docs use cobra's doc.GenManTree()/GenMarkdownTree() which recurse
 correctly by default.
 
-**`simulacra oci-runtime {create,start,state,kill,delete,exec}`** — Phase 7 future work. See the OCI Runtime Interface section for the user-story framing and the Open Questions and Future Work section for the full implementation design, including known cobra/flag complexity hurdles.
+**`simulacra oci-runtime {create,start,state,kill,delete}`** — Phase 7 future work;
+implemented as a standalone shell script `simulacra-oci-runtime`. `exec` is deferred to
+daemon mode. See OCI Runtime Interface section for user-story framing.
 
 **`simulacra completion {bash,zsh,fish,powershell}`** — Cobra's standard shell completion generation subcommand. Must be exposed so users can install completion scripts (e.g., `simulacra completion bash > /etc/bash_completion.d/simulacra`). Document installation instructions in the man page and README.
 
@@ -10722,10 +10724,10 @@ infrastructure, not a flagship feature.
 
 ### Implementation
 
-**Future work (Phase 7).** The full implementation design — subcommand structure, cobra global
-flag collision handling, OCI state JSON, and exec daemon mode — is documented in the Open
-Questions and Future Work section under "OCI runtime interface
-implementation." All of that material is preserved there as reference for when Phase 7 begins.
+**Future work (Phase 7).** Standalone shell script `simulacra-oci-runtime` using `jq` to
+parse `config.json`; state persisted to `$XDG_RUNTIME_DIR/simulacra/<container-id>/` (or
+`/run/simulacra/` fallback). Registered directly as the runtime binary. `exec` is deferred
+to daemon mode; v1 returns a clear error. See Phase 7 section for full design.
 
 ---
 
@@ -13396,8 +13398,20 @@ Tier 3 (binary, GOCOVERDIR):
 
 **Goal:** `docker run --runtime simulacra ubuntu bash` works.
 
-**Implementation:**
-- `simulacra oci-runtime create/start/state/kill/delete` subcommands
+**Phase 7 v1 — shell implementation:**
+`simulacra-oci-runtime` is a standalone shell script handling `create`/`start`/`state`/
+`kill`/`delete` using `jq` to parse `config.json` and translate to `simulacra run` flags.
+State persisted to `$XDG_RUNTIME_DIR/simulacra/<id>/` (or `/run/simulacra/<id>/` fallback).
+No symlink needed — the script IS the binary. This approach makes the `config.json` → flag
+translation explicit and auditable. Graduate to Go when `exec` support or production
+reliability is needed.
+
+**`exec` deferred to daemon mode:** requires joining a running simulation's process
+namespace via daemon API. The v1 shell implementation returns a clear error for `exec`
+referencing the tracking issue. The `Container` abstraction is interface-shaped for future
+daemon-mode `exec` without redesign.
+
+**Go implementation:**
 - OCI `config.json` parsing (`github.com/opencontainers/runtime-spec/specs-go`)
 - Configure `Container` from OCI spec: capabilities, seccomp, user, environment, mounts,
   hostname, cgroup path
