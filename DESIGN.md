@@ -577,6 +577,18 @@ Canonical: `type=bind|tmpfs|<plugin-name>,...,src=PATH,dst=PATH` — a comma-sep
 micro-format. `type=<plugin-name>` is valid when that plugin is loaded via `--plugin`; plugin
 mount types extend the closed `bind|tmpfs` set.
 
+**`type=devtmpfs` and `type=proc` are not valid `--mount` type values** and produce a
+startup error: "unknown mount type '<type>'; valid types are bind, tmpfs, and registered
+plugin names." This is intentional: `--mount` configures the supervisor's initial VFS
+layer setup before the simulation starts, not a guest-facing syscall. The types `devtmpfs`
+and `proc` are not VFS layers the supervisor can configure pre-launch.
+
+**Note:** inside a running simulation, `mount -t devtmpfs` and `mount -t proc` DO work —
+the guest's `mount(2)` syscall is intercepted by the supervisor, which handles both types
+natively (see /dev/ and /proc virtualization sections). This is a meaningful distinction:
+`--mount type=X` is a host-side VFS configuration flag; `mount -t X` inside the guest is
+a runtime syscall the supervisor interprets and fulfills.
+
 **If `type=<plugin-name>` is used without a
 corresponding `--plugin <plugin-name>=...` flag:** startup error: "unknown mount type
 '<plugin-name>'; register the plugin first (via `--plugin <plugin-name>=<path>` or
@@ -1791,13 +1803,17 @@ To inject a syscall into a running guest process, the supervisor uses ptrace:
   tracking only (so guest `getrlimit(RLIMIT_NPROC)` returns the correct value), but skip
   the `unix.Prlimit` call entirely. This applies to BOTH Phase 1 and Phase 2.
 
-Cgroup <pid>:
-  In all cgroup paths (e.g. /sys/fs/cgroup/simulacra-<pid>/), <pid> is the
-  SUPERVISOR'S REAL HOST PID (os.Getpid()), formatted as a DECIMAL INTEGER
-  (e.g. PID 6827 → "simulacra-6827/"). This is distinct from Simulation.ID
-  (which formats the same PID as zero-padded 8-digit lowercase hex for abstract
-  socket mangling — e.g. "sim-00001aab-"). This value is stable for the
-  lifetime of the supervisor process and unique on the host.
+Simulation ID (<simID>):
+  Each `Simulation` is assigned a unique ID at `NewSimulation` time:
+  `fmt.Sprintf("%d-%d", os.Getpid(), N)` where N is a package-level
+  `sync/atomic` counter incremented per `NewSimulation` call (starting at 0).
+  For the common single-simulation case: "6827-0". For library mode with
+  multiple concurrent simulations in the same process: "6827-0", "6827-1", etc.
+  This ID is used in ALL resource names that must be unique per simulation
+  instance: cgroup paths, tmpfs backing paths, and abstract socket prefixes
+  (`Simulation.ID`). Using bare `os.Getpid()` would cause collisions when
+  multiple `NewSimulation` calls share a process (Go test parallelism,
+  library-mode applications).
 
 Plugin logging wire format:
   Log messages are sent over the plugin socketpair as length-prefixed JSON:
@@ -1958,6 +1974,20 @@ of any kind. Everything is in-process goroutines.
 This matters for the simulation model: simulacra IS the init for every guest process tree.
 Every guest process is a child of the supervisor. No pre-existing daemons or sockets are needed.
 
+**Library mode: multiple simulations per process.** When `NewSimulation` is called more
+than once in the same process (e.g. parallel Go tests, library-mode applications), each
+`*Simulation` runs its own independent goroutine tree sharing the same OS process. Key
+implications:
+- **SIGCHLD:** SIGCHLD is process-global. A single process-level `signal.Notify` channel
+  must receive all SIGCHLD events and dispatch by host PID to the owning `*Simulation`'s
+  wait4 loop. Each `*Simulation` registers its guest host PIDs in a process-global
+  `map[int]*Simulation` (protected by a sync.RWMutex) at fork time and deregisters at exit.
+  The dispatcher goroutine routes each SIGCHLD to the correct `*Simulation`'s event channel.
+- **Shared Residuals:** two simulations using the same overlay directory is an unsupported
+  configuration regardless of library mode; flock provides best-effort protection.
+- **Cgroup and tmpfs paths:** use `<simID>` (not bare PID) so each simulation instance
+  allocates its own kernel resources without collision.
+
 ### ptrace threading constraint
 
 **Critical:** All ptrace() calls must come from the SAME OS thread — the one that established
@@ -2111,6 +2141,16 @@ in Phase 2 when seccomp-unotify is added. Pure ptrace setup:
 `PTRACE_O_EXITKILL` is essential: if the supervisor crashes or is killed, all guest processes
 are automatically killed. Without it, orphaned guest processes would continue running with no
 one servicing their syscalls, hanging forever.
+
+**Orphan reaping:** the supervisor is the real kernel parent of all guest processes (via
+ptrace). When a guest process exits without reaping its children, those children become
+orphans at the virtual process model level. At the real kernel level, the supervisor (as
+their kernel parent) receives SIGCHLD and reaps them via `wait4`. The supervisor removes
+the orphaned processes from the virtual process table and synthesizes any required SIGCHLD
+to the virtual grandparent. No user action is required — the supervisor handles all orphan
+cleanup transparently, regardless of whether virtual PID 1 of the namespace has exited.
+For short-lived commands like `simulacra run tar ...`, this means the supervisor correctly
+cleans up any subprocesses that tar spawned, with no tini/dumb-init required.
 
 ### Phase 2 shim sequence (seccomp-unotify optimization)
 
@@ -3602,14 +3642,14 @@ Detection order (each result cached for the supervisor's lifetime):
 Log at `debug` level which tier was selected and why.
 
 **Tier 1 mount management:** the supervisor mounts at
-`/proc/self/fd/<tmpdir_fd>/simulacra-<pid>/mnt-<mountID>/` (or a path under `$TMPDIR`).
+`/proc/self/fd/<tmpdir_fd>/simulacra-<simID>/mnt-<mountID>/` (or a path under `$TMPDIR`).
 Mount options are constructed from the user-supplied `type=tmpfs` options (`size=`, `mode=`,
 `nr_inodes=`, etc.) and passed verbatim to the kernel. The supervisor tracks all tier-1 mounts
 and calls `umount2(MNT_DETACH)` on each at supervisor exit. `MNT_DETACH` ensures cleanup even
 if the mount is busy at exit time.
 
 **Tier 2 backing directory allocation:** each tmpfs mount using a real host directory gets a
-subdirectory named by mount ID: `<candidate>/simulacra-<pid>/mnt-<mountID>/`. Since
+subdirectory named by mount ID: `<candidate>/simulacra-<simID>/mnt-<mountID>/`. Since
 `Simulation.nextMID` is a globally unique monotonic counter across all namespaces and all
 `mount()` calls, multiple `--tmpfs` mounts and runtime guest `mount("tmpfs", ...)` calls all
 get distinct backing directories with no collision.
@@ -5408,15 +5448,15 @@ tracking them virtually. This provides kernel-enforced resource limits, not just
 
 cgroupv2 has a "no internal process" constraint: a non-root cgroup cannot simultaneously have
 processes AND sub-cgroups with controllers enabled. This means we cannot simply write the
-supervisor PID into `simulacra-<pid>/cgroup.procs` and then also create container sub-cgroups
+supervisor PID into `simulacra-<simID>/cgroup.procs` and then also create container sub-cgroups
 under it — that would trigger the constraint. The solution (the same pattern used by Moby's
 `hack/dind` script) is a two-level structure: the supervisor lives in a `parent/` sub-cgroup,
 and the guest's cgroup namespace root is `child/` — containers live in `child/docker/<id>/`.
-The `simulacra-<pid>/` node itself has no processes.
+The `simulacra-<simID>/` node itself has no processes.
 
 ```
 /sys/fs/cgroup/
-    simulacra-<pid>/                         ← internal node, NO processes
+    simulacra-<simID>/                         ← internal node, NO processes
         cgroup.subtree_control: +memory ...
         parent/
             cgroup.procs: [supervisor PIDs]  ← supervisor lives here; not visible to guests
@@ -5448,7 +5488,7 @@ processes will inherit their parent's cgroup — so subsequent exec/healthcheck 
 **Cgroup layout — two sub-cgroups, generic naming:**
 
 ```
-/sys/fs/cgroup/simulacra-<pid>/
+/sys/fs/cgroup/simulacra-<simID>/
     parent/     ← simulacra supervisor lives here; not visible to guests
     child/      ← the guest's entire cgroup namespace root
         docker/                   ← created by dockerd transparently
@@ -5458,9 +5498,9 @@ processes will inherit their parent's cgroup — so subsequent exec/healthcheck 
 ```
 
 **Path translation rule (simple and generic):** Any cgroup path a guest process accesses is
-translated by stripping `/sys/fs/cgroup/` and prepending `/sys/fs/cgroup/simulacra-<pid>/child/`.
+translated by stripping `/sys/fs/cgroup/` and prepending `/sys/fs/cgroup/simulacra-<simID>/child/`.
 This is transparent — dockerd creates `/sys/fs/cgroup/docker/<id>/` and gets
-`simulacra-<pid>/child/docker/<id>/` without knowing. No special-casing of `/docker/` needed.
+`simulacra-<simID>/child/docker/<id>/` without knowing. No special-casing of `/docker/` needed.
 `child/` absorbs any path structure the guest imposes.
 
 **Where does dockerd sit?** After step 3 below, the supervisor is in `parent/`. When we fork
@@ -5470,39 +5510,39 @@ never sees `parent/`.
 
 **Startup sequence:**
 ```
-1. If `/sys/fs/cgroup/simulacra-<pid>/` already exists (PID reuse after supervisor crash
+1. If `/sys/fs/cgroup/simulacra-<simID>/` already exists (PID reuse after supervisor crash
    left stale directories), clean it up with bottom-up rmdir (NOT os.Remove — cgroupfs dirs
    are not removable with unlink):
-   a. Write all PIDs from .../simulacra-<pid>/parent/cgroup.procs and .../child/cgroup.procs
+   a. Write all PIDs from .../simulacra-<simID>/parent/cgroup.procs and .../child/cgroup.procs
       back to /sys/fs/cgroup/cgroup.procs (to empty the cgroup before rmdir)
-   b. unix.Rmdir(".../simulacra-<pid>/child/") — fails if still non-empty (log + abort)
-   c. unix.Rmdir(".../simulacra-<pid>/parent/") — same
-   d. unix.Rmdir(".../simulacra-<pid>/") — same
+   b. unix.Rmdir(".../simulacra-<simID>/child/") — fails if still non-empty (log + abort)
+   c. unix.Rmdir(".../simulacra-<simID>/parent/") — same
+   d. unix.Rmdir(".../simulacra-<simID>/") — same
    On failure (rmdir returns error after moving PIDs): **except in the EPERM-fallback
    cleanup path** (where errors are ignored as best-effort), fatal exit with "stale cgroup
-   /sys/fs/cgroup/simulacra-<pid>/ from prior crash could not be cleaned; manual cleanup
+   /sys/fs/cgroup/simulacra-<simID>/ from prior crash could not be cleaned; manual cleanup
    required: rmdir the directory tree". The EPERM-fallback cleanup path (step 2b when
    supervisor cannot move all PIDs) uses best-effort rmdir and ignores errors — this is
    NOT fatal; it leaves stale directories but the supervisor falls back to CgroupVirtual.
    On SUCCESS (no stale directory exists, or stale cleanup succeeded): proceed to create:
-   mkdir /sys/fs/cgroup/simulacra-<pid>/
-   mkdir /sys/fs/cgroup/simulacra-<pid>/parent/
-   mkdir /sys/fs/cgroup/simulacra-<pid>/child/
+   mkdir /sys/fs/cgroup/simulacra-<simID>/
+   mkdir /sys/fs/cgroup/simulacra-<simID>/parent/
+   mkdir /sys/fs/cgroup/simulacra-<simID>/child/
 2. Retry loop until subtree_control write succeeds (EBUSY means new PIDs appeared → retry).
    Abort condition: time-based. If the loop has not succeeded within 5 seconds, clean up
    partial cgroup state then exit fatal. Cleanup (use unix.Rmdir with full absolute paths):
-   `unix.Rmdir("/sys/fs/cgroup/simulacra-<pid>/child/")`
-   `unix.Rmdir("/sys/fs/cgroup/simulacra-<pid>/parent/")`
-   `unix.Rmdir("/sys/fs/cgroup/simulacra-<pid>/")` — ignore errors (non-empty dirs may require
+   `unix.Rmdir("/sys/fs/cgroup/simulacra-<simID>/child/")`
+   `unix.Rmdir("/sys/fs/cgroup/simulacra-<simID>/parent/")`
+   `unix.Rmdir("/sys/fs/cgroup/simulacra-<simID>/")` — ignore errors (non-empty dirs may require
    the OS to clean up; log failures). NOTE: all three paths must be fully-qualified absolute paths
-   starting with /sys/fs/cgroup/ — relative paths like "simulacra-<pid>/parent/" target the CWD.
+   starting with /sys/fs/cgroup/ — relative paths like "simulacra-<simID>/parent/" target the CWD.
    In practice the loop succeeds in under 100ms:
    a. **First, explicitly move the supervisor itself into parent/**:
-      Write `os.Getpid()` (decimal) to `/sys/fs/cgroup/simulacra-<pid>/parent/cgroup.procs`.
+      Write `os.Getpid()` (decimal) to `/sys/fs/cgroup/simulacra-<simID>/parent/cgroup.procs`.
       The supervisor may NOT be in the root cgroup (e.g., Docker launches it in
       `/sys/fs/cgroup/system.slice/docker-<id>/` or similar); it must explicitly join parent/.
    b. Attempt best-effort drain of root cgroup PIDs: read `/sys/fs/cgroup/cgroup.procs` and
-      write each PID individually to `/sys/fs/cgroup/simulacra-<pid>/parent/cgroup.procs`.
+      write each PID individually to `/sys/fs/cgroup/simulacra-<simID>/parent/cgroup.procs`.
       Ignore ESRCH (dead PIDs) and EACCES/EPERM per-PID (non-root cannot move other processes
       across cgroups in cgroupv2 — the supervisor can only move its OWN PID). Continue the loop;
       don't abort if individual PID writes fail. In standard `docker run --user 1000:1000`, only
@@ -5534,13 +5574,13 @@ never sees `parent/`.
         where the root cgroup is owned by another UID. Ignore errors on this write — it is
         best-effort cleanup. If the write fails, rmdir(parent/) will return EBUSY; ignore that too.
         Then rmdir in order:
-        unix.Rmdir(".../simulacra-<pid>/child/")
-        unix.Rmdir(".../simulacra-<pid>/parent/")
-        unix.Rmdir(".../simulacra-<pid>/")  — ignore errors (best-effort cleanup)
+        unix.Rmdir(".../simulacra-<simID>/child/")
+        unix.Rmdir(".../simulacra-<simID>/parent/")
+        unix.Rmdir(".../simulacra-<simID>/")  — ignore errors (best-effort cleanup)
 3. **Only if CgroupWritable == true (CgroupVirtual was NOT triggered in step 2):**
-   Write "+memory +cpu +io +pids" to .../simulacra-<pid>/cgroup.subtree_control
+   Write "+memory +cpu +io +pids" to .../simulacra-<simID>/cgroup.subtree_control
 4. **Only if CgroupWritable == true:** For each guest process forked by supervisor:
-   Write guest PID to .../simulacra-<pid>/child/cgroup.procs immediately after fork,
+   Write guest PID to .../simulacra-<simID>/child/cgroup.procs immediately after fork,
    before exec. Guest starts in parent/ (inherited), moves to child/ atomically.
 5. Guest cgroup writes: translate path, create real directories under child/, write limits.
    **Nested cgroup subtree_control requirement:** when creating a deeply nested cgroup path
@@ -6420,7 +6460,7 @@ things during implementation. Any new "native fallback" must be explicitly revie
 **Resources simulacra itself isolates, making native use safe regardless of outer environment:**
 
 - **Cgroup hierarchy** (when `CgroupWritable == true`): safe because simulacra creates its OWN
-  sub-tree (`simulacra-<pid>/`) and operates only within it. The kernel's cgroupv2 hierarchy
+  sub-tree (`simulacra-<simID>/`) and operates only within it. The kernel's cgroupv2 hierarchy
   enforces the isolation boundary. This holds equally on bare metal, inside systemd units, or
   inside Docker — the sub-tree ownership is what provides safety, not the outer environment.
 - **Loop devices**: always virtual with COW-per-namespace semantics; never write to host devices
@@ -6936,7 +6976,7 @@ so intra-Simulation communication works while cross-Simulation access is impossi
 **D-Bus, PulseAudio, and X11 running inside the simulation work correctly under `isolate+log`:**
 both the daemon (`dbus-daemon`, `pulseaudio`, `Xvfb`) and client processes are started by
 simulacra, so both sides have the same Simulation ID and the mangling is symmetric — `\0foo`
-is mangled to `\0sim-XXXXXXXX-foo` for bind AND for connect. Intra-Simulation connections
+is mangled to `\0sim-<simID>-foo` for bind AND for connect. Intra-Simulation connections
 succeed. The only case where `isolate+log` breaks connectivity is when a guest tries to
 reach an abstract socket bound OUTSIDE the simulation (e.g. on the bare host), which is
 intentional isolation behavior. Use `--abstract-sockets=allow` only if cross-Simulation
@@ -6968,8 +7008,8 @@ AND the 8 hex digits match `os.Getpid()` formatted as `%08x`.
 abstract sockets including mangled ones, exposing the simulation ID prefix to any guest that
 reads it. `/proc/net/unix` must be virtualized to unmangle socket names before serving.
 **Unmangling strips exactly ONE level of prefix** — for double-mangled sockets (where the guest
-explicitly bound to `\0sim-XXXXXXXX-foo`, mangled to `\0sim-XXXXXXXX-sim-XXXXXXXX-foo`), strip
-only the outer `sim-XXXXXXXX-` layer, returning `\0sim-XXXXXXXX-foo` to the guest. Do NOT
+explicitly bound to `\0sim-<simID>-foo`, mangled to `\0sim-<simID>-sim-<simID>-foo`), strip
+only the outer `sim-<simID>-` layer, returning `\0sim-<simID>-foo` to the guest. Do NOT
 recursively unmangle (the guest intentionally named its socket with the sim- prefix).
 The Simulation ID is the supervisor's host PID formatted as **zero-padded 8-digit lowercase hex**
 (e.g. PID 6827 → `00001aab`). Zero-padding gives a fixed-width ID regardless of PID magnitude,
@@ -6977,7 +7017,7 @@ making the prefix length constant: `sim-` (4) + 8 hex digits + `-` (1) = **13 by
 
 Abstract socket name budget (Linux limit = 108 bytes total including leading `\0`):
 - Leading `\0`: 1 byte
-- Prefix `sim-XXXXXXXX-`: 13 bytes
+- Prefix `sim-<simID>-`: 13 bytes
 - Remaining for virtual path + hash: 107 - 13 = **94 bytes** (this is the TOTAL for path+hash
   combined — **NOT** 94 bytes available for the path alone; see below)
 
@@ -7003,8 +7043,8 @@ If the virtual path alone exceeds 70 bytes (NOT 94 — the 94-byte total is spli
 Final name: `\0` + prefix(13) + truncated_path(70) + hash(24) = 108 bytes exactly. Edge case
 is rare in practice (virtual abstract socket paths are usually short) but must be handled.
 
-**Guest attempting to bind the mangled format directly:** if a guest calls `bind(\0sim-XXXXXXXX-foo)`,
-the transform is applied again, producing `\0sim-XXXXXXXX-sim-XXXXXXXX-foo` (double-mangled).
+**Guest attempting to bind the mangled format directly:** if a guest calls `bind(\0sim-<simID>-foo)`,
+the transform is applied again, producing `\0sim-<simID>-sim-<simID>-foo` (double-mangled).
 This is correct — it provides isolation even for guests that somehow know the mangled format.
 If the double-mangled name exceeds 107 bytes, apply the truncation+hash rule. Do NOT add a
 "skip transform if already mangled" check — that would be a security bypass. When process B (in the same Simulation) calls `connect(\0foo)`,
@@ -7840,9 +7880,9 @@ real kernel. Key members (not exhaustive):
       (fd exists only in guest's kernel table; supervisor uses PTRACE_SYSCALL for all operations).
       **CRITICAL — peer sockaddr unmangling at accept exit stop (Case B):** after the kernel
       executes accept(), the peer's abstract socket address in the `addr` buffer may contain a
-      mangled name (e.g., `\0sim-XXXXXXXX-foo`). At the PTRACE_SYSCALL exit stop, before returning
+      mangled name (e.g., `\0sim-<simID>-foo`). At the PTRACE_SYSCALL exit stop, before returning
       to the guest, read `addr` from guest memory via process_vm_readv, unmangle the abstract socket
-      address (strip `\0sim-XXXXXXXX-` prefix, restore the original name), and write back via
+      address (strip `\0sim-<simID>-` prefix, restore the original name), and write back via
       process_vm_writev. This applies to BOTH Case A (supervisor-held socket, use PTRACE_SETSIGINFO
       or process_vm_writev to fix) and Case B (passthrough). Without this, D-Bus clients calling
       `accept()` receive mangled peer addresses and authentication fails (dbus-daemon checks the peer
@@ -8922,12 +8962,12 @@ real kernel. Key members (not exhaustive):
   (exactly 5 lowercase hex chars), skip mangling and pass the address through unchanged.
   Use `regexp.MustCompile(`^[0-9a-f]{5}$`).Match(pathBytes)` or a manual check.
   **getsockname/getpeername unmangling:** autobind-assigned names (format `\0[0-9a-f]{5}`) do NOT
-  have the `sim-XXXXXXXX-` prefix and must NOT be unmangled — return them as-is to the guest.
+  have the `sim-<simID>-` prefix and must NOT be unmangled — return them as-is to the guest.
   **accept()/accept4() peer sockaddr unmangling:** when a guest accepts an incoming connection
   on an abstract AF_UNIX socket, the kernel returns the connecting peer's address in the addr
-  output buffer. If the peer's bound address was mangled (e.g., `\0sim-XXXXXXXX-foo`), the
+  output buffer. If the peer's bound address was mangled (e.g., `\0sim-<simID>-foo`), the
   guest receives the mangled version. Apply the SAME unmangling as getsockname: strip the
-  `\0sim-XXXXXXXX-` prefix to return the virtual address `\0foo` and update `*addrlen`
+  `\0sim-<simID>-` prefix to return the virtual address `\0foo` and update `*addrlen`
   accordingly via `process_vm_writev`. Without this, programs that inspect the peer address
   returned by accept() (dockerd API socket authentication, dbus-daemon peer checks) see mangled
   addresses instead of the expected virtual path.**
@@ -9877,7 +9917,7 @@ real kernel. Key members (not exhaustive):
   **`recvfrom` address unmangling:** set `awaitingPassthroughExit=true` BEFORE calling PTRACE_SYSCALL
   for recvfrom passthrough (same requirement as sendmsg/sendto — without this flag, the exit stop
   is misclassified as a new syscall entry and the unmangling below never executes). At the syscall-exit stop, if the returned `addrlen` > 0
-  and the addr buffer contains an abstract socket name starting with `\0sim-XXXXXXXX-` (the
+  and the addr buffer contains an abstract socket name starting with `\0sim-<simID>-` (the
   simulation's mangling prefix), unmangle it by stripping the prefix before returning to the
   guest. This is required for D-Bus (SOCK_DGRAM on abstract sockets) which uses `recvfrom`
   and checks the sender's address. Apply the same strip-one-prefix rule as getsockname/getpeername.
@@ -9900,7 +9940,7 @@ real kernel. Key members (not exhaustive):
   is bind-time autobind (empty path), but send-time autobind addresses have `addrlen=8` and
   5 hex chars — they ALSO must not be mangled. Without this check, sends to autobind peers
   produce double-prefixed addresses that cause ENOENT/ECONNREFUSED for D-Bus/SOCK_DGRAM.
-  If not an autobind address: apply the same mangling as `bind()`/`connect()`: prepend `\0sim-XXXXXXXX-` prefix (or truncate+hash if
+  If not an autobind address: apply the same mangling as `bind()`/`connect()`: prepend `\0sim-<simID>-` prefix (or truncate+hash if
   the virtual path exceeds **70 bytes** — NOT 94; using 94 as the threshold would produce a
   different-length address than what `bind()` produced for the same path, causing ECONNREFUSED).
   Write the mangled sockaddr back to guest memory at the
