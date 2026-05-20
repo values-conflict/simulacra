@@ -1201,9 +1201,12 @@ correctly by default.
 
 **Cobra implementation:** ALL accepted VFS-configuration flags must be registered on the `simulacra fuse` subcommand independently (not shared via `runCmd.Flags()`) — cobra flags do not transfer across sibling subcommands. `--root` must be registered as a local flag on `fuse` directly; without it, `simulacra fuse --root /path /mnt` fails with "unknown flag". From Phase 7 onwards, this local registration additionally shadows the root-level OCI PersistentFlag so that fuse's `--root` retains mount-shorthand semantics.
 
-**Rejected flags** (register all on `fuse` for custom error messages, except `--network` which is TBD): `--user`, `--cap-add`, `--cap-drop`, `--ulimit`, `--no-new-privileges`, `--env`, `--env-unset`, `--env-clear`, `--time`, `--time-mode`, `--pid`, `--cgroup-mode`, `--abstract-sockets`, `--unknown-syscall`, `--hostname`, `--uname-machine`, `--kernel-version`, `--workdir` (with aliases `--chdir` and `-w` — register as ONE flag with `Aliases`, NOT as three independent flags), `--plugin`. Register all to avoid cobra's generic "unknown flag"; reject with a custom message in `fuse`'s `PersistentPreRunE` or `RunE` after parsing completes.
-
-**Mark all registered-but-rejected flags as hidden** via `cmd.Flags().MarkHidden()` so they do not appear in `simulacra fuse --help`. `--network` is TBD — omit from registration until defined; cobra's generic "unknown flag" is acceptable in the interim.
+**Rejected flags** — the following flags from `simulacra run` are not accepted by
+`simulacra fuse` and are not registered on the subcommand; cobra's "unknown flag" error
+is sufficient: `--user`, `--cap-add`, `--cap-drop`, `--ulimit`, `--no-new-privileges`,
+`--env`, `--env-unset`, `--env-clear`, `--time`, `--time-mode`, `--pid`, `--cgroup-mode`,
+`--abstract-sockets`, `--unknown-syscall`, `--hostname`, `--uname-machine`,
+`--kernel-version`, `--workdir` (aliases `--chdir`, `-w`), `--plugin`. `--network` is TBD.
 
 **Special case for `--plugin`:** `--plugin` is rejected, but `--mount type=<plugin-name>,...` also implies a plugin — reject plugin mount types with: "plugin mount types are not supported by `simulacra fuse`; plugin mounts require a running guest process — use `simulacra run` for plugin-backed mounts."
 
