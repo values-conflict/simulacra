@@ -117,9 +117,15 @@ impossible today. Existing approaches all require host cooperation:
 - **Kata Containers**: requires KVM or bare-metal hardware access.
 - **Docker-in-Docker (`--privileged`)**: requires `--privileged`, which is a security disaster.
 
-simulacra's goal: make `docker run --user 1000:1000 --security-opt no-new-privileges debian:trixie-slim
-/simulacra run --user 0:0 dockerd` work correctly, with no special outer privileges, no host kernel
-cooperation, no `--privileged`.
+simulacra's goal: make this work correctly, with no special outer privileges, no host kernel
+cooperation, no `--privileged`:
+
+```shell
+docker run --user 1000:1000 --security-opt no-new-privileges \
+    --mount type=bind,src="$PWD/simulacra",dst=/simulacra,ro \
+    docker:dind \
+    /simulacra run --user 0:0 -- dockerd
+```
 
 The key insight is that the combination of ptrace (allowed in default Docker) and `PTRACE_SYSEMU`
 gives us the ability to intercept and service every syscall a guest process makes before the kernel
