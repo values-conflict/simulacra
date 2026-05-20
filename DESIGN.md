@@ -294,7 +294,7 @@ and assert on log output.
 
 **Flags:**
 
-`--log-level=warn|info|debug` (default: warn). Invalid values: startup error with clear message.
+`--log-level=warn|info|debug` (default: warn). Alias: `--debug` = `--log-level=debug` (cobra alias; sets log level to debug without requiring `--log-level=debug`). Invalid values: startup error with clear message.
     `--log-level=off` is not a valid value — it errors the same as any other invalid value
     (e.g. `--log-level=verbose`). Use `--log-output=/dev/null` to suppress all log output.
     **Gap entries bypass `--log-level`:** GapLogger output (unhandled syscalls, unrecognized
@@ -1187,7 +1187,9 @@ correctly by default.
 
 **`simulacra residual upgrade /path [/path2 ...]`** (alias: `simulacra residual migrate`) — Upgrades `.simulacra-residual.json` format version at any host-backed layer path (bind mount, overlay upper, upgrade-path tmpfs). Atomic (write+fsync+rename). Original preserved until upgrade confirmed. Cobra implementation: register `migrate` as an alias on the `upgrade` cobra command (`Aliases: []string{"migrate"}`), NOT as a separate subcommand.
 
-**Custom help tree note:** cobra's default alias mechanism surfaces aliases only in the aliased command's own `--help` output. The custom `SetHelpFunc` MUST enumerate `cmd.Aliases` and emit "migrate (alias for upgrade)" so that `simulacra residual --help` shows both.
+**Command and flag aliases in the help tree:** aliases MUST NOT appear as independent entries in the custom help tree or in any flag listing. The canonical name is the only entry shown. Aliases are surfaced only in the individual command's own `--help` output (cobra default behavior — the aliases line in UsageString). This applies to both command aliases (`migrate` for `upgrade`) and flag aliases (`--chdir`, `-w` for `--workdir`). The effect: `simulacra residual --help` shows only `upgrade` in the subcommand tree; the `upgrade --help` output shows "Aliases: migrate" via cobra's standard formatting.
+
+**`-?` as a help alias:** conventional in some shells and tools but requires non-standard cobra flag registration (cobra does not support single-character flags beginning with `?`). Future wishlist — not implemented.
 
 **`simulacra fuse DEST [flags]`** — Mounts a FUSE filesystem at DEST exposing the simulation's virtual VFS, with writability determined by the VFS-configuration flags (same rules as `simulacra run`; full write op support is Phase N+ work). DEST is the only positional argument; cobra flag parsing works normally for all flags (unlike `simulacra run`, there is no "stop at the first non-flag positional argument" boundary — DEST is consumed as the subcommand's single positional argument and all remaining tokens are flags).
 
@@ -1199,7 +1201,7 @@ correctly by default.
 
 **Cobra implementation:** ALL accepted VFS-configuration flags must be registered on the `simulacra fuse` subcommand independently (not shared via `runCmd.Flags()`) — cobra flags do not transfer across sibling subcommands. `--root` must be registered as a local flag on `fuse` directly; without it, `simulacra fuse --root /path /mnt` fails with "unknown flag". From Phase 7 onwards, this local registration additionally shadows the root-level OCI PersistentFlag so that fuse's `--root` retains mount-shorthand semantics.
 
-**Rejected flags** (register all on `fuse` for custom error messages, except `--network` which is TBD): `--user`, `--cap-add`, `--cap-drop`, `--ulimit`, `--env`, `--env-unset`, `--env-clear`, `--time`, `--time-mode`, `--pid`, `--cgroup-mode`, `--abstract-sockets`, `--unknown-syscall`, `--hostname`, `--uname-machine`, `--kernel-version`, `--workdir` (with aliases `--chdir` and `-w` — register as ONE flag with `Aliases`, NOT as three independent flags), `--plugin`. Register all to avoid cobra's generic "unknown flag"; reject with a custom message in `fuse`'s `PersistentPreRunE` or `RunE` after parsing completes.
+**Rejected flags** (register all on `fuse` for custom error messages, except `--network` which is TBD): `--user`, `--cap-add`, `--cap-drop`, `--ulimit`, `--no-new-privileges`, `--env`, `--env-unset`, `--env-clear`, `--time`, `--time-mode`, `--pid`, `--cgroup-mode`, `--abstract-sockets`, `--unknown-syscall`, `--hostname`, `--uname-machine`, `--kernel-version`, `--workdir` (with aliases `--chdir` and `-w` — register as ONE flag with `Aliases`, NOT as three independent flags), `--plugin`. Register all to avoid cobra's generic "unknown flag"; reject with a custom message in `fuse`'s `PersistentPreRunE` or `RunE` after parsing completes.
 
 **Mark all registered-but-rejected flags as hidden** via `cmd.Flags().MarkHidden()` so they do not appear in `simulacra fuse --help`. `--network` is TBD — omit from registration until defined; cobra's generic "unknown flag" is acceptable in the interim.
 
@@ -1341,6 +1343,26 @@ result but obscures the intent of the `add=ALL` case.
 defined capabilities (CAP_CHOWN through CAP_CHECKPOINT_RESTORE on Linux 5.9+). Typos and
 unsupported capability names are errors, not silent ignores. `ALL` is the only valid
 non-capability-name token; any other non-cap-name value is an error.
+
+#### --no-new-privileges flag
+Alias: `--nnp`. Boolean. Default: false.
+When set, calls `prctl(PR_SET_NO_NEW_PRIVS, 1)` on the initial guest process before exec.
+This prevents the guest from gaining capabilities via setuid/setgid file bits on execve —
+executing a setuid-root binary cannot escalate the virtual credential set above what the
+simulation granted at startup. The flag is inherited by all descendant processes (Linux
+kernel semantics: once set, PR_SET_NO_NEW_PRIVS cannot be unset).
+
+**Interaction with virtual capabilities:** simulacra's capability model already grants
+virtual root all capabilities by default (`--user 0:0`). `--no-new-privileges` is most
+useful when combined with a restricted virtual capability set (`--cap-drop ALL`) to
+prevent any setuid escalation within the guest.
+
+**Implementation:** intercept `execve()`; before transferring control, check
+`Simulation.NoNewPrivileges`; if true, inject `prctl(PR_SET_NO_NEW_PRIVS, 1)` in the
+guest immediately after exec (via PTRACE_SYSEMU, before the guest's first instruction).
+Duplicate: startup error (boolean; set twice = idempotent — no error; conflicting with
+an explicit `false` via API is not representable from the CLI). Run-specific flag.
+API: `WithNoNewPrivileges()`.
 
 #### --ulimit flag
 --ulimit type=soft:hard  (e.g. --ulimit nofile=1024:1024)
