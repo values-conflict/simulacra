@@ -4425,14 +4425,21 @@ concurrently using the same writable overlay is an unsupported configuration; co
 is not guaranteed, but data loss is bounded to the Residual metadata (no guest file content is
 stored in the Residual). `simulacra run` does NOT prevent this configuration at startup.
 
-**Residual corruption or version mismatch during runtime:** if the Residual file becomes
-unreadable or is found to have an unexpected version on the next read-modify-write cycle
-(e.g., another process overwrote it), the supervisor MUST: (1) log a hard warning —
-`"Residual at <PATH> became unreadable during simulation (version mismatch or parse error);
-further metadata changes will not be persisted for this mount"` — then (2) switch that
-mount's Residual to in-memory-only mode (continue serving the in-memory state accumulated
-so far, stop persisting future changes to disk). Do NOT abort the simulation — that would
-discard in-progress guest work. Do NOT attempt to re-read or repair the file.
+**Residual corruption or version mismatch during runtime:** if a Residual write cycle
+fails (file unreadable, unexpected version, parse error — e.g. another process overwrote
+it), the supervisor MUST:
+1. Log a hard warning: `"Residual at <PATH> failed during write (version mismatch or
+   parse error); metadata writes on this mount will return EIO"`.
+2. Return **EIO** to the guest for any subsequent syscall that would write to the Residual
+   (chmod, chown, file creation with mismatched metadata, etc.). This surfaces the storage
+   failure to the application exactly as a failing disk would — the operator configured
+   persistence and must see that persistence has failed.
+3. Reads continue to be served from the in-memory state at the time of failure (best-effort;
+   the last-good loaded state is still useful for reads).
+4. Do NOT silently absorb writes. "Switch to in-memory mode" is only appropriate for
+   explicitly in-memory simulations (MemBackend / `--in-memory`), where the operator
+   already chose non-persistent semantics. A DirBackend mount that silently loses writes
+   is data loss.
 
 **`.simulacra-residual.json` visibility inside the simulation:**
 The Residual file lives at `$OVERLAY/.simulacra-residual.json` on the host. When the overlay's
