@@ -10490,8 +10490,16 @@ A plugin registers one or more handlers:
 
 ```go
 type FilesystemPlugin interface {
-    FSType() string    // "ext4", "vfat", "squashfs", "ntfs", ...
-    Mount(deviceFD int, opts MountOptions) (VFSMount, error)
+    FSType() string    // "ext4", "vfat", "squashfs", "ntfs", "tar", "jsonl", ...
+    // Mount creates a VFSMount backed by the plugin's filesystem implementation.
+    // srcFD is the host fd for the src= resource, opened by simulacra before calling Mount:
+    //   - Regular file (tar archive, disk image, etc.): seekable file fd; use io.ReaderAt.
+    //   - Directory (bind mount source): O_DIRECTORY fd; use openat2(RESOLVE_IN_ROOT).
+    //   - Block device: block device fd.
+    //   - No src= specified: srcFD == -1.
+    // Plugins NEVER receive src= path strings — only fds. This is the security boundary:
+    // simulacra resolves and opens the path; the plugin cannot access arbitrary host paths.
+    Mount(srcFD int, opts MountOptions) (VFSMount, error)
 }
 
 type DevicePlugin interface {
@@ -10566,6 +10574,59 @@ type ModulePlugin interface {
     Load() error
 }
 ```
+
+### Mount plugin src= resolution
+
+When a mount option includes `src=`, simulacra resolves the path and opens the resource
+before calling `FilesystemPlugin.Mount`. The plugin receives an fd, never a path string:
+
+- **Regular file** (archive, disk image): `open(path, O_RDONLY)` → seekable file fd. Plugins
+  should use `io.ReaderAt` / `pread()` for random access; this avoids shared-position issues
+  when the fd is passed via `SCM_RIGHTS` — two processes sharing one file description share
+  one file offset for sequential `read()`, but `pread()` is position-independent. In Go,
+  `os.File.ReadAt` implements `io.ReaderAt` via `syscall.Pread` and is always safe.
+- **Directory** (bind mount): `open(path, O_DIRECTORY)` → directory fd. Plugins use
+  `openat2(dirfd, relpath, {RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS})` for access. The fd
+  works across mount namespaces — it is a kernel capability independent of any path or
+  namespace.
+- **Block device**: regular block device fd.
+- **No src=**: `srcFD == -1`.
+
+**File bind-mounts** (`type=bind,src=/etc/hosts,dst=/etc/resolv.conf`) are supported as
+terminal mounts — an exact path match in the mount table, not a directory prefix. Unlike the
+kernel, simulacra does not require a pre-existing file at the destination path.
+
+**Known asymmetry (experimental):** built-in plugins are configured via dedicated CLI flags
+(`--overlay`, `--root`, `--network=vxlan:...`); external plugins use
+`--mount type=name,src=...`. This asymmetry is intentional for built-ins but creates an
+inconsistent surface for the plugin API. Tracked for resolution when the plugin interface
+stabilises.
+
+**srcFD is not static — plugins must be ready to refresh it.** The backing resource may be
+replaced externally (atomic rename of a tar archive, credential rotation) or the plugin may
+detect its own data has gone stale. Both sides can initiate a refresh:
+
+*Supervisor-push:* supervisor watches the `src=` path. On detecting an atomic replacement
+(`IN_MOVED_TO` at the src= path), supervisor re-opens the path and sends a `src-refresh`
+message to the plugin with the new fd via SCM_RIGHTS.
+
+*Plugin-pull:* plugin sends `request-src-refresh` to the supervisor. Supervisor re-opens the
+`src=` path and responds with a new fd, or an error if it no longer exists.
+
+Plugin-pull use cases: plugin detected `IN_MOVE_SELF` on `/proc/self/fd/N`; `pread()`
+returned unexpected data suggesting corruption; out-of-band signal that the backing resource
+changed; `IN_Q_OVERFLOW` may have dropped supervisor-side notifications.
+
+In-flight reads from the old fd complete normally. Read-write plugins (`type=jsonl`) flush
+pending writes to the old fd before acknowledging the refresh. Protocol message type names
+use `-` not `_`: `src-refresh`, `request-src-refresh`.
+
+**Future work — named accessory fds:** some plugins need access to additional host resources
+alongside the primary `src=` (e.g. a signature file adjacent to an archive, a metadata
+sidecar). The planned extension: explicit named mount options, e.g.
+`type=tar,src=archive.tgz,sig=archive.tgz.sig,dst=/`, where simulacra opens each named
+resource and passes the fds to the plugin. The same push/pull refresh model applies to each
+named fd. Not yet implemented; the `srcFD` model is the building block.
 
 ### Plugin transport
 
@@ -10643,6 +10704,44 @@ For common filesystems, Go libraries exist:
 These are compiled into simulacra as built-in plugins (statically linked), not external processes,
 for performance. The plugin interface still applies, enabling them to be replaced with external
 implementations if needed.
+
+### Example plugins: type=tar and type=jsonl
+
+These are the canonical early example plugins. Both are **external plugins** — separate
+binaries communicating with the supervisor via socketpair and SCM_RIGHTS. Neither is compiled
+into the simulacra binary. Archive parsing in an isolated process is the correct security
+posture (parser crashes and memory corruption are contained). Simulacra locates them by
+searching for `simulacra-plugin-tar` / `simulacra-plugin-jsonl` in the same directory as the
+main binary, then `$PATH`.
+
+**type=tar** — read-only archive mount, canonical `srcFD` example:
+
+`--mount type=tar,src=/path/to/rootfs.tgz,dst=/` mounts a tar or tar.gz archive as a
+read-only VFS layer.
+
+- **Access**: read-only by default. `rw` semantics (how writes are durably reflected back to
+  the source) are not yet designed; `rw` returns an error until specified.
+- **src= fd**: regular file fd (seekable). Plugin uses `io.ReaderAt` throughout (`pread`
+  semantics; safe across SCM_RIGHTS fd passing).
+- **Implementation**: `github.com/jonjohnsonjr/targz` for random access into `.tar.gz`
+  archives with seeking within compressed streams.
+- **Non-seekable sources** (piped tar stream): opt-in `stream-copy` mount option copies the
+  stream to a temporary seekable file before mounting. TODO: specify and implement.
+
+**type=jsonl** — read-write JSONL filesystem, canonical rw VFSMount example:
+
+`--mount type=jsonl,src=/path/to/fs.jsonl,dst=/` mounts a JSONL file as a natively
+read-write VFS layer. Each line is one filesystem entry (path, metadata, inline content).
+
+- **Access**: read-write by default; `ro` disables flush on unmount.
+- **src= fd**: regular file fd. On mount, load all entries into `map[string]*entry` (O(1)
+  access). Writes update the in-memory map. Flush writes the full map as sorted JSONL
+  atomically: temp file + `rename()`.
+- **Hard links**: share `content` by inode reference in the JSONL encoding.
+- **Relationship to Residual**: completes the Residual "data field" side quest — same
+  per-path metadata structure as the Residual, with inline file data added. The JSONL plugin
+  is a fully self-contained portable filesystem in a single human-readable, diff-friendly file.
+- **Use cases**: debug/inspection format, portable container image format, test backend.
 
 ### GPU and display plugins (future)
 
