@@ -25,15 +25,28 @@ Some isolation is structurally enforced by the kernel. Some is enforced by the s
 implementation. The distinction matters: kernel-enforced isolation holds even in the presence of
 supervisor bugs; supervisor-enforced isolation depends on correct implementation.
 
-| Dimension | Enforcement | Condition |
+| Dimension | Default Docker | With `--cap-add SYS_ADMIN` |
 |---|---|---|
-| Filesystem isolation | **Kernel** (overlayfs + `openat2(RESOLVE_IN_ROOT)`) | Always |
-| Cgroup isolation | **Kernel** (real cgroup subtree) | `--security-opt writable-cgroups` |
-| Network isolation | **Kernel** (real network namespace) | Virtual networking enabled (planned) |
-| PID isolation | Supervisor-enforced | Always |
-| UTS/hostname isolation | Supervisor-enforced | Always |
-| IPC/keyring isolation | Supervisor-enforced | Always |
-| Credential (fakeroot) isolation | Supervisor-enforced | Always |
+| Filesystem write containment | **Kernel** (`openat2(RESOLVE_IN_ROOT)`) | **Kernel** |
+| Cgroup isolation | **Kernel** (with `--security-opt writable-cgroups`) | **Kernel** |
+| PID isolation | Supervisor-enforced | **Kernel** (`CLONE_NEWPID`) |
+| UTS/hostname isolation | Supervisor-enforced | **Kernel** (`CLONE_NEWUTS`) |
+| Network isolation | Supervisor-enforced (userspace stack) | **Kernel** (`CLONE_NEWNET`) |
+| IPC isolation | Supervisor-enforced | **Kernel** (`CLONE_NEWIPC`) |
+| Mount namespace | Supervisor-enforced | **Kernel** (`CLONE_NEWNS`) |
+| Keyring isolation | Supervisor-enforced (ENOSYS; virtual keyring planned) | Supervisor-enforced |
+| Credential (fakeroot) | Supervisor-enforced | Supervisor-enforced¹ |
+
+¹ In bare-host deployment with `CLONE_NEWUSER` available, credential isolation can be made
+kernel-enforced via a real user namespace. Docker blocks `CLONE_NEWUSER` via seccomp; this
+upgrade path applies to bare-host mode only and is tracked as future work.
+
+The filesystem row covers **write containment only**: `openat2(RESOLVE_IN_ROOT)` is
+kernel-enforced, but overlay merging semantics (whiteouts, COW, upper/lower path resolution)
+remain supervisor-enforced at all deployment levels.
+
+For kernel-enforced dimensions, isolation holds even under supervisor bugs. For
+supervisor-enforced dimensions, isolation depends on correct implementation.
 
 For kernel-enforced dimensions, isolation is a structural property that holds even under
 supervisor bugs. For supervisor-enforced dimensions, isolation is a correctness property of
@@ -56,11 +69,90 @@ simulacra limits the blast radius of supervisor bugs by:
 - Dropping all capabilities not needed for ongoing operation after setup (retaining only
   `CAP_SYS_PTRACE`, `CAP_MKNOD`, and `CAP_CHOWN`; `CAP_NET_ADMIN` is additionally retained
   when virtual networking is active)
-- Confining all filesystem operations derived from guest-provided paths to the overlay using
-  `openat2(RESOLVE_IN_ROOT)` — enforced by the kernel, not just by code
+- Confining all filesystem operations derived from guest-provided paths to the simulation's
+  upper layer using `openat2(RESOLVE_IN_ROOT)` — enforced by the kernel, not just by code
 
 These mitigations do not eliminate the supervisor-bug risk inherent to userspace kernel
 emulation, but they structurally constrain what a compromised supervisor can do.
+
+### Deployment modes
+
+`--privileged` is **never recommended**. The following three forms cover the main deployment
+scenarios, from simplest to most hardened.
+
+**Standard** (the form shown in README — easy to get started):
+
+```shell
+docker run \
+    --user 1000:1000 \
+    --security-opt no-new-privileges \
+    --mount type=bind,src="$PWD/simulacra",dst=/simulacra,ro \
+    docker:dind \
+    /simulacra run --user 0:0 -- dockerd
+```
+
+**Maximal Docker lockdown** (fewest host capabilities):
+
+```shell
+docker run \
+    --cap-drop ALL \
+    --cap-add MKNOD \
+    --cap-add CHOWN \
+    --security-opt no-new-privileges \
+    --mount type=bind,src="$PWD/simulacra",dst=/simulacra,ro \
+    docker:dind \
+    /simulacra run --user 0:0 -- dockerd
+```
+
+`CAP_SYS_PTRACE` is not required: `ptrace`, `process_vm_readv`, and `process_vm_writev` have
+an unconditional `SCMP_ACT_ALLOW` rule in Docker's default seccomp profile for kernel ≥ 4.8
+(simulacra's minimum), and simulacra uses `PTRACE_TRACEME` (the child opts in) rather than
+`PTRACE_ATTACH`, which requires no capability from the parent.
+
+`CAP_MKNOD` and `CAP_CHOWN` are required for full fakeroot support (device node creation and
+file ownership changes inside the simulation). Workloads that do neither may omit them.
+
+This form runs the outer container as root (no `--user`); `--cap-drop ALL` drops everything
+else, and the listed caps are effective because the process UID is 0.
+
+**Maximal simulation lockdown** (strongest isolation for the simulation):
+
+```shell
+docker run \
+    --cap-add SYS_ADMIN \
+    --security-opt seccomp=<(simulacra operator seccomp-profile) \
+    --mount type=bind,src="$PWD/simulacra",dst=/simulacra,ro \
+    docker:dind \
+    /simulacra run --user 0:0 -- dockerd
+```
+
+With `--cap-add SYS_ADMIN`, Docker's built-in capability-gated seccomp rules allow all
+namespace creation syscalls — PID, UTS, IPC, network, and mount namespace isolation all become
+kernel-enforced. The simulacra seccomp profile additionally enables full Phase 2 interception
+(replacing Docker's ERRNO rules for `mount`, `unshare`, and hostname syscalls with
+`SECCOMP_RET_USER_NOTIF`) and restricts syscalls guests do not legitimately need. Use
+`simulacra operator seccomp-profile` to inspect or extract the profile.
+
+Note: `--cap-add SYS_ADMIN` causes Docker to compile a more permissive BPF filter at
+container startup — the capability-gated ALLOW rules are included in the compiled program.
+This is a startup-time effect. Once running, simulacra cannot widen its own seccomp filter;
+seccomp filters are sealed and can only be made more restrictive. The custom profile works
+the same way: it replaces Docker's default filter at startup, not at runtime.
+
+This is also the recommended form for **nested simulation** (simulacra running inside
+simulacra): when the inner simulacra uses real kernel namespaces, the outer supervisor can
+classify namespace-creating syscalls as `SCMP_ACT_ALLOW` rather than intercepting and
+emulating them, reducing overhead from ~10–50µs per syscall to near-zero BPF filter cost at
+each nesting level.
+
+**Bare host (simulacra as a better chroot):**
+
+Running simulacra directly on the host — not inside a Docker container — positions it as a
+replacement for `chroot`: filesystem confinement plus syscall interception, virtual namespaces,
+and fakeroot, without requiring a privileged daemon or `CAP_SYS_CHROOT`. `PTRACE_TRACEME` needs
+no capability, so simulacra can run as an unprivileged user. With root or `CAP_SYS_ADMIN`
+available, all isolation dimensions become kernel-enforced and there are no outer seccomp
+constraints to work around.
 
 ## Known Gaps and Limitations
 
