@@ -381,6 +381,12 @@ Output should flow through an `io.Writer` field on the command struct, not
 directly to `os.Stdout`. This is the seam that makes testing and embedding
 work: in production, pass `os.Stdout`; in tests, pass a `bytes.Buffer`.
 
+**CLI framework conventions must not leak.** Design every CLI decision — subcommand
+organization, naming, flag placement, error messages — from the user's perspective, not
+the framework's. If a user or operator can tell which CLI library was used by looking at
+the command tree or help output, the UX has failed. Users should never need to know or
+care that simulacra uses Cobra.
+
 ### Concurrency
 
 Do not add concurrency because it might be faster. Add it when you have a

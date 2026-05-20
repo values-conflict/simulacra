@@ -156,11 +156,17 @@ Analyzed directly from `vendor/github.com/moby/profiles/seccomp/default.json` an
 - `mount`, `umount`, `umount2`, `unshare`, `clone3`, `bpf`, `fanotify_init`, `fsconfig`, `fsmount`,
   `fsopen`, `fspick`, `syslog`, `setdomainname`, `sethostname`, `setns`
 
+Adding `--cap-add SYS_ADMIN` to `docker run` automatically unlocks all of these via Docker's
+built-in capability-gated ALLOW rules — no custom seccomp profile is required for this path.
+See [SECURITY.md](SECURITY.md) for the recommended `docker run` invocations including the
+maximal simulation lockdown form that uses this capability.
+
 **`clone()` and namespace creation:**
 The profile uses `SCMP_CMP_MASKED_EQ` with `Value = ALL_NAMESPACE_FLAGS` and `ValueTwo = 0`. This
 means `(flags & ALL_NAMESPACE_FLAGS) == 0` — clone() is allowed only when NO namespace creation
 flags are set. Any namespace-creating clone() (even just `CLONE_NEWPID`) is blocked without
-`CAP_SYS_ADMIN`. This rules out real Linux namespaces entirely.
+`CAP_SYS_ADMIN`. With `--cap-add SYS_ADMIN`, namespace-creating `clone()` is allowed via the
+same capability-gated rule (no arg filter — all namespace flags permitted).
 
   Note: `clone3` is special — it returns `ENOSYS` (errno 38) unconditionally (Moby's default
   seccomp profile returns ENOSYS for all clone3 calls regardless of capability, forcing fallback
@@ -1236,7 +1242,27 @@ correctly by default.
 implemented as a standalone shell script `simulacra-oci-runtime`. `exec` is deferred to
 daemon mode. See OCI Runtime Interface section for user-story framing.
 
-**`simulacra completion {bash,zsh,fish,powershell}`** — Cobra's standard shell completion generation subcommand. Must be exposed so users can install completion scripts (e.g., `simulacra completion bash > /etc/bash_completion.d/simulacra`). Document installation instructions in the man page and README.
+**`simulacra operator completion {bash,zsh,fish,powershell}`** — Shell completion script generation. Install with e.g. `simulacra operator completion bash > /etc/bash_completion.d/simulacra`. Document installation instructions in the man page and README.
+
+**`simulacra operator seccomp-profile`** — Prints the simulacra seccomp profile to stdout for use with Docker's `--security-opt seccomp=`. The profile is embedded in the binary via `//go:embed` so no separate file is required. Usage:
+
+```shell
+# Process substitution (bash/zsh):
+docker run --security-opt seccomp=<(simulacra operator seccomp-profile) ...
+
+# Or write to a file first:
+simulacra operator seccomp-profile > simulacra-seccomp.json
+docker run --security-opt seccomp=simulacra-seccomp.json ...
+```
+
+The profile does two things: (1) replaces Docker's ERRNO rules for `mount`, `unshare`,
+`sethostname`, and `setdomainname` with `SECCOMP_RET_USER_NOTIF`, enabling full Phase 2
+interception of those syscalls without falling back to the hybrid PTRACE_SYSEMU path; (2)
+restricts guest syscalls that simulacra never needs, tightening the attack surface.
+
+Profile lives at `contrib/seccomp.json` in the repository. Embedded via `//go:embed contrib/seccomp.json` in the binary. The `simulacra operator seccomp-profile` subcommand simply writes the embedded bytes to stdout.
+
+**`simulacra operator`** subcommand group: host-side integration helpers. Everything a user needs to configure their environment before running simulacra. Adding new integration artifacts (`daemon-json` for OCI runtime registration, etc.) follows the same pattern.
 
 **`simulacra residual upgrade /path [/path2 ...]`** (alias: `simulacra residual migrate`) — Upgrades `.simulacra-residual.json` format version at any host-backed layer path (bind mount, overlay upper, upgrade-path tmpfs). Atomic (write+fsync+rename). Original preserved until upgrade confirmed. Acquires best-effort `flock(LOCK_EX)` before each read-modify-write cycle, identical to concurrent Residual access policy — the upgrade is itself a read-modify-write and must follow the same locking discipline. Cobra implementation: register `migrate` as an alias on the `upgrade` cobra command (`Aliases: []string{"migrate"}`), NOT as a separate subcommand.
 
@@ -1973,6 +1999,23 @@ Every syscall is classified into one of three categories:
 The exhaustive classification requirement (every known Linux syscall must have an explicit entry
 in the BPF filter) means the unknown catch-all fires only for syscalls added to Linux after the
 classification table was last updated — genuinely rare in practice.
+
+**Progressive enhancement**
+
+simulacra prioritizes kernel primitives over emulation wherever available privileges allow.
+When a kernel primitive is accessible (`CAP_SYS_ADMIN`, writable cgroups, real namespaces),
+simulacra uses it and gains kernel-enforced isolation for that dimension. When unavailable,
+simulacra emulates the same interface in userspace with identical guest-visible semantics.
+
+This produces a single implementation that degrades gracefully: at high privilege levels it is
+a hardened isolation tool with kernel-enforced boundaries; at the unprivileged baseline it is a
+compatibility layer with supervisor-enforced boundaries. There are no separate code paths for
+"secure mode" and "compat mode" — the same code adapts to available capabilities at runtime.
+
+The consequence for nested simulations: when the inner simulacra uses real kernel primitives,
+those syscalls (`clone(CLONE_NEWPID)`, `mount`, etc.) can be classified as ALLOW at the outer
+supervisor level. ALLOW costs only BPF filter evaluation; emulation costs a full supervisor
+round-trip (~10–50µs). Nesting overhead decreases as available capabilities increase.
 
 **process_vm_readv / process_vm_writev**
 
@@ -4063,6 +4106,19 @@ This enables:
 ## fakeroot and Permission Virtualization
 
 ### Why fakeroot is foundational, not optional
+
+**Relationship to user namespaces (`CLONE_NEWUSER`):** User namespaces provide kernel-enforced
+UID mapping — inside the namespace the process is real UID 0, mapped to a host UID. This
+overlaps with fakeroot but is not equivalent: Docker blocks `CLONE_NEWUSER` via seccomp;
+user namespace root has real kernel capabilities only within the namespace; the UID mapping is
+finite (arbitrary UIDs beyond the mapping fail). simulacra's fakeroot virtualizes arbitrary
+UID/GID assignments, virtual capabilities beyond what the real process holds, and device node
+ownership, without any real UID mapping.
+
+In bare-host deployment with `CLONE_NEWUSER` available, simulacra could use a real user
+namespace as the foundation for fakeroot, making the credential isolation kernel-enforced.
+This would add a row to the progressive enhancement table (see § Progressive enhancement
+security model). Currently tracked as future work; not implemented in any phase.
 
 With `--user 1000:1000 --security-opt no-new-privileges` on the outer container, the supervisor
 process runs as UID 1000 on the host. It cannot `chown()` files to arbitrary UIDs, cannot create
@@ -6524,11 +6580,21 @@ calls using guest-derived path strings are forbidden. A handler that needs a hos
 bypassing the overlay requires an `// ISOLATION:` comment explaining the justification. See
 `coding-standards-go.md` § Security Invariants for the enforcement pattern in handler code.
 
-### simulacra provides compatibility isolation, not security sandboxing (by default)
+### Progressive enhancement security model
 
-simulacra is primarily a compatibility and capability-expansion tool. By default it is NOT a
-security sandbox — there are specific gaps (listed below) that prevent strong isolation
-guarantees for adversarial code. However, the gaps are addressable as opt-in hardening.
+simulacra's isolation strength scales with available kernel primitives. Some dimensions are
+always supervisor-enforced; others can be promoted to kernel-enforced by adjusting the
+deployment configuration. See [SECURITY.md](SECURITY.md) for the deployment matrix, recommended
+`docker run` invocations, and the no-`--privileged` axiom.
+
+**Note on the simulacra seccomp profile (Phase 2):** Docker's default seccomp profile returns
+ERRNO for `mount`, `unshare`, `sethostname`, and `setdomainname` before `SECCOMP_RET_USER_NOTIF`
+fires. In Phase 2, this disables VFS virtualization, mount namespace support, and UTS
+virtualization in the USER_NOTIF path, forcing hybrid fallback to PTRACE_SYSEMU for those
+syscalls. The simulacra seccomp profile (`simulacra operator seccomp-profile`) replaces these
+ERRNO rules with USER_NOTIF, fully enabling Phase 2 without degraded features or hybrid mode.
+This also improves performance: USER_NOTIF for those syscalls instead of PTRACE_SYSEMU means
+one context switch instead of two for every `mount`, `unshare`, and hostname change.
 
 **Isolation gaps and their status:**
 
@@ -6537,7 +6603,7 @@ guarantees for adversarial code. However, the gaps are addressable as opt-in har
 | `ptrace`/`process_vm_readv` between Simulations | High | **In-scope, Phase 1** — policy check on guest ptrace calls, default: `isolate` (EPERM, no log — intra-Simulation ptrace is normal debugging, not suspicious) |
 | Abstract Unix sockets shared across Simulations | Medium | **In-scope, Phase 2** — per-Simulation name mangling, default: `isolate+log` (matches `--abstract-sockets` flag default) |
 | SysV IPC shared across Simulations | Medium | Future work — virtualize per-Simulation (same pattern as PID namespaces) |
-| Network passthrough shares outer container's network namespace | Medium | Intentional in passthrough mode; virtual networking mode (planned as `--network=virtual` or similar — exact flag syntax is TBD for Phase 5) provides full isolation |
+| Network passthrough shares outer container's network namespace | Medium | Intentional in passthrough mode; virtual networking mode (Phase 5) provides supervisor-enforced isolation via a userspace TCP/IP stack — not kernel-enforced (CLONE_NEWNET requires CAP_SYS_ADMIN, which enables real kernel netns isolation — see § Progressive enhancement security model) |
 | Supervisor bugs break all isolation | Inherent | Fundamental tradeoff of userspace kernel emulation. Blast radius is limited by capability drop post-setup and `openat2(RESOLVE_IN_ROOT)` for guest-derived paths — see "Capability drop lifecycle" below. |
 | Seccomp filter on supervisor (gVisor Sentry pattern) | Architecture | Known future hardening path; deferred indefinitely — Go runtime syscall usage makes maintaining a tight BPF filter impractical without a custom runtime build. |
 
@@ -6546,10 +6612,17 @@ guarantees for adversarial code. However, the gaps are addressable as opt-in har
 After the overlay mount completes and ptrace attach begins (but before the event loop starts),
 the supervisor drops all capabilities not needed for ongoing operation. Retained capabilities:
 
-- **`CAP_SYS_PTRACE`** — always; required for all ptrace operations on the supervised process tree
 - **`CAP_MKNOD`** — required for device node creation in the overlay upper directory
 - **`CAP_CHOWN`** — required for file ownership operations in the overlay (fakeroot)
 - **`CAP_NET_ADMIN`** — retained only when virtual networking is active; dropped otherwise
+
+**`CAP_SYS_PTRACE` is not retained** — it is not required. `ptrace`, `process_vm_readv`, and
+`process_vm_writev` have an unconditional `SCMP_ACT_ALLOW` rule in Docker's default seccomp
+profile for kernel ≥ 4.8 (simulacra's minimum). The Linux kernel's `ptrace_may_access()` check
+grants the parent access to children that called `PTRACE_TRACEME` without any capability, and
+same-UID processes are permitted to call `process_vm_readv`/`writev` on each other. `kcmp`,
+`pidfd_getfd`, and `process_madvise` are gated on `CAP_SYS_PTRACE` in Docker's profile but
+are not required for simulacra's core operation.
 
 **`CAP_SYS_ADMIN`** is needed for the overlay mount itself and is dropped immediately after
 mount — before ptrace attach. All other capabilities (`CAP_SYS_MODULE`, `CAP_SYS_TIME`,
@@ -10967,6 +11040,15 @@ For simulacra-as-OCI-runtime to deliver its core promise (privileged operations 
 privileges), the orchestrator invoking it would need to be unprivileged WITHOUT user namespaces.
 No mainstream orchestrator operates this way today.
 
+**With `--cap-add SYS_ADMIN`, the story strengthens somewhat.** In the maximal simulation
+lockdown configuration, simulacra-as-OCI-runtime is closer to a "souped-up runc": real kernel
+namespaces (PID, UTS, IPC, network, mount) provide the same namespace isolation runc provides,
+and simulacra's syscall virtualization layer sits on top — enabling workloads that runc would
+refuse (old Docker versions, full systemd, OS installers, nested containers requiring virtual
+kernel interfaces). This is still not the privilege-without-privileges story, but it is a
+legitimate use case: compatibility expansion on top of standard kernel isolation, registered as
+a drop-in runc alternative.
+
 **Build it, don't sell it.** The OCI interface is correct engineering for future composability
 — some future unprivileged orchestrator may want exactly this — and the interface itself is not
 much additional work given the supervisor infrastructure. But it is listed honestly as Phase 7
@@ -13611,6 +13693,15 @@ Kernel keyring syscalls (`add_key` / syscall 248, `request_key` / 249, `keyctl` 
 not yet in the interception set. Under the default `--unknown-syscall=enosys+log` policy they
 return ENOSYS and do not leak. Under `--unknown-syscall=passthrough+log` they reach the real
 kernel and leak across simulation instances.
+
+**Context: what Docker itself provides.** runc creates a fresh session keyring per container
+by default (`KEYCTL_JOIN_SESSION_KEYRING` in `standard_init_linux.go`; skipped only with
+`--no-new-keyring`). This isolates `@s` (session keyring) per container. However, the `@u`
+(user keyring) is keyed to UID, not session — it is shared across all same-UID processes in
+the same user namespace, including across Docker containers. Without `CLONE_NEWUSER`, Docker
+provides no user keyring isolation. simulacra's default (`enosys+log`) is strictly better than
+Docker's passthrough for keyring safety; the virtual keyring implementation will provide full
+per-simulation isolation including `@u`, which Docker's default does not provide.
 
 **When implemented,** the virtual keyring will be a per-simulation in-memory store isolated at
 the simulation boundary. Design notes for the implementor:
