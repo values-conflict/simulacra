@@ -95,10 +95,10 @@ Consistent terminology throughout this document and the codebase:
 18. [Testing Strategy](#testing-strategy)
 19. [OCI Runtime Interface](#oci-runtime-interface)
 20. [Implementation Phases](#implementation-phases)
-21. [Side Quests](#side-quests)
+21. [Side Quests / Future Work](#side-quests--future-work)
 22. [Naming Conventions](#naming-conventions)
 23. [The Simulation Abstraction](#the-simulation-abstraction)
-24. [Open Questions and Future Work](#open-questions-and-future-work)
+24. [Pending Design Decisions](#pending-design-decisions)
 
 ---
 
@@ -1183,7 +1183,7 @@ simulacra [global-flags] -- command [args...]  (`--` shorthand; omits the `run` 
 **Note:**
     `--root` is NOT a global flag in pre-Phase-7 builds; it is a `run`-only mount shorthand.
     The root-level `PersistentFlag` registration (for OCI `--root <statedir>` compat) is
-    Phase 7 work; see the Open Questions and Future Work section for the full design.
+    Phase 7 work; see the Pending Design Decisions section for the full design.
 - **VFS-configuration flags** (--root, --overlay, --in-memory, --tmpfs, --mount,
     --read-only): accepted under BOTH `simulacra run` AND `simulacra fuse`. When used under
     `run`, they must appear before the first non-flag positional (same as run-specific flags).
@@ -1209,7 +1209,7 @@ simulacra [global-flags] -- command [args...]  (`--` shorthand; omits the `run` 
 - **`--root` in `simulacra oci-runtime` (Phase 7 future work):** within the `oci-runtime`
     subcommand tree, `--root` is re-interpreted as the OCI state directory. The full cobra
     implementation (dual registration, PersistentPreRunE rejection, hidden-flag approach, and
-    pre-scan strategy) is documented in the Open Questions and Future Work section under "OCI
+    pre-scan strategy) is documented in the Pending Design Decisions section under "OCI
     runtime interface implementation." Until Phase 7, `--root` is exclusively a `run`/`fuse`
     mount shorthand — it is not registered at the root command level.
     **`--` shorthand path special case:** the `simulacra [global-flags] -- command` shorthand
@@ -1961,6 +1961,18 @@ in Linux 5.11+) and then returns early with `-1L` — the syscall body, includin
 evaluation, is NEVER reached. The outer Docker seccomp filter never evaluates intercepted
 syscalls at all. This is why PTRACE_SYSEMU completely bypasses the outer seccomp filter,
 not because the supervisor overrides the seccomp result (seccomp simply does not run).
+
+**Syscall classification**
+
+Every syscall is classified into one of three categories:
+- **Intercept** — handled entirely by the supervisor (USER_NOTIF or PTRACE_SYSEMU path)
+- **Allow** — passed through to the real kernel without a supervisor stop (`SCMP_ACT_ALLOW`)
+- **Unknown** — not explicitly classified; handled by the `--unknown-syscall` policy (default:
+  `enosys+log` — return ENOSYS and log, for safe failure and visibility)
+
+The exhaustive classification requirement (every known Linux syscall must have an explicit entry
+in the BPF filter) means the unknown catch-all fires only for syscalls added to Linux after the
+classification table was last updated — genuinely rare in practice.
 
 **process_vm_readv / process_vm_writev**
 
@@ -5041,7 +5053,7 @@ See FUSE emulation in the VFS section.
 
 ### /dev/kvm
 
-See Side Quests — /dev/kvm passthrough.
+See Side Quests / Future Work — /dev/kvm passthrough.
 
 ### /dev/net/tun
 
@@ -5393,7 +5405,7 @@ limit shared across ALL processes with that UID on the host — injecting it for
 would affect ALL other containers running as the same UID, breaking isolation. `pids.max`
 must be tracked in the virtual cgroup tree only (stored in `CgroupNode.Files["pids.max"]`),
 without any setrlimit injection. Similarly, `RLIMIT_SIGPENDING` and `RLIMIT_MSGQUEUE` must
-NOT be injected via prlimit64 (see the Open Questions section). For actual enforcement of
+NOT be injected via prlimit64 (see Pending Design Decisions). For actual enforcement of
 `pids.max`, use `--security-opt writable-cgroups` to write the real cgroup `pids.max` file.
 **IMPORTANT: `PTRACE_INTERRUPT` requires `PTRACE_SEIZE`, NOT `PTRACE_TRACEME`.** Our Phase 1
 startup uses PTRACE_TRACEME (child opts in). `PTRACE_INTERRUPT` on a PTRACE_TRACEME tracee
@@ -5417,7 +5429,7 @@ handler is the integration point — it both stores the value in the virtual cgr
 triggers enforcement injection for all processes in that cgroup's `cgroup.procs` list.
 
 **Resource limit enforcement via `setrlimit` injection is real kernel enforcement of the
-`setrlimit` semantic**, but is NOT semantically equivalent to cgroup limits (see Open Questions).
+`setrlimit` semantic**, but is NOT semantically equivalent to cgroup limits (see Pending Design Decisions).
 **Hard-limit ceiling constraint:** `prlimit64(hostPID, resource, {rlim_cur=X, rlim_max=Y}, nil)`
 fails with EPERM if `Y` exceeds the target process's current hard limit AND the caller lacks
 `CAP_SYS_RESOURCE`. The supervisor runs as UID 1000 without this capability. Therefore:
@@ -6466,7 +6478,7 @@ things during implementation. Any new "native fallback" must be explicitly revie
 - **`/proc/sys/net/*`**, **`/proc/sys/kernel/*`** — netns-wide or kernel-wide; sysctl writes affect shared state. Must be virtual.
 - **Kernel module loading** (`init_module`) — affects the host kernel; module loads affect the entire host kernel. Must be virtual.
 - **Abstract Unix socket namespace** — shared by all processes in the same outer container's network namespace. Must be virtual (or isolated via `--abstract-sockets`).
-- **Kernel keyring** (session/user/group keyrings) — shared beyond process boundary; `keyctl`/`add_key`/`request_key` are not yet in the interception set. With the default `--unknown-syscall=enosys+log` policy, these syscalls return ENOSYS and do NOT leak. **This isolation gap is policy-dependent:** with `--unknown-syscall=passthrough+log`, guest calls land directly on the host's user/session keyring and leak across simulacra instances. Virtual keyring implementation is planned future work — see "Virtual Keyring (Future Work)" in this section.
+- **Kernel keyring** (session/user/group keyrings) — shared beyond process boundary; `keyctl`/`add_key`/`request_key` are not yet in the interception set. With the default `--unknown-syscall=enosys+log` policy, these syscalls return ENOSYS and do NOT leak. **This isolation gap is policy-dependent:** with `--unknown-syscall=passthrough+log`, guest calls land directly on the host's user/session keyring and leak across simulacra instances. Virtual keyring implementation is planned — see § Side Quests / Future Work.
 - **`/proc/sys/kernel/randomize_va_space`** — container-wide; ASLR setting affects all container processes. Must be virtual.
 - **eBPF programs on real interfaces** — outer container's network namespace; TC/XDP hooks affect all traffic through the interface. Must be virtual.
 - **Real `sysfs` writes** (`/sys/`) — kernel-wide; most sysfs paths are kernel-global state. Must be virtual.
@@ -6551,51 +6563,6 @@ kernel-enforced: a capability dropped from the permitted set cannot be re-acquir
 **Intent:** a supervisor bug that is exploited cannot leverage capabilities beyond what is
 listed above. An attacker controlling the supervisor cannot load kernel modules, manipulate the
 host network configuration, or perform other privileged operations outside the retained set.
-
-### Virtual Keyring (Future Work)
-
-Kernel keyring syscalls (`add_key` / syscall 248, `request_key` / 249, `keyctl` / 250) are
-not yet in the interception set. Under the default `--unknown-syscall=enosys+log` policy they
-return ENOSYS and do not leak. Under `--unknown-syscall=passthrough+log` they reach the real
-kernel and leak across simulation instances.
-
-**When implemented,** the virtual keyring will be a per-simulation in-memory store isolated at
-the simulation boundary. Design notes for the implementor:
-
-**Interception set:** `add_key` (248), `request_key` (249), `keyctl` (250).
-
-**Per-simulation keyring hierarchy:**
-
-| Special keyring | Real kernel meaning | Virtual model |
-|---|---|---|
-| `@t` (thread) | per-thread | per-guest-thread; not inherited across fork |
-| `@p` (process) | per-process | per-virtual-process |
-| `@s` (session) | shared across login session | per-simulation isolation boundary |
-| `@u` (user) | per-UID | per-simulation virtual-UID |
-| `@us` (user-session) | per-UID | per-simulation virtual-UID |
-| `@g` (group) | per-GID | per-simulation virtual-GID |
-
-Session/user/user-session/group keyrings are inherited by reference (refcounted) across fork.
-Thread keyring is not inherited.
-
-**`keyctl` commands — implement:** `KEYCTL_GET_KEYRING_ID`, `KEYCTL_JOIN_SESSION_KEYRING`,
-`KEYCTL_UPDATE`, `KEYCTL_REVOKE`, `KEYCTL_DESCRIBE`, `KEYCTL_CLEAR`, `KEYCTL_LINK`,
-`KEYCTL_UNLINK`, `KEYCTL_SEARCH`, `KEYCTL_READ`, `KEYCTL_SETPERM`, `KEYCTL_CHOWN`,
-`KEYCTL_GET_SECURITY` (stub with empty label).
-
-**`keyctl` commands — ENOSYS:** `KEYCTL_INSTANTIATE`, `KEYCTL_NEGATE`,
-`KEYCTL_ASSUME_AUTHORITY` (request-key daemon protocol), `KEYCTL_SESSION_TO_PARENT`,
-`KEYCTL_REJECT`, DH/asymmetric operations.
-
-**Key types — implement:** `user` (arbitrary byte payload), `keyring` (link list), `logon`
-(write-only by design; treat as `user` with read restricted). `big_key` aliases to `user`.
-
-**Key types — ENOSYS for payload operations:** `asymmetric`, `pkcs8`, `dns_resolver`,
-`rxrpc_s`.
-
-**Data structure:** `map[int32]*virtualKey` per simulation; serial numbers from a
-per-simulation counter starting at 1 (0 is reserved for special-keyring aliases by the real
-kernel); GC on revoke and on unlink from all keyrings.
 
 **`SECCOMP_USER_NOTIF_FLAG_CONTINUE`:** when the supervisor wants to allow a USER_NOTIF
 syscall to actually execute in the real kernel (passthrough mode via seccomp-unotify), it
@@ -10424,6 +10391,13 @@ sanitized by the same logic, not by QEMU-specific detection.
 The plugin system uses a unified registry. Built-in implementations (overlay filesystem, FUSE,
 VXLAN, etc.) are statically registered plugins. External plugins are dynamically loaded plugins.
 The distinction is load time and transport, not capability or privilege.
+
+This principle applies specifically to the extension point interfaces — `FilesystemPlugin`,
+`DevicePlugin`, and `SyscallPlugin`. Core simulation infrastructure (`/proc`, `/sys`, and `/dev`
+virtualization, the cgroup tree, PID translation, and credential management) is integral to
+`Simulation` and not implemented through the plugin registry; these subsystems have deep shared
+state that makes plugin-style isolation impractical.
+
 **Built-in plugin configuration:** built-in plugins do not use the `--plugin name=path[...]` CLI
 flag (they have no external binary path). Built-in plugins are configured via their own dedicated
 CLI flags (e.g., the overlay filesystem plugin is configured by `--overlay`, `--root`, etc.;
@@ -10599,7 +10573,7 @@ implementations if needed.
 
 ### GPU and display plugins (future)
 
-See Side Quests — Android and GPU support.
+See Side Quests / Future Work — Android and GPU support.
 
 ---
 
@@ -10742,8 +10716,7 @@ jobs:
 > shouldn't exist within the system but does. Running simulacra inside simulacra is the anomaly:
 > a simulated kernel running inside a simulated kernel. The Architect (from The Matrix Reloaded,
 > 2003 — not the original Matrix, 1999) describes the anomaly as systemic — which also
-> describes what happens to performance. The naming tag cites (1999) for Neo specifically; the
-> Architect quote is from Reloaded (2003).
+> describes what happens to performance.
 
 ```
 simulacra -- simulacra -- simulacra run dockerd [pull image] [run container] [verify output]
@@ -10757,69 +10730,6 @@ plugin system all must work correctly simultaneously.
 Performance degrades linearly with nesting depth. Each intercepted syscall from the innermost
 dockerd pays a ptrace round-trip cost for every ancestor supervisor. 3 layers of nesting means
 ~30-150µs per intercepted syscall. Functional, but slow.
-
----
-
-## OCI Runtime Interface
-
-### Honest framing: infrastructure, not a present user story
-
-The OCI runtime interface is worth building — it is the standard shape for container runtimes,
-and having it means simulacra composes correctly with existing tooling. But it is important to
-be clear about what it does and does not provide.
-
-**The OCI runtime interface does NOT change the core value proposition.** The core use case is
-always simulacra as a top-level wrapper:
-
-```sh
-simulacra run --user 0:0 dockerd
-simulacra run --user 0:0 systemd
-simulacra run --user 0:0 --overlay /tmp/work debian-installer
-```
-
-In these cases, simulacra is the privilege-granting layer running as the unprivileged user.
-
-**The OCI runtime interface `docker run --runtime simulacra` requires dockerd to invoke
-simulacra as an OCI runtime.** dockerd is typically running as root, which means simulacra
-also runs as root. Simulacra-as-root is not the privilege-without-privileges story — it is
-just a different container runtime that happens to provide virtual cgroups and a fake kernel
-version. runc already handles the things you actually need when you have root.
-
-**Why there is no compelling present user story for simulacra-as-OCI-runtime:**
-
-Every mainstream container orchestrator either:
-- Runs as root and invokes runtimes as root: simulacra provides marginal extra virtualization
-  that isn't needed when real kernel support is available.
-- Runs rootless via user namespaces (rootless Docker, rootless podman): user namespaces already
-  provide the privilege layer; simulacra's approach is complementary but not foundational.
-
-For simulacra-as-OCI-runtime to deliver its core promise (privileged operations without
-privileges), the orchestrator invoking it would need to be unprivileged WITHOUT user namespaces.
-No mainstream orchestrator operates this way today.
-
-**Build it, don't sell it.** The OCI interface is correct engineering for future composability
-— some future unprivileged orchestrator may want exactly this — and the interface itself is not
-much additional work given the supervisor infrastructure. But it is listed honestly as Phase 7
-infrastructure, not a flagship feature.
-
-**What the OCI runtime interface IS good for:**
-- Standard shape: tooling that introspects runtimes, CI systems that configure runtimes by name
-- The `simulacra` Go library used as a programmatic container runtime in tests (this does not
-  require the OCI CLI interface at all, but having the interface means the concepts align)
-- Preparedness: if an unprivileged-by-default orchestrator emerges, simulacra is ready
-
----
-
-### Implementation
-
-**Future work (Phase 7).** Standalone shell script `simulacra-oci-runtime` using `jq` to
-parse `config.json`; state persisted to `$XDG_RUNTIME_DIR/simulacra/<container-id>/` (or
-`/run/simulacra/` fallback). Registered directly as the runtime binary. `exec` is deferred
-to daemon mode; v1 returns a clear error. See Phase 7 section for full design.
-
----
-
-## Implementation Phases
 
 ### Testing philosophy
 
@@ -11019,6 +10929,67 @@ which means the start of `main()` or `TestMain()`.
 reaches it.
 
 ---
+
+## OCI Runtime Interface
+
+### Honest framing: infrastructure, not a present user story
+
+The OCI runtime interface is worth building — it is the standard shape for container runtimes,
+and having it means simulacra composes correctly with existing tooling. But it is important to
+be clear about what it does and does not provide.
+
+**The OCI runtime interface does NOT change the core value proposition.** The core use case is
+always simulacra as a top-level wrapper:
+
+```sh
+simulacra run --user 0:0 dockerd
+simulacra run --user 0:0 systemd
+simulacra run --user 0:0 --overlay /tmp/work debian-installer
+```
+
+In these cases, simulacra is the privilege-granting layer running as the unprivileged user.
+
+**The OCI runtime interface `docker run --runtime simulacra` requires dockerd to invoke
+simulacra as an OCI runtime.** dockerd is typically running as root, which means simulacra
+also runs as root. Simulacra-as-root is not the privilege-without-privileges story — it is
+just a different container runtime that happens to provide virtual cgroups and a fake kernel
+version. runc already handles the things you actually need when you have root.
+
+**Why there is no compelling present user story for simulacra-as-OCI-runtime:**
+
+Every mainstream container orchestrator either:
+- Runs as root and invokes runtimes as root: simulacra provides marginal extra virtualization
+  that isn't needed when real kernel support is available.
+- Runs rootless via user namespaces (rootless Docker, rootless podman): user namespaces already
+  provide the privilege layer; simulacra's approach is complementary but not foundational.
+
+For simulacra-as-OCI-runtime to deliver its core promise (privileged operations without
+privileges), the orchestrator invoking it would need to be unprivileged WITHOUT user namespaces.
+No mainstream orchestrator operates this way today.
+
+**Build it, don't sell it.** The OCI interface is correct engineering for future composability
+— some future unprivileged orchestrator may want exactly this — and the interface itself is not
+much additional work given the supervisor infrastructure. But it is listed honestly as Phase 7
+infrastructure, not a flagship feature.
+
+**What the OCI runtime interface IS good for:**
+- Standard shape: tooling that introspects runtimes, CI systems that configure runtimes by name
+- The `simulacra` Go library used as a programmatic container runtime in tests (this does not
+  require the OCI CLI interface at all, but having the interface means the concepts align)
+- Preparedness: if an unprivileged-by-default orchestrator emerges, simulacra is ready
+
+---
+
+### Implementation
+
+**Future work (Phase 7).** Standalone shell script `simulacra-oci-runtime` using `jq` to
+parse `config.json`; state persisted to `$XDG_RUNTIME_DIR/simulacra/<container-id>/` (or
+`/run/simulacra/` fallback). Registered directly as the runtime binary. `exec` is deferred
+to daemon mode; v1 returns a clear error. See Phase 7 section for full design.
+
+---
+
+## Implementation Phases
 
 ### Phase 0: Skeleton
 
@@ -13629,10 +13600,93 @@ requirements and tested via Tier 3 only.
 
 ---
 
-## Side Quests
+## Side Quests / Future Work
 
-These are tracked as future work. The architecture is designed to support them without major
+These are potential future additions. The architecture is designed to support them without major
 restructuring.
+
+### Virtual Keyring
+
+Kernel keyring syscalls (`add_key` / syscall 248, `request_key` / 249, `keyctl` / 250) are
+not yet in the interception set. Under the default `--unknown-syscall=enosys+log` policy they
+return ENOSYS and do not leak. Under `--unknown-syscall=passthrough+log` they reach the real
+kernel and leak across simulation instances.
+
+**When implemented,** the virtual keyring will be a per-simulation in-memory store isolated at
+the simulation boundary. Design notes for the implementor:
+
+**Interception set:** `add_key` (248), `request_key` (249), `keyctl` (250).
+
+**Per-simulation keyring hierarchy:**
+
+| Special keyring | Real kernel meaning | Virtual model |
+|---|---|---|
+| `@t` (thread) | per-thread | per-guest-thread; not inherited across fork |
+| `@p` (process) | per-process | per-virtual-process |
+| `@s` (session) | shared across login session | per-simulation isolation boundary |
+| `@u` (user) | per-UID | per-simulation virtual-UID |
+| `@us` (user-session) | per-UID | per-simulation virtual-UID |
+| `@g` (group) | per-GID | per-simulation virtual-GID |
+
+Session/user/user-session/group keyrings are inherited by reference (refcounted) across fork.
+Thread keyring is not inherited.
+
+**`keyctl` commands — implement:** `KEYCTL_GET_KEYRING_ID`, `KEYCTL_JOIN_SESSION_KEYRING`,
+`KEYCTL_UPDATE`, `KEYCTL_REVOKE`, `KEYCTL_DESCRIBE`, `KEYCTL_CLEAR`, `KEYCTL_LINK`,
+`KEYCTL_UNLINK`, `KEYCTL_SEARCH`, `KEYCTL_READ`, `KEYCTL_SETPERM`, `KEYCTL_CHOWN`,
+`KEYCTL_GET_SECURITY` (stub with empty label).
+
+**`keyctl` commands — ENOSYS:** `KEYCTL_INSTANTIATE`, `KEYCTL_NEGATE`,
+`KEYCTL_ASSUME_AUTHORITY` (request-key daemon protocol), `KEYCTL_SESSION_TO_PARENT`,
+`KEYCTL_REJECT`, DH/asymmetric operations.
+
+**Key types — implement:** `user` (arbitrary byte payload), `keyring` (link list), `logon`
+(write-only by design; treat as `user` with read restricted). `big_key` aliases to `user`.
+
+**Key types — ENOSYS for payload operations:** `asymmetric`, `pkcs8`, `dns_resolver`,
+`rxrpc_s`.
+
+**Data structure:** `map[int32]*virtualKey` per simulation; serial numbers from a
+per-simulation counter starting at 1 (0 is reserved for special-keyring aliases by the real
+kernel); GC on revoke and on unlink from all keyrings.
+
+### eBPF emulation
+
+eBPF programs are blocked by the outer seccomp in vanilla `docker run` (bpf() → SCMP_ACT_ERRNO
+without CAP_SYS_ADMIN — Moby's profile gates on CAP_SYS_ADMIN not CAP_BPF). However, in Phase 1 (PTRACE_SYSEMU mode), the supervisor overrides `rax` at the SYSEMU stop to return the supervisor's result, discarding the outer seccomp ERRNO. This makes `bpf()` calls from
+guest processes are visible to us and can be handled.
+
+Scope of feasible eBPF emulation:
+- **Socket/network eBPF** (TC, XDP, socket filters): feasible. Hooks into our virtual network
+  stack's packet processing pipeline. Enables eBPF-based CNI plugins (Cilium, etc.).
+- **Map operations** (hash, array, ringbuf, perf event): straightforward Go data structures.
+- **Program loading and verification**: requires implementing the BPF verifier.
+  Use `github.com/cilium/ebpf` (pure Go, no CGo, actively maintained by Cilium) — it includes
+  a verifier, map implementations, and program loading. This is the canonical Go eBPF library.
+- **Tracing eBPF** (kprobes, tracepoints, uprobe): not feasible. These attach to kernel internal
+  symbols that don't exist in our virtual kernel.
+
+### io_uring emulation
+
+`io_uring_setup()` is blocked by outer seccomp but interceptable via PTRACE_SYSEMU. The io_uring
+interface is complex (submission/completion ring buffers in shared memory) but well-documented
+and increasingly used by performance-sensitive applications.
+
+io_uring in our context: we can implement the interface, backing operations against our virtual
+VFS. A guest using io_uring for file I/O would get our VFS semantics with the io_uring API.
+
+### Kubernetes networking CNI compatibility
+
+| CNI plugin | Compatibility | Reason |
+|------------|--------------|--------|
+| Flannel (VXLAN mode) | Full | VXLAN over UDP — our stack handles natively |
+| Flannel (host-gw mode) | Full | Static routes — our routing table handles |
+| Weave | Full | VXLAN/UDP + IPsec — both supported |
+| Calico (iptables mode) | Full | iptables rules — our unified backend handles |
+| Calico (eBPF mode) | Partial | Requires eBPF emulation (see above) |
+| Cilium | Partial | Fundamentally eBPF-dependent; socket/TC eBPF may suffice |
+| Antrea | Not supported | OVS (kernel module) + eBPF |
+| Canal | Same as Flannel + Calico | Flannel part: full; Calico part: depends on mode |
 
 ### Foreign architecture binaries
 
@@ -13677,6 +13731,22 @@ Binder is the most complex: a full IPC framework with transactions, reference co
 notifications. The protocol is documented and AOSP contains reference implementations. As a devfs
 plugin, it is well-contained.
 
+### /dev/kvm passthrough
+
+When the outer container has `/dev/kvm` available (via `--device /dev/kvm`), we can pass it
+through to the guest:
+
+1. Intercept `open("/dev/kvm")` in guest → inject the real host `/dev/kvm` fd
+2. Pass through all subsequent ioctls on the resulting fd
+
+**Security:** KVM passthrough in simulacra adds no attack surface beyond what `docker run
+--device /dev/kvm` already exposes. The KVM ioctl interface is the attack surface; we are a
+transparent relay, not an interceptor. Our VFS virtualization is not bypassed by KVM because
+VM I/O still flows through the guest QEMU process, which is still under our ptrace supervision.
+
+**KVM emulation** (running KVM without host KVM support) would require implementing a Type-2
+hypervisor. This is out of scope; use QEMU/TCG for that use case.
+
 ### GPU and display output
 
 Android and other graphical workloads need GPU access. The Android emulator uses either
@@ -13696,47 +13766,6 @@ Planned as optional plugins:
 
 This enables QEMU-style `-display vnc=:1` functionality as an optional component. Non-graphical
 workloads have zero overhead.
-
-### /dev/kvm passthrough
-
-When the outer container has `/dev/kvm` available (via `--device /dev/kvm`), we can pass it
-through to the guest:
-
-1. Intercept `open("/dev/kvm")` in guest → inject the real host `/dev/kvm` fd
-2. Pass through all subsequent ioctls on the resulting fd
-
-**Security:** KVM passthrough in simulacra adds no attack surface beyond what `docker run
---device /dev/kvm` already exposes. The KVM ioctl interface is the attack surface; we are a
-transparent relay, not an interceptor. Our VFS virtualization is not bypassed by KVM because
-VM I/O still flows through the guest QEMU process, which is still under our ptrace supervision.
-
-**KVM emulation** (running KVM without host KVM support) would require implementing a Type-2
-hypervisor. This is out of scope; use QEMU/TCG for that use case.
-
-### eBPF emulation
-
-eBPF programs are blocked by the outer seccomp in vanilla `docker run` (bpf() → SCMP_ACT_ERRNO
-without CAP_SYS_ADMIN — Moby's profile gates on CAP_SYS_ADMIN not CAP_BPF). However, in Phase 1 (PTRACE_SYSEMU mode), the supervisor overrides `rax` at the SYSEMU stop to return the supervisor's result, discarding the outer seccomp ERRNO. This makes `bpf()` calls from
-guest processes are visible to us and can be handled.
-
-Scope of feasible eBPF emulation:
-- **Socket/network eBPF** (TC, XDP, socket filters): feasible. Hooks into our virtual network
-  stack's packet processing pipeline. Enables eBPF-based CNI plugins (Cilium, etc.).
-- **Map operations** (hash, array, ringbuf, perf event): straightforward Go data structures.
-- **Program loading and verification**: requires implementing the BPF verifier.
-  Use `github.com/cilium/ebpf` (pure Go, no CGo, actively maintained by Cilium) — it includes
-  a verifier, map implementations, and program loading. This is the canonical Go eBPF library.
-- **Tracing eBPF** (kprobes, tracepoints, uprobe): not feasible. These attach to kernel internal
-  symbols that don't exist in our virtual kernel.
-
-### io_uring emulation
-
-`io_uring_setup()` is blocked by outer seccomp but interceptable via PTRACE_SYSEMU. The io_uring
-interface is complex (submission/completion ring buffers in shared memory) but well-documented
-and increasingly used by performance-sensitive applications.
-
-io_uring in our context: we can implement the interface, backing operations against our virtual
-VFS. A guest using io_uring for file I/O would get our VFS semantics with the io_uring API.
 
 ### Platform portability layer (LX zones, FreeBSD linuxulator)
 
@@ -13917,19 +13946,6 @@ Win32 APIs to Linux; we handle the Linux side.
 Running Windows CONTAINERS: requires the actual Windows NT kernel, which means KVM + a Windows
 image. This is the Docker Desktop model. simulacra-nt with `/dev/kvm` passthrough (from the
 outer container) could bootstrap this, but it is fundamentally a different problem.
-
-### Kubernetes networking CNI compatibility
-
-| CNI plugin | Compatibility | Reason |
-|------------|--------------|--------|
-| Flannel (VXLAN mode) | Full | VXLAN over UDP — our stack handles natively |
-| Flannel (host-gw mode) | Full | Static routes — our routing table handles |
-| Weave | Full | VXLAN/UDP + IPsec — both supported |
-| Calico (iptables mode) | Full | iptables rules — our unified backend handles |
-| Calico (eBPF mode) | Partial | Requires eBPF emulation (see above) |
-| Cilium | Partial | Fundamentally eBPF-dependent; socket/TC eBPF may suffice |
-| Antrea | Not supported | OVS (kernel module) + eBPF |
-| Canal | Same as Flannel + Calico | Flannel part: full; Calico part: depends on mode |
 
 ---
 
@@ -15287,7 +15303,7 @@ The field layout above is intentionally plain — not interface-heavy — to kee
 
 ---
 
-## Open Questions and Future Work
+## Pending Design Decisions
 
 ### Daemon mode
 
