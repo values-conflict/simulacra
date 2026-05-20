@@ -1218,7 +1218,7 @@ correctly by default.
 
 **`simulacra completion {bash,zsh,fish,powershell}`** — Cobra's standard shell completion generation subcommand. Must be exposed so users can install completion scripts (e.g., `simulacra completion bash > /etc/bash_completion.d/simulacra`). Document installation instructions in the man page and README.
 
-**`simulacra residual upgrade /path [/path2 ...]`** (alias: `simulacra residual migrate`) — Upgrades `.simulacra-residual.json` format version at any host-backed layer path (bind mount, overlay upper, upgrade-path tmpfs). Atomic (write+fsync+rename). Original preserved until upgrade confirmed. Cobra implementation: register `migrate` as an alias on the `upgrade` cobra command (`Aliases: []string{"migrate"}`), NOT as a separate subcommand.
+**`simulacra residual upgrade /path [/path2 ...]`** (alias: `simulacra residual migrate`) — Upgrades `.simulacra-residual.json` format version at any host-backed layer path (bind mount, overlay upper, upgrade-path tmpfs). Atomic (write+fsync+rename). Original preserved until upgrade confirmed. Acquires best-effort `flock(LOCK_EX)` before each read-modify-write cycle, identical to concurrent Residual access policy — the upgrade is itself a read-modify-write and must follow the same locking discipline. Cobra implementation: register `migrate` as an alias on the `upgrade` cobra command (`Aliases: []string{"migrate"}`), NOT as a separate subcommand.
 
 **Command and flag aliases in the help tree:** aliases MUST NOT appear as independent entries in the custom help tree or in any flag listing. The canonical name is the only entry shown. Aliases are surfaced only in the individual command's own `--help` output (cobra default behavior — the aliases line in UsageString). This applies to both command aliases (`migrate` for `upgrade`) and flag aliases (`--chdir`, `-w` for `--workdir`). The effect: `simulacra residual --help` shows only `upgrade` in the subcommand tree; the `upgrade --help` output shows "Aliases: migrate" via cobra's standard formatting.
 
@@ -4023,19 +4023,26 @@ A database mapping virtual paths to virtual inode metadata for any host-backed f
 (same schema, no JSON file). Sparse: absent entry means "use real filesystem metadata."
 
 ```go
-// JSON serialization note: all fields are integers. Mode is stored as a decimal integer
-// (e.g., 0640 octal = 416 decimal). Never use octal string notation in the JSON.
-// The "version" key and all file-metadata keys (which start with "/") are disjoint by design.
+// JSON serialization note: UID and GID are decimal integers. Mode is stored as a
+// 4-digit zero-padded octal string (e.g., 0640 octal → "0640"). This is directly
+// human-readable and compatible with jq's @csv and string handling — no conversion
+// needed. The "version" key and all file-metadata keys (which start with "/") are
+// disjoint by design.
 //
-// jq one-liner to display a mode field in 4-digit octal (pure jq, no subprocess):
-//   jq '."/etc/shadow".mode
-//     | [recurse(if . >= 8 then (./8|floor) else empty end) | . % 8]
-//     | reverse | map(tostring) | join("") | ("0000" + .)[-4:]' \
-//     .simulacra-residual.json
+// FilePermBits holds exactly the lower 12 permission bits of a Unix mode word:
+// setuid (04000), setgid (02000), sticky (01000), and rwxrwxrwx (0777).
+// File-type bits (S_IFMT, bits ≥ 010000 = 4096) are explicitly excluded;
+// passing them to NewFilePermBits returns an error.
+// JSON: 4-digit zero-padded octal string ("0644", "4755", "0000").
+// MarshalJSON: fmt.Sprintf("%04o", p)
+// UnmarshalJSON: strconv.ParseUint(s, 8, 16); error if value > 07777 (extra bits = writer bug).
+// NewFilePermBits(raw uint32) (FilePermBits, error): returns error if raw > 07777.
+type FilePermBits uint16
+
 type InodeMeta struct {
     UID   uint32
     GID   uint32
-    Mode  uint32   // LOWER 12 BITS ONLY: permission + setuid/setgid/sticky (0o4000/0o2000/0o1000).
+    Mode  FilePermBits // LOWER 12 BITS ONLY: permission + setuid/setgid/sticky (0o4000/0o2000/0o1000).
                    // Never store S_IFMT file-type bits here. stat() overlay logic combines:
                    //   (realMode & S_IFMT) | (dbMode & 07777)
                    // **EXCEPTION for device nodes (DevType != DevTypeNone):** the real file on
@@ -4080,7 +4087,7 @@ type ResidualRecord struct {
     // Set for regular metadata entries:
     UID     *uint32       `json:"uid,omitempty"`
     GID     *uint32       `json:"gid,omitempty"`
-    Mode    *uint32       `json:"mode,omitempty"`    // decimal integer
+    Mode    *FilePermBits `json:"mode,omitempty"`    // 4-digit octal string e.g. "0644"
     DevType *InodeDevType `json:"devtype,omitempty"`
     DevMajor *uint32      `json:"devmajor,omitempty"`
     DevMinor *uint32      `json:"devminor,omitempty"`
@@ -4101,8 +4108,17 @@ Operations:
   - `UID = callerProcess.creds.virtualEUID`
   - `GID = callerProcess.creds.virtualEGID`
   - `Mode = (requested_mode & ~callerUmask) & 07777`
-  After the real kernel creates the object, compare these desired values against what `stat()`
-  returns from the real filesystem. Write a Residual entry only for fields that differ. In practice,
+  After the real kernel creates the object, attempt real-FS writes for each field before
+  falling back to a Residual entry:
+  - **mode:** always attempt `chmod(desired_mode, path)` — the supervisor owns newly-created
+    files and chmod always succeeds for the owner. After chmod, verify with `stat()` because
+    the kernel may silently strip setuid/setgid bits when `RuntimeCaps.Has(CapFsetid)` is false
+    and a write occurred after chmod. Write a Residual entry for mode only if the post-chmod
+    stat differs from desired.
+  - **uid/gid:** attempt `lchown(desired_uid, desired_gid, path)` only if
+    `RuntimeCaps.Has(CapChown)`. Without CapChown, lchown to a different uid/gid will fail —
+    skip the attempt and write Residual directly. `CAP_DAC_OVERRIDE` is not relevant here.
+  Write a Residual entry only for fields that still differ after real-FS write attempts. In practice,
   on DirBackend the supervisor runs as UID/GID 1000, so any file created by a virtual-root
   process (virtualEUID=0) will have the wrong owner on disk — a Residual entry is almost always
   needed. But if the guest's virtual credentials happen to match the supervisor's real credentials
@@ -4228,7 +4244,7 @@ temp+rename). Whiteout entries and opaque directory flags live here too:
 ```json
 {
   "version": 1,
-  "/etc/shadow": { "uid": 0, "gid": 42, "mode": 416 },
+  "/etc/shadow": { "uid": 0, "gid": 42, "mode": "0640" },
   "/tmp/deleted-file": { "whiteout": true },
   "/tmp/replaced-dir": { "whiteout": true, "opaque": true }
 }
@@ -4266,6 +4282,13 @@ to the file the guest sees at `/foo/etc/shadow`. The guest-visible absolute path
 This also makes file-metadata keys and schema-level keys disjoint by construction: schema
 keys like `"version"` never start with `/`, so there is no ambiguity, no reserved namespace,
 and no escaping scheme needed. The leading `/` IS the namespace.
+
+**Serialization key order (required):** the JSON marshaler MUST write `"version"` first,
+then all path keys in ascending ASCII byte order (strict byte-value comparison, not locale-
+dependent collation). This ensures human-readable diffs, reproducible output, and
+compatibility with `jq --sort-keys`. Go's `encoding/json` on `map[string]json.RawMessage`
+does NOT guarantee key order — custom marshaling (sort keys, then emit manually) is required.
+
 **Deserialization requires a two-pass parse** — `encoding/json` cannot unmarshal a JSON object
 whose values are heterogeneous (e.g. `"version": 1` is a number, path keys are objects) into
 `map[string]*ResidualRecord`. Load as `map[string]json.RawMessage` first, extract the `"version"`
@@ -4379,6 +4402,15 @@ lower layer's entry for the same path is ignored completely. There is no field-l
 A path absent from the upper Residual falls through to check lower Residuals, then root Residual, then the
 real filesystem. The Residual is sparse — missing entry = use real filesystem metadata unchanged.
 
+**Copy-up on metadata write (required for correctness):** when writing ANY metadata field
+to the upper Residual for a path that already has an entry in a lower-layer Residual, ALL
+fields from the lower entry MUST be copied to the new upper entry before applying the
+modification. If only the changed field is stored in the upper entry, the whole-record-
+replacement rule silently exposes real filesystem metadata for all other fields — breaking
+fakeroot semantics for any field not explicitly carried up. Example: a guest `chmod 0755
+/etc/shadow` must create an upper entry with `{uid:0, gid:42, mode:"0755"}`, not just
+`{mode:"0755"}` — the uid/gid must be copied from the lower entry.
+
 **Concurrent Residual access (sibling simulations sharing an overlay directory):**
 Multiple simulation instances writing to the same `$OVERLAY/.simulacra-residual.json`
 concurrently would corrupt each other's metadata. The implementation uses a best-effort
@@ -4392,6 +4424,15 @@ sharing an overlay on a local filesystem) without making it a hard failure. Two 
 concurrently using the same writable overlay is an unsupported configuration; correct operation
 is not guaranteed, but data loss is bounded to the Residual metadata (no guest file content is
 stored in the Residual). `simulacra run` does NOT prevent this configuration at startup.
+
+**Residual corruption or version mismatch during runtime:** if the Residual file becomes
+unreadable or is found to have an unexpected version on the next read-modify-write cycle
+(e.g., another process overwrote it), the supervisor MUST: (1) log a hard warning —
+`"Residual at <PATH> became unreadable during simulation (version mismatch or parse error);
+further metadata changes will not be persisted for this mount"` — then (2) switch that
+mount's Residual to in-memory-only mode (continue serving the in-memory state accumulated
+so far, stop persisting future changes to disk). Do NOT abort the simulation — that would
+discard in-progress guest work. Do NOT attempt to re-read or repair the file.
 
 **`.simulacra-residual.json` visibility inside the simulation:**
 The Residual file lives at `$OVERLAY/.simulacra-residual.json` on the host. When the overlay's
