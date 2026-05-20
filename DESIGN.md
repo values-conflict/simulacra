@@ -411,6 +411,9 @@ last value wins for duplicate keys). Start from empty env with `--env-clear`.
 See flag definitions below for full semantics.
 
 #### --plugin flag
+**Experimental:** the plugin system is experimental. Plugin configuration syntax, the
+plugin protocol, and the plugin Go API are subject to breaking changes between releases.
+
 Run-specific flag. Repeatable. Format: `--plugin name=path[,key=value,key=value,...]`.
 Plugin NAME must match `[a-zA-Z][a-zA-Z0-9_-]*` (same pattern as key names). Names are
 used in env var prefixes: a name like `my-plugin` maps to `SIMULACRA_PLUGIN_MY_PLUGIN_*`
@@ -472,6 +475,13 @@ validated first (including duplicate-name detection), THEN plugins are loaded in
 **Note:** the "no commas or =" restriction above applies ONLY to `--plugin` key-value pairs.
 Mount options like `--mount type=bind,...,residual=ro` use a DIFFERENT syntax (mount option
 key=value pairs, standard Docker/OCI convention). These are separate parsing contexts.
+
+**Plugin name normalization collision (startup error):** if two plugin names normalize to
+the same env var prefix (uppercase + hyphen→underscore), it is a startup error even if
+their CLI names differ. Example: `--plugin foo-a=p1 --plugin foo_a=p2` — both normalize
+to `SIMULACRA_PLUGIN_FOO_A_*` — error: "plugin names 'foo-a' and 'foo_a' both map to env
+var prefix SIMULACRA_PLUGIN_FOO_A_*; rename one to avoid ambiguity." Detection runs after
+duplicate exact-name detection, as a second pass over all registered names.
 
 **Env var collision:** for plugin name `foo` with key `a_b` and for plugin name `foo_a`
 with key `b`, both map to `SIMULACRA_PLUGIN_FOO_A_B` — indistinguishable (cross-plugin
@@ -13360,6 +13370,29 @@ the same interface.
   "plugin foo: subprocess transport (pid 1234)" or "plugin foo: Unix socket transport (/run/foo.sock)".
 - Plugin protocol: versioned handshake message + JSON request/response + SCM_RIGHTS attachment
   for fd passing. Version in handshake ensures forward/backward compatibility.
+
+**Plugin feature detection handshake:** during the handshake, after the supervisor sends
+the plugin's config, the plugin responds with a feature object declaring its capabilities.
+The supervisor adjusts its behavior based on these flags. **Invariant: no feature flag
+exists without a concrete simulation-side behavior change.** Flags and defaults:
+
+| Flag | Default | Simulation behavior when true |
+|---|---|---|
+| `readonly-exempt` | false | mounts from this plugin are NOT made read-only under `--read-only` (like tmpfs); plugin controls writability |
+| `supports-writes` | true | plugin accepts write operations; false → supervisor rejects writable mount configs at startup |
+| `supports-inotify` | false | supervisor sets up inotify tap for this mount; false → skip tap, suppress inotify-not-supported noise |
+| `supports-posix-locks` | true | flock/fcntl routed to plugin; false → return EOPNOTSUPP |
+| `supports-xattrs` | false | xattr ops forwarded to plugin; false → return ENOTSUP |
+| `hardlink-capable` | false | cross-mount hard links to/from this plugin allowed; false → return EXDEV |
+| `seek-capable` | true | seek ops valid on plugin fds; false → return ESPIPE |
+
+**Init errors in the handshake:** if the plugin cannot initialize (invalid config, missing
+dependency, etc.), it responds in the handshake with a structured error instead of feature
+flags: `{"error": "message", "code": "INVALID_CONFIG"}`. The supervisor propagates this as
+a `NewSimulation` error with the plugin name and message. This replaces the opaque
+subprocess-exit failure that would otherwise surface. The plugin MUST NOT proceed past the
+handshake if initialization failed — the simulation must not go live with a broken plugin.
+
 - TCP is not a supported transport. Fd passing is fundamental to the plugin model
   (filesystem plugins return real fds, device plugins hand back kernel fds) and cannot be
   implemented over TCP without a full fd-over-TCP emulation layer. If remote plugins are
@@ -14916,6 +14949,7 @@ func WithKernelVersion(ver string) SimulationOption  // format: "M.m[.p]" (e.g.,
                                                       // as CLI default). WithKernelVersion("") is
                                                       // treated as "not called" → auto-detect.
 func WithPlugin(name, path string, config map[string]string) SimulationOption
+// Experimental: the plugin API is subject to breaking changes.
 // Duplicate plugin names: if WithPlugin is called twice with the same name, NewSimulation
 // returns an error (same as the CLI duplicate-name startup error rule).
 func WithPIDHost() SimulationOption                   // --pid host
