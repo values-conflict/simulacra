@@ -4559,6 +4559,10 @@ The guest may check:
 
 Most workloads just check these and continue. We serve consistent "disabled/permissive" values.
 
+**Future:** a plugin-based LSM enforcer could replace the disabled/permissive stub by
+intercepting `security.*` xattrs, `/proc/PID/attr/` writes, and `SO_PEERSEC` responses
+to implement enforcing policy for testing LSM-aware workloads without a real kernel LSM.
+
 ---
 
 ## /proc Virtualization
@@ -15813,3 +15817,61 @@ mount visible to host processes at `/mnt/sim-<id>/app/data`.
    path are reflected into the overlay upper layer, visible to the guest on next VFS resolution.
 
 **UX note:** the exact operator experience and mount-path syntax for bidirectional FUSE propagation are not yet specified — this section is a placeholder for future design work. [section incomplete — to be drafted when FUSE bidirectional propagation is prioritised] 
+
+### Generic subdirectory mounting from plugin output
+
+When a plugin provides a virtual mount at a given `dst=` path, there is currently no
+mechanism to expose only a sub-path of that mount to a different destination. Use cases:
+a build plugin that materialises a full source tree at `/src`, where the user wants only
+`/src/lib` mounted at `/usr/local/lib`.
+
+Possible approaches:
+- A `subdir=PATH` mount option that offsets the plugin's root — the supervisor strips the
+  prefix when resolving paths through the plugin.
+- A VFS-to-VFS bind mount (binding within the virtual filesystem rather than from the host),
+  allowing `--mount type=bind,src=<virtual-path>,dst=/dst` after the plugin is mounted.
+
+Not yet designed. The interaction with Residual metadata, whiteout semantics, and overlay
+stacking for sub-mounts is non-trivial. Deferred until a concrete use case drives it.
+
+### Smarter overlay deletion and write-through
+
+The current implementation always places whiteouts in the topmost Residual layer and always
+writes metadata divergences to the Residual. A smarter strategy:
+
+**Write-through for metadata:** attempt real filesystem writes (chmod, lchown) before
+writing to the Residual. Succeed silently when the real FS accepts the write; write a
+Residual entry only for fields the real FS rejected. This is partially implemented for
+chmod (supervisor owns newly-created files) and lchown (gated on `RuntimeCaps.Has(CapChown)`).
+The generalization applies to all metadata writes on DirBackend.
+
+**Recursive deletion through writable layers:** instead of always placing a whiteout in the
+topmost Residual, walk down through writable layers and delete the file there directly. A
+whiteout is placed in the Residual only of the lowest reachable writable layer above a
+read-only layer that contains the target path. This matches what kernel overlayfs would do
+if all layers were writable, and avoids accumulating whiteouts that shadow live data in
+lower writable layers.
+
+This differs intentionally from kernel overlayfs (which always whiteouts in the upper layer
+regardless of lower-layer mutability). Simulacra controls all layers and can implement
+smarter cross-layer semantics — but the invariants across partially-writable stacks are
+complex and require a careful design pass before implementation.
+
+### End-to-end smoke testing
+
+Run Moby's upstream integration test suite inside simulacra to verify correctness of the
+full simulation surface under realistic workloads. If the systemd project has an integration
+test suite, run that as well. These would serve as aspirational correctness bars rather than
+CI gates (runtime is too long for per-commit runs), but catching regressions before release
+is valuable.
+
+### mount.simulacra for fstab mounting
+
+A symlink `/sbin/mount.simulacra → simulacra` would allow fstab entries of the form:
+```
+none  /mnt  simulacra  <options>  0 0
+```
+This requires argv[0]-based dispatch and parsing the mount helper argument convention:
+`mount.simulacra [source] [target] -o [options]` — a different CLI surface from the
+current `simulacra fuse DEST [flags]` form. The option translation (mount helper `-o` style
+→ simulacra flags) is non-trivial. Deferred until there is a demonstrated fstab use case.
