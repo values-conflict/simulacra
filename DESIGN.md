@@ -258,6 +258,11 @@ Add `go-licenses check` to the Phase 0 CI pipeline as step 2 (after `fmt`, befor
 Run `go-licenses report` as a `go generate` target to keep `LICENSES.txt` current.
 If a dependency has an unknown or restricted license, it must be replaced before merging.
 
+**Go version: 1.25 minimum.** Declare `go 1.25` in `go.mod`. The floor is driven by
+`os.Root` write methods (Symlink, Link, Rename, Chmod, Chown, Lchown, Chtimes, MkdirAll,
+RemoveAll, Readlink), which require Go 1.25. `os.Root` (type only) requires 1.24; `log/slog`
+requires 1.21. Use 1.25 as the single floor to get the complete DirBackend API.
+
 **No CGo.** The entire implementation must be pure Go. CGo complicates cross-compilation,
 increases binary size, introduces C toolchain dependencies, and makes the build environment
 significantly harder to reason about in container contexts. gVisor netstack, WireGuard
@@ -2050,6 +2055,21 @@ of any kind. Everything is in-process goroutines.
 This matters for the simulation model: simulacra IS the init for every guest process tree.
 Every guest process is a child of the supervisor. No pre-existing daemons or sockets are needed.
 
+**Supervisor startup invariants (must run before any guest process is forked):**
+
+- **`unix.Umask(0)`** — set umask to 0 as the very first action. `VFSMount.Create` computes
+  the effective mode as `mode & ~virtualUmask` and passes the pre-masked value to the real
+  syscall. If the supervisor inherits a non-zero umask (e.g. 022), the kernel re-applies it,
+  double-masking the mode. A guest with `virtualUmask=0` calling `creat(path, 0666)` would get
+  0644 instead of 0666. Setting umask=0 prevents this; all file creation is on behalf of the
+  guest and is fully controlled by VFSMount.
+- **Raise `RLIMIT_NOFILE` soft limit to the hard limit** (capped at 1,048,576). The supervisor
+  holds one fd per VirtualFD per guest process; with many guests and many fds, the default
+  system limit (typically 1,024) is quickly exhausted. Non-root cannot raise the hard limit;
+  only raise the soft limit to `min(hard, 1048576)`. Capture pre-raise rlimit values in a
+  package-level variable before calling `Setrlimit` — the initial virtual rlimits for guests
+  must reflect the pre-raise values, not the inflated supervisor limit.
+
 **Library mode: multiple simulations per process.** When `NewSimulation` is called more
 than once in the same process (e.g. parallel Go tests, library-mode applications), each
 `*Simulation` runs its own independent goroutine tree sharing the same OS process. Key
@@ -2072,12 +2092,224 @@ that ptrace operations come from the OS thread that holds the tracer relationshi
 that called `PTRACE_ATTACH` or whose child attached via `PTRACE_TRACEME`. This is a per-OS-thread
 (TID-level) constraint, not a per-process constraint.
 
-**Implementation:** the three-goroutine model (see Phase 1 section) is:
-- T_ptrace: ONE goroutine, locked to the original forking OS thread, handles ALL ptrace() calls
-- waitCollect: one goroutine (NOT locked), calls wait4(-1, WALL) and feeds T_ptrace via channel
-- B_pid: one goroutine per guest thread (NOT locked), handles event logic and sends ptrace
-  requests to T_ptrace via ptraceReqCh
+**Implementation:** the three-goroutine model:
 
+  The "all ptrace() calls must come from the SAME OS thread" constraint and the "wait4(-1)
+  collects events for all children" reality are reconciled with this pattern:
+  ```
+  Goroutine T_ptrace (locked to T_ptrace = the ORIGINAL FORKING thread):
+      for {
+          select {
+          case s := <-waitCh:        // wait4 result from waitCollect
+              // **BLOCKING send to dispatchCh (capacity 1024)** — dispatchCh overflow to pendingStops
+              // was removed (ordering inversion bug). dispatchCh is sized 1024 to avoid fill.
+              // If dispatchCh fills (B_pid completely stalled), T_ptrace blocks here. This blocks
+              // ptraceReqCh too — but at dispatchCh capacity 1024, this is a sign of a bug in
+              // B_pid (stuck), not a normal operating condition.
+              // NOTE: dispatchCh and doneCh are sync.Map — cannot use [pid] index syntax.
+              // Must Load first, type-assert, then use in select:
+              eventChAny, ok1 := dispatchCh.Load(s.pid)
+              doneChAny, ok2 := doneCh.Load(s.pid)
+              if !ok1 || !ok2 {
+                  // Channel not yet created (newly-forked child; B_parent hasn't processed PTRACE_EVENT_FORK yet)
+                  // **MUST buffer in pendingStops — NOT silently drop.** This is the entire purpose of pendingStops.
+                  psCh, _ := pendingStops.LoadOrStore(s.pid, make(chan ptraceEvent, 256))
+                  // BLOCKING send — no default case. Dropping ptrace events would corrupt
+                  // the per-thread state machine (e.g., missing a syscall-exit stop leaves
+                  // awaitingPassthroughExit=true forever). The comment above says "NOT silently drop."
+                  // If this blocks, it means B_parent is very slow processing PTRACE_EVENT_FORK —
+                  // the dispatchCh capacity 1024 prevents this in practice, but if it does block,
+                  // blocking here is safer than corrupting the tracee's state.
+                  psCh.(chan ptraceEvent) <- s  // blocking; no default
+                  // REMOVED: default: log.Warn("pendingStops overflow... event dropped")
+                  // Dropping events is unsafe; see note above.
+              } else {
+              eventCh := eventChAny.(chan ptraceEvent)
+              doneC := doneChAny.(chan struct{})
+              select {
+              case eventCh <- s:
+              case <-doneC:  // pid exited; discard event
+              // **NO overflow-to-pendingStops fallback here.** Using pendingStops for overflow
+              // would cause ordering inversion: pendingStops items are NEWER than dispatchCh items,
+              // but B_pid drains pendingStops FIRST (correct for pre-birth events only). An overflow
+              // fallback would make B_pid process newer events before older ones, corrupting the
+              // per-thread ptrace state machine (fork/clone/vfork sequences, awaitingPassthroughExit).
+              // **Fix:** dispatchCh is sized at 1024 events per pid — large enough to never fill
+              // under normal operation. If it fills, that indicates B_pid is completely stalled
+              // (a bug in the supervisor, not a normal guest behavior). The implementation choice
+              // is a BLOCKING send (no `default:` case): T_ptrace blocks until B_pid drains.
+              // This blocks ptraceReqCh too, but since 1024 capacity is far above normal operation,
+              // blocking only occurs when B_pid is already broken — the deadlock is a secondary
+              // symptom of the primary B_pid bug, not an independent failure mode. Do NOT add a
+              // `default:` overflow path to pendingStops (ordering inversion bug, see comment above)
+              // and do NOT add a fatal-log-then-continue path (that would silently drop events).
+              // Blocking is the correct choice: if dispatchCh fills, the system is already broken.
+              }}
+          case req := <-ptraceReqCh: // ptrace request from B_pid
+              req.resultCh <- ptrace(req.op, req.pid, req.addr, req.data)
+          }
+      }
+
+  Goroutine waitCollect (NOT locked, any OS thread):
+      // `stop` and `ptraceEvent` struct types (used by waitCh and dispatchCh respectively):
+      // Both must carry rusage so B_pid can accumulate RUSAGE_CHILDREN on WIFEXITED:
+      //   type stop struct { pid int; wstatus syscall.WaitStatus; rusage syscall.Rusage }
+      //   type ptraceEvent struct { pid int; wstatus syscall.WaitStatus; rusage syscall.Rusage }
+      // T_ptrace converts stop→ptraceEvent when sending to dispatchCh (same fields, same values).
+      // The `stop` struct also carries rusage so T_ptrace can forward it to B_pid via dispatchCh.
+      // **MUST capture rusage** — stop struct needs rusage for RUSAGE_CHILDREN accumulation:
+      for {
+          var ru syscall.Rusage  // collect on WIFEXITED/WIFSIGNALED
+          pid, wstatus, err := wait4(-1, WALL, &ru)  // 3rd arg is *Rusage
+          if err == syscall.EINTR { continue }  // **MUST retry on EINTR** — signals to supervisor
+          // (SIGCHLD from non-traced children, Go runtime signals) interrupt wait4 with EINTR.
+          // Sending pid=-1 to waitCh would corrupt T_ptrace's dispatch (no channel for pid -1).
+          if err != nil { return }  // ECHILD (all tracees exited) or fatal error
+          waitCh <- stop{pid, wstatus, ru}       // include rusage in stop struct
+      }
+
+  Goroutine B_pid (NOT locked to any OS thread, one per guest thread):
+      for {
+          // DRAIN pendingStops FIRST (pre-birth events buffered before channels were created):
+          // **Order preservation:** pendingStops holds events that arrived for this pid BEFORE
+          // its dispatchCh/doneCh channels were created (i.e., before B_parent processed
+          // PTRACE_EVENT_FORK). These are chronologically EARLIER than any dispatchCh events.
+          // Draining pendingStops first gives the correct FIFO order. This is the ONLY use case
+          // for pendingStops — it is NOT used as a dispatchCh overflow buffer (which would invert
+          // ordering: overflow items are NEWER than dispatchCh items).
+          if ch, ok := pendingStops.LoadAndDelete(pid); ok {
+              psCh := ch.(chan ptraceEvent)
+              // **MUST use labeled break** — plain `break` inside `select` only exits
+              // the select, not the for loop, creating an infinite busy-spin.
+          DRAIN:
+              for {
+                  select {
+                  case s := <-psCh: handle(s)
+                  default: break DRAIN  // labeled break exits the for loop
+                  }
+              }
+          }
+          // Dispatch via sync.Map (NOT plain map indexing — dispatchCh is sync.Map):
+          eventChAny, _ := dispatchCh.Load(pid)   // returns any; type-assert before use
+          eventCh := eventChAny.(chan ptraceEvent)
+          doneChAny, _ := doneCh.Load(pid)
+          donedone := doneChAny.(chan struct{})
+          var s ptraceEvent
+          select {
+          case s = <-eventCh:
+          case <-donedone: return
+          }
+          op, addr, data := handlePtraceEvent(pid, s.wstatus) // compute ptrace args
+          req := ptraceReq{op, pid, addr, data, make(chan error, 1)}
+          ptraceReqCh <- req; <-req.resultCh // execute via T_ptrace
+      }
+  ```
+  **CRITICAL — tracer-thread constraint:** Linux `ptrace_check_attach` enforces
+  `child->parent == current` at the per-TID (NOT per-TGID) level. The initial guest's tracer
+  is T_ptrace (the OS thread that called fork()). Automatically-attached children via
+  PTRACE_O_TRACEFORK also inherit T_ptrace as their tracer. Therefore ALL ptrace() syscalls
+  for ALL guest threads must be issued from T_ptrace, not from per-pid goroutines on other OS
+  threads (which would get ESRCH). The previous "one locked goroutine per guest thread"
+  design is WRONG for multi-process guests: a B_pid goroutine on T_B_child cannot ptrace a
+  child whose parent is T_ptrace.
+  **B_pid goroutines must NOT call ptrace() directly.** They send ptrace REQUEST messages
+  to T_ptrace via ptraceReqCh (a buffered channel; **capacity = 1024**, matching dispatchCh;
+  this is sufficient since each B_pid goroutine sends at most one request at a time, and
+  1024 guest threads is far above typical workloads; use the same constant as dispatchCh).
+  T_ptrace executes the ptrace call and sends the result back via req.resultCh. This keeps all
+  ptrace calls on one OS thread while parallelizing event-handling logic across B_pid goroutines.
+  **dispatchCh MUST be buffered** (capacity 1024 — NOT 16; see T_ptrace blocking send rationale).
+  With the no-overflow design (no fallback to pendingStops), a smaller buffer risks T_ptrace
+  blocking while B_pid is briefly busy, potentially stalling ALL other guest event dispatch.
+  dispatchCh is pre-created BEFORE resuming after a fork event: at PTRACE_EVENT_FORK/CLONE/VFORK,
+  B_parent sends PTRACE_GETEVENTMSG request to T_ptrace (via ptraceReqCh) to get the child's
+  host PID, pre-creates dispatchCh[childPid] (buffered) AND doneCh[childPid], spawns a new B_child
+  goroutine, then sends the **PTRACE_SYSCALL** resume.
+  **pendingStops drain — B_CHILD, NOT B_parent:** B_child drains pendingStops[childPid] itself at
+  the START of its event loop (via LoadAndDelete, before reading dispatchCh). B_parent does NOT
+  drain pendingStops — if B_parent drained but didn't forward the events anywhere, they'd be lost.
+  B_parent's role is only to pre-create channels and spawn B_child. B_child then processes
+  pre-birth events from pendingStops inline in its first loop iteration before reading dispatchCh.
+  This ordering (B_child drains pendingStops, then dispatchCh) is described in B_pid's loop body.
+  **Phase 1 AND Phase 2 initial guest PID special case:** the initial guest PID (created by
+  cmd.Start() in both phases) is NOT created via PTRACE_EVENT_FORK. Its dispatchCh and doneCh
+  must be explicitly created by the supervisor BEFORE entering the wait4 loop (before any ptrace
+  stops arrive). In Phase 1: create immediately after cmd.Start() returns and BEFORE calling
+  wait4 for the first time. In Phase 2: create before step 9.5. Failure to pre-create causes
+  T_ptrace to buffer the initial SIGTRAP/PTRACE_EVENT_EXEC in pendingStops[initialPID]
+  indefinitely — B_pid is never spawned and startup hangs.
+  **Phase 1 initial B_pid:** unlike later children (where B_parent spawns B_child at
+  PTRACE_EVENT_FORK), the initial B_pid goroutine is spawned directly at supervisor startup,
+  AFTER pre-creating dispatchCh[initialPID] and doneCh[initialPID] and assigning virtualPID=1.
+  B_pid then waits on dispatchCh[initialPID] for the first ptrace event (SIGTRAP from
+  PTRACE_TRACEME / PTRACE_EVENT_EXEC). Resume the initial process with PTRACE_SYSEMU (NOT
+  PTRACE_SYSCALL — using PTRACE_SYSCALL here would arm a passthrough exit stop that is never
+  expected, misclassifying the next syscall-entry stop as an exit stop and corrupting dispatch).
+  **Bootstrap stop dispatch carve-out:** both the initial B_pid goroutine AND newly-spawned
+  B_child goroutines have a bootstrap first-stop that must NOT be routed through the general
+  dispatch algorithm.
+  - **Initial process (Phase 1):** first stop is SIGTRAP from execve. bootstrapComplete=false;
+    short-circuit to bootstrap handler: call PTRACE_SETOPTIONS, resume with PTRACE_SYSEMU.
+  - **Initial process (Phase 2, step 9.5):** first stop is plain SIGTRAP from execve. Same handling.
+  - **Forked/cloned child (B_child):** first stop is an auto-SIGSTOP injected by the kernel
+    when `PTRACE_O_TRACECLONE/FORK/VFORK` fires (`WIFSTOPPED, WSTOPSIG=SIGSTOP, wstatus>>16==0`).
+    The general dispatch Step 0 would forward this as a real SIGSTOP, stopping the child
+    permanently. **Instead, the bootstrap carve-out intercepts it: discard the SIGSTOP (signal=0)
+    and resume with PTRACE_SYSEMU to arm the child's first syscall interception.**
+  Implementer: at the START of the B_pid event loop, before any dispatch, check
+  `tracedThread.bootstrapComplete == false`. If false: determine whether the first stop is
+  SIGTRAP (initial process) or SIGSTOP (forked child via PTRACE_O_TRACECLONE):
+    - WSTOPSIG == SIGTRAP: initial process → **FIRST: perform all post-exec actions at this stop
+        (same as Phase 2 step 9.5 — this is the only window where the new binary is mapped but
+        no guest code has run yet)**:
+        - Walk the auxv on the guest's stack and zero `AT_SYSINFO_EHDR` unconditionally
+          (see Phase 2 step 9.5 for the algorithm). Without this, `glibc`/`musl` use the vDSO for
+          `clock_gettime`, bypassing the supervisor's interception and defeating time virtualization.
+          This MUST happen at Phase 1's bootstrap SIGTRAP, not deferred.
+        - Apply any virtual SUID transitions (look up binary's InodeMeta mode bits, apply setuid/setgid).
+          **Phase 1 caveat:** Residual is a Phase 2 deliverable. In Phase 1, skip the SUID
+          transition lookup (no Residual exists yet). SUID transitions are effectively disabled
+          in Phase 1 — `simulacra run echo hello` uses non-SUID binaries so this is acceptable.
+        - Remove cloexec VirtualFDs, clean up sibling threads (same as PTRACE_EVENT_EXEC actions).
+          **Phase 1 caveat:** for the initial single-process guest (no sibling threads), both
+          operations are no-ops — the initial VirtualFD table has only 0/1/2 (none cloexec),
+          and there are no sibling threads to clean up.
+        **THEN:** call PTRACE_SETOPTIONS, then resume:
+        **Phase 1:** `ptrace(PTRACE_SYSEMU, ...)` to arm the first syscall interception
+        **Phase 2:** `ptrace(PTRACE_CONT, ...)` — seccomp USER_NOTIF handles syscall interception;
+        using PTRACE_SYSEMU in Phase 2 conflicts with the seccomp filter (see line ~761)
+    - WSTOPSIG == SIGSTOP (AND wstatus>>16 == 0): forked child → resume:
+        **Phase 1:** PTRACE_SYSEMU (arm child's first syscall); **Phase 2:** PTRACE_CONT
+  Then set `tracedThread.bootstrapComplete = true` and enter the normal event loop.
+  **Add `bootstrapComplete bool` to `tracedThread` struct** (zero value `false` is the correct
+  initial state — every new B_pid goroutine starts in bootstrap mode before seeing its first stop).
+  PTRACE_EVENT_VFORK requires the same channel pre-creation as FORK/CLONE.
+  This ordering ensures child stops arriving before channel creation can still be queued.
+  **First stop of a newly-forked child:** with PTRACE_O_TRACEFORK/CLONE set, the kernel sends
+  an automatic SIGSTOP to the new child immediately after fork (before any child code runs).
+  This appears as WIFSTOPPED with WSTOPSIG=SIGSTOP on the child's PID (NOT a syscall stop, NOT
+  a ptrace-event stop). B_child must recognize this SIGSTOP as the expected first stop and
+  resume with **Phase 1: PTRACE_SYSEMU** (to arm the child's first syscall interception) or
+  **Phase 2: PTRACE_CONT** (seccomp USER_NOTIF handles interception — using PTRACE_SYSEMU in
+  Phase 2 conflicts with the seccomp filter, same as the initial process case). Discard the
+  SIGSTOP in both phases: signal=0. Do NOT forward this SIGSTOP to the child process — it is
+  kernel-internal. (Same Phase 1/2 distinction as the initial-process SIGTRAP case above.)
+  The SIGSTOP wstatus: WIFSTOPPED=true, WSTOPSIG=SIGSTOP, wstatus>>16==0 (not a ptrace event).
+  **Non-guest child exits (plugin subprocesses):** goroutine A may receive wait4 events for
+  plugin subprocess PIDs not in dispatchCh. It must check for nil channel and handle the
+  exit directly (log + remove from plugin registry) rather than blocking forever on nil channel
+  send (in Go, sending to a nil channel blocks indefinitely — it does NOT panic).
+  **CRITICAL: do NOT call `cmd.Wait()` on plugin `exec.Cmd` instances, AND do NOT call
+  `cmd.Wait()` on the initial guest's `exec.Cmd` either.** The supervisor's `wait4(-1, WALL)`
+  loop already consumed ALL exit events (including the initial guest's). Calling `cmd.Wait()`
+  after the event is reaped returns `ECHILD` and may corrupt cleanup logic. After `cmd.Start()`,
+  discard the `*exec.Cmd` reference (keep only `cmd.Process.Pid`) — do NOT retain it for a
+  later `cmd.Wait()`. Go's GC finalizer for `*os.Process` may also trigger `Release()` which
+  is safe on Linux, but retaining the `*exec.Cmd` in scope risks an accidental `cmd.Wait()`
+  call. For the initial guest: record `cmd.Process.Pid` as the guest's initial hostPID and
+  then drop the `cmd` variable. Plugin processes must be registered by PID in the plugin
+  registry so goroutine A can identify them; initial guest PID is similarly tracked via
+  `Simulation.Processes`.
 ---
 
 ## The Shim
@@ -3956,6 +4188,27 @@ Cross-layer `rename()` is one of the hardest overlay operations.
   of entire directory trees is Phase 8+ work. This is acceptable because directory cross-layer
   rename is rare (applications typically don't rename whole directories across layers).
 
+
+**COW atomicity and concurrency:** COW to upper must be atomic from the guest's perspective.
+Write to a temporary file in the upper layer, then `rename()` into place. On failure (e.g. ENOSPC)
+return `ENOSPC` to the guest. Key the dedup lock by the lower-layer `(dev, ino)` — lower inodes
+are stable, and we only COW files from lower layers. Use `sync.Map` (keyed by `struct{dev, ino uint64}`)
+with `chan struct{}` values: a racing COW goroutine waits on the channel rather than starting its
+own copy. Upper inodes change after COW so `(upper_dev, upper_ino)` is not the right dedup key.
+
+**Virtual inode number stability:** `stat().st_ino` must be stable across calls for tools like
+`rsync` and `find -inum`. Sources:
+- Lower/upper layer files: expose the real host `ino` from `fstat()`. Numbers from different
+  layers (different host devices) can collide — accepted limitation matching real overlayfs.
+  Internal hardlink detection uses `(dev, ino)` pairs so the supervisor is not confused.
+- After COW (lower → upper copy): the upper copy gets a new real inode number. The inode number
+  changes on first write. This matches real overlayfs behavior.
+- Synthetic VFS entries (`/proc`, `/sys`, `/dev`): assigned sequentially from a reserved range
+  (`SyntheticInoBase = 0xF000_0000_0000_0000`), via an `atomic.Uint64` counter per Simulation.
+  Overflow is not a concern (hundreds of synthetic entries per simulation).
+- Hardlinked files: all names in a group return the same virtual inode number (the inode of the
+  canonical copy in upper or lower layer).
+
 ### Symlink resolution
 
 Symlinks in the VFS are followed in-resolution (not returned to the guest to follow manually).
@@ -4130,6 +4383,14 @@ In bare-host deployment with `CLONE_NEWUSER` available, simulacra could use a re
 namespace as the foundation for fakeroot, making the credential isolation kernel-enforced.
 This would add a row to the progressive enhancement table (see § Progressive enhancement
 security model). Currently tracked as future work; not implemented in any phase.
+
+
+**VFS permission checking:** The VFS enforces mode bits using the guest process's virtual UID/GID
+from fakeroot state. When a guest opens a file, the VFS checks `(file_mode, file_uid, file_gid)`
+from the Residual (or real filesystem if no Residual entry) against the process's virtual UID/GID.
+Virtual UID 0 bypasses all permission checks (root ignores read/write/execute bits). Non-root
+virtual UIDs are subject to normal permission checking. `chmod 000 /etc/shadow && cat /etc/shadow`
+fails for virtual non-root and succeeds for virtual root — matching real Linux behavior.
 
 With `--user 1000:1000 --security-opt no-new-privileges` on the outer container, the supervisor
 process runs as UID 1000 on the host. It cannot `chown()` files to arbitrary UIDs, cannot create
@@ -5984,6 +6245,17 @@ namespaces and virtual network interfaces. Traffic between nested containers goe
 simulacra's userspace TCP/IP stack. Traffic from nested containers to the outside world is
 routed through the real `eth0` (NAT via our virtual routing table).
 
+**Per-netNS socket dispatch (Phase 6+):** when any process calls `socket(AF_INET/AF_INET6/AF_UNIX, ...)`,
+the handler must check `Process.netNS` and route to the correct backend:
+- Root network namespace → real kernel socket (Tier 1 passthrough)
+- Nested virtual network namespace → gVisor/virtual socket (Tier 2 gVisor stack)
+
+Without per-netNS dispatch, dockerd's inner containers create real kernel sockets bound to the
+outer container's network namespace instead of the virtual nested namespace — breaking all
+inner-container TCP/UDP connectivity and loopback configuration. Implement in Phase 6 when
+nested namespaces land; Phase 5 uses unconditional passthrough (no nested netNS yet).
+
+
 ### gVisor netstack
 
 We use `gvisor.dev/gvisor/pkg/tcpip` as our TCP/IP implementation. Rationale:
@@ -5996,6 +6268,23 @@ We use `gvisor.dev/gvisor/pkg/tcpip` as our TCP/IP implementation. Rationale:
    wireguard-go and must be explicitly added and maintained.
 4. AF_PACKET link endpoint: gVisor's `fdbased` endpoint (`fdbased.New`) accepts a raw socket fd and sends/receives
    Ethernet frames directly — exactly what `AF_PACKET` on `eth0` provides.
+
+**AF_PACKET outgoing-frame suppression (required):** An `AF_PACKET SOCK_RAW` socket with
+`ETH_P_ALL` receives copies of ALL outgoing frames from the host's TCP stack (`PACKET_OUTGOING`
+direction). Without suppression, gVisor's fdbased endpoint processes those looped-back outgoing
+frames as incoming — producing duplicate TCP processing, RSTs, and ARP conflicts. Two steps are
+required:
+
+1. **Call `setsockopt(sock, SOL_PACKET, PACKET_IGNORE_OUTGOING, &one, sizeof(one))` (Linux 5.3+)**
+   to suppress outgoing frame copies. On pre-5.3 kernels, use an `SO_ATTACH_FILTER` cBPF that
+   checks `SKF_AD_PKT_TYPE == PACKET_OUTGOING` and drops those frames.
+2. **Assign a dedicated MAC address to the virtual stack** (distinct from eth0's MAC) to prevent
+   the host stack from processing gVisor's frames.
+
+Without both the outgoing-frame suppression AND the dedicated-MAC approach, networking produces
+RST storms. `SO_ATTACH_FILTER` only filters incoming frames (host→gVisor); it does NOT prevent
+the loopback of outgoing frames — `PACKET_IGNORE_OUTGOING` is the correct fix for that direction.
+
 
 Writing our own TCP/IP stack would be months of work for a correctness-critical component. The
 tradeoff is clear.
@@ -6141,6 +6430,36 @@ BETTER than the real kernel for our use case: if old dockerd writes rules via le
 a monitoring tool checks via nftables, they see consistent state. On a real kernel they would see
 divergence. Software that explicitly relies on the isolation between the two is already broken on
 real kernels and not worth supporting.
+
+**Internal rule representation** (the unified model both frontends map to before evaluation):
+
+```go
+type Rule struct {
+    Match   []Match   // conditions that must ALL be true
+    Target  Target    // action when all matches pass
+}
+type Match struct {
+    Proto    int           // IPPROTO_TCP, IPPROTO_UDP, 0=any
+    SrcNet   *net.IPNet    // nil=any
+    DstNet   *net.IPNet
+    SrcPort  [2]uint16     // [min, max], both 0=any
+    DstPort  [2]uint16
+    InIface  string        // interface name, ""=any
+    OutIface string
+    State    ConntrackState // NEW|ESTABLISHED|RELATED|0=any
+}
+type Target struct {
+    Type    string    // "ACCEPT", "DROP", "RETURN", "JUMP", "MASQUERADE", "DNAT", "SNAT"
+    Chain   string    // for JUMP
+    NATAddr net.IP    // for DNAT/SNAT
+    NATPort uint16
+}
+```
+
+Both frontends (legacy iptables `ipt_entry` structs, nftables netlink messages) parse into this
+representation before evaluation. This is the canonical data model; do not store rules in
+frontend-specific formats.
+
 
 ### nftables frontend (NETLINK_NETFILTER)
 
@@ -9653,6 +9972,18 @@ real kernel. Key members (not exhaustive):
   seccomp profile blocks CLONE_NEWUSER with ERRNO before it reaches the supervisor — so this
   rule applies primarily to `seccomp=unconfined` deployments. runc's rootless mode tries
   CLONE_NEWUSER as its first step; it will fall back when EINVAL is returned.
+  **Namespace creation graduation table** (`clone()` / `unshare()` — creating new namespaces):
+
+  | Namespace type | Graduates at | Notes |
+  |---|---|---|
+  | UTS (`CLONE_NEWUTS`) | Phase 3 | Virtual hostname already tracked per-Simulation |
+  | Time `unshare(CLONE_NEWTIME)` | Phase 3 | Inherits parent offsets; per-process independent offsets not implemented |
+  | Time `clone(CLONE_NEWTIME)` | **Never — permanent EINVAL** | `CLONE_NEWTIME=0x80` occupies the exit-signal byte; real kernel always returns EINVAL for this combination |
+  | PID, Mount, Net, IPC, Cgroup | Phase 6 | All required simultaneously for dockerd |
+  | User (`CLONE_NEWUSER`) | **Never — permanent EINVAL** | Not virtualized; EINVAL not ENOSYS (runc fallback detection) |
+
+  Before graduation: return ENOSYS (not EPERM — distinguishable by callers). After graduation: create the virtual namespace as described in the relevant section. **Note:** this table governs CREATING namespaces via `clone()`/`unshare()`. Joining existing namespaces via `setns()` has a different graduation — see the `setns()` graduation list above.
+
   **`unshare(CLONE_NEWUTS/CLONE_NEWIPC/CLONE_NEWNET/CLONE_NEWPID/CLONE_NEWCGROUP)`:**
   **Phase graduation:** `unshare(CLONE_NEWUTS)` and `clone(CLONE_NEWUTS)` graduate at Phase 3
   (per the namespace graduation table). `unshare(CLONE_NEWIPC/CLONE_NEWNET/CLONE_NEWPID/
@@ -10639,6 +10970,28 @@ sidecar). The planned extension: explicit named mount options, e.g.
 resource and passes the fds to the plugin. The same push/pull refresh model applies to each
 named fd. Not yet implemented; the `srcFD` model is the building block.
 
+### Plugin feature detection handshake
+
+During the initial handshake, after the supervisor sends the plugin's config, the plugin responds
+with a feature declaration. The supervisor adjusts behavior based on these flags. Invariant: no
+flag exists without a concrete simulation-side behavior change.
+
+| Flag | Default | Supervisor behavior when true |
+|---|---|---|
+| `readonly-exempt` | false | Mounts from this plugin are NOT made read-only under `--read-only` (like tmpfs); plugin controls writability |
+| `supports-writes` | true | Plugin accepts write operations; false → supervisor rejects writable mount configs at startup |
+| `supports-inotify` | false | Supervisor sets up inotify tap for this mount; false → skip tap |
+| `supports-posix-locks` | true | `flock`/`fcntl` routed to plugin; false → return EOPNOTSUPP |
+| `supports-xattrs` | false | xattr ops forwarded to plugin; false → return ENOTSUP |
+| `hardlink-capable` | false | Cross-mount hard links to/from this plugin allowed; false → return EXDEV |
+| `seek-capable` | true | Seek ops valid on plugin fds; false → return ESPIPE |
+
+**Init errors:** if the plugin cannot initialize, it responds with a structured error instead of
+feature flags: `{"error": "message", "code": "INVALID_CONFIG"}`. The supervisor propagates this
+as a `NewSimulation` error. The plugin MUST NOT proceed past the handshake if initialization
+failed.
+
+
 ### Plugin transport
 
 **Subprocess mode (default, recommended)**
@@ -11518,6 +11871,42 @@ hooks into the emulator's syscall path. Linux ABI layer unchanged. Overhead 10�
   - `pkg/trap/windows`: SEH vectored exception handler
   - `pkg/net/link/bpf`: `/dev/bpf` link endpoint for FreeBSD/macOS raw frames
   - `pkg/net/link/wintun`: WinTun link endpoint for Windows raw frames
+
+**`pkg/trap/posix` implementation (Linux `posix_trap` build tag, POSIX SIGILL handler):**
+
+Steps: (1) scan mapped executable segments for `0x0F 0x05` (`syscall` instruction), replace
+with `0x0F 0x0B` (`ud2`). (2) Install `SIGILL` handler via raw `sigaction` (NOT `signal.Notify`
+— does not provide `ucontext_t`). CRITICAL: set `SA_SIGINFO` (`0x4`) in `sa_flags` — without
+it, the kernel passes only the signal number, not `ucontext_t`, and register access is
+impossible. (Not `0x04000000` which is `SA_RESTORER` — a common off-by-24-bits typo.)
+
+Handler receives `ucontext_t *` as third argument. Cast via `unsafe.Pointer`. `golang.org/x/sys/unix`
+does NOT export `unix.UContext` or `unix.REG_RAX` — define a custom struct matching the kernel ABI:
+
+```go
+// Linux x86-64 — matches kernel struct ucontext / mcontext_t / sigcontext
+type ucontext64 struct {
+    Flags   uint64
+    Link    uintptr     // NOT *ucontext64 — Go GC would panic on non-heap C pointer
+    Stack   [24]byte    // stack_t: ss_sp(8)+ss_flags(4)+pad(4)+ss_size(8)
+    Mcontext [256]byte  // sigcontext at offset 40; only needs 8-byte alignment
+    // REG_RAX index within Mcontext: 13*8 = 104 bytes from Mcontext start
+}
+// x86-64 Gregs[] indices (from <sys/ucontext.h>):
+// REG_R8=0, REG_R9=1, REG_R10=2, REG_R11=3, REG_R12=4, REG_R13=5, REG_R14=6, REG_R15=7
+// REG_RDI=8, REG_RSI=9, REG_RBP=10, REG_RBX=11, REG_RDX=12, REG_RAX=13, REG_RCX=14
+// REG_RSP=15, REG_RIP=16, REG_EFL=17
+// Byte offsets within Mcontext (index * 8): RAX=104, RIP=128, RSP=120, RDI=64, RSI=72
+```
+
+Handler must perform TWO writes before returning:
+1. Write syscall return value into `ucontext_t.Mcontext.Gregs[REG_RAX]` (bytes 104–111 in Mcontext).
+2. Advance PC (RIP) by 2 bytes past `ud2`: `Mcontext[128:136]` += 2. Without this, signal return re-executes `ud2` — infinite SIGILL loop.
+
+ARM64: `Mcontext.Regs[8]` = syscall nr, `Regs[0..5]` = args. Use build-tagged files per arch.
+
+Build constraint: `//go:build freebsd || solaris || (linux && posix_trap)`.
+
 
 ### simulacra-nt (Windows binary support)
 
