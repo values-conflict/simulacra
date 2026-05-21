@@ -94,11 +94,12 @@ Consistent terminology throughout this document and the codebase:
 17. [Plugin System](#plugin-system)
 18. [Testing Strategy](#testing-strategy)
 19. [OCI Runtime Interface](#oci-runtime-interface)
-20. [Implementation Phases](PHASES.md)
-21. [Side Quests / Future Work](#side-quests--future-work)
-22. [Naming Conventions](#naming-conventions)
-23. [The Simulation Abstraction](#the-simulation-abstraction)
-24. [Pending Design Decisions](#pending-design-decisions)
+20. [CLI Design](#cli-design)
+21. [Implementation Phases](PHASES.md)
+22. [Side Quests / Future Work](#side-quests--future-work)
+23. [Naming Conventions](#naming-conventions)
+24. [The Simulation Abstraction](#the-simulation-abstraction)
+25. [Pending Design Decisions](#pending-design-decisions)
 
 ---
 
@@ -1337,7 +1338,7 @@ Error if DEST does not exist or is not an empty directory. FUSE write operations
 
 **Implementation note:** full FUSE write op support (open O_WRONLY, write, mkdir, unlink, rename, truncate, setattr) is Phase N+ work; the spec does not constrain writability architecturally.
 
-Future: a separate attach mechanism will allow providing a FUSE view of an already-running simulation's live VFS state; the attach mechanism itself is unspecified.
+Future: a live-attach mechanism for providing a FUSE view of a running simulation's VFS, and an extension for bidirectional mount propagation — see §Side Quests / Future Work.
 
 #### --tmpfs flag
 - **`--tmpfs /path`** — shorthand for `--mount type=tmpfs,dst=/path` (replaces; no overlay)
@@ -11162,6 +11163,24 @@ read-write VFS layer. Each line is one filesystem entry (path, metadata, inline 
   is a fully self-contained portable filesystem in a single human-readable, diff-friendly file.
 - **Use cases**: debug/inspection format, portable container image format, test backend.
 
+### Plugin startup failure
+
+When a plugin binary fails to start or crashes during handshake, the result is always a hard
+error — exit at startup. The user explicitly requested this plugin via `--plugin`; silently
+running without it produces a simulation that does not match the requested configuration,
+which is worse than failing loudly. Log a clear error message identifying the plugin name and
+failure reason, then exit non-zero.
+
+Note: `unix.ENOTSUP` from `golang.org/x/sys/unix` — `syscall.ENOTSUP` does NOT exist in
+Go's stdlib `syscall` package on Linux; only `unix.ENOTSUP` from x/sys/unix is available.
+
+Plugin crashes AFTER successful startup (subprocess dies): log ERROR, mark the plugin as
+unavailable, and handle subsequent calls with EOPNOTSUPP (unix.EOPNOTSUPP). Do not attempt to restart the plugin
+automatically (restart logic creates complex state management; let the user handle it).
+If the crashed plugin had active VFS mounts, mark those mount table entries as DEAD. Subsequent
+guest access to paths under those mounts returns ENODEV (the device was removed). This is
+logged at WARN so the operator knows which paths are affected.
+
 ### GPU and display plugins (future)
 
 See Side Quests / Future Work — Android and GPU support.
@@ -11615,6 +11634,164 @@ to daemon mode; v1 returns a clear error. See Phase 7 section for full design.
 
 ---
 
+## CLI Design
+
+### CLI framework
+
+Cobra is the right choice for the CLI layer: nested subcommands (required for `oci-runtime`),
+man page and markdown generation via `cobra/doc`, tab completion, and familiarity to Docker
+ecosystem contributors. Used by Docker, Kubernetes, and Helm.
+
+Each `cobra.Command` has `Short` (one line, in parent `--help`), `Long` (multi-paragraph, in
+`command --help`), and per-flag `Usage` strings — adjacent to the code, cannot drift.
+
+For complex flags with mini-DSL syntax (like `--mount` with `type=`, `source=`, `target=` pairs):
+document the full syntax in the parent command's `Long` field under a `## Flags` subsection. The
+generated man page renders this in full. Do not try to fit complex flag syntax into a single
+`Usage` string.
+
+### Tab completion
+
+All flags must have completion via cobra's `ValidArgsFunction` or `RegisterFlagCompletionFunc`.
+Specific cases:
+
+- **`--mount` CSV micro-format:** position-aware completion — inspect partial value for already-
+  present keys, offer remaining valid keys at the cursor. Same pattern as Docker's `--mount`.
+  **`dst=` path completion:** the precision achievable depends on whether the mount being
+  completed has `,overlay` or not:
+  - **Non-overlay mount** (`src=/foo,dst=/bar` without `,overlay`): the mount replaces that
+    path entirely — completions for `/bar/<tab>` come purely from `/foo`'s children. Exact,
+    no approximation needed.
+  - **Overlay mount** (`src=/foo,dst=/,overlay`): the mount layers over existing content —
+    completions require merging the src directories of all mounts at that destination, with
+    upper layers (later overlays) shadowing lower ones. This is straightforward to implement
+    and precise for the common 1-2 overlay case.
+  - **Whiteouts:** whiteout entries in `.simulacra-residual.json` files in each `src` could
+    be consulted to suppress hidden paths. Best-effort: skip whiteout processing if residuals
+    are not easily readable at completion time; hidden paths may appear but that is acceptable.
+  In all cases this is substantially better than a flat union of all `src=` paths. Implement
+  the non-overlay case as exact; the overlay case as layered merge; document whiteout
+  limitation if skipped.
+  **`type=tmpfs` key completion:** after `type=tmpfs,` (or when `type=tmpfs` is already
+  present in the partial value), offer the additional valid keys: `size=`, `nr_inodes=`,
+  `mode=`, `uid=`, `gid=`, `noatime`, `noexec`, `nosuid`, `nodev`, `mpol=`, `huge=`, plus
+  `ro`, `rw`, `overlay`, `dst=`. These are only valid for `type=tmpfs`; do not offer them
+  after `type=bind`. The completion function must be type-aware.
+  **`type=<plugin-name>` key completion:** plugin type names cannot be enumerated at completion
+  time (plugins are loaded at `NewSimulation` time, not at completion time). After `type=`,
+  offer `bind`, `tmpfs`, and `<plugin>` as a static hint token with description "(plugin type;
+  exact name depends on --plugin flags)". After a plugin type is present, offer no key
+  completion (all non-reserved keys pass through to the plugin; unknown at completion time).
+  **`residual=` value completion:** context-sensitive on `type=`:
+  - After `type=bind,...,residual=`: offer `on` (true), `off` (false, ignore), `ro`.
+  - After `type=tmpfs,...,residual=`: offer only `off` (only accepted value for tmpfs).
+  - After `type=<plugin>,...,residual=`: offer nothing (residual= is a startup error on plugin types).
+- **`--cap-add` / `--cap-drop`:** complete from the list of defined Linux capability names
+  (CAP_CHOWN, CAP_NET_ADMIN, etc. + `ALL`).
+- **`--ulimit`:** complete resource names (`nofile`, `nproc`, `memlock`, etc.).
+- **`--mount` key aliases:** `source` and `target` are accepted as aliases for `src` and `dst`
+  respectively. Completion should NOT offer `source=` or `target=` — only the canonical
+  `src=` and `dst=` forms are offered in completion; aliases are accepted at parse time for
+  Docker compatibility but canonical forms are preferred for discoverability.
+- **`--cgroup-mode`** (`v1`, `v2`, `hybrid`), **`--time-mode`** (each alias is a SEPARATE
+  completion candidate offered independently — NOT combined with `/`: offer `paused`, then
+  separately `running`, `advancing`, then separately `stopped`, `locked`, `fixed`, `frozen`), **`--color`**
+  (`auto`, `always`, `never`), **`--log-level`** (`warn`, `info`, `debug`), **`--unknown-syscall`**
+  (`passthrough+log`, `enosys+log`, `enosys`, `passthrough`), **`--pid`** (`host`):
+  complete from their valid value sets (and aliases for `--time-mode`).
+- **`--abstract-sockets`:** complete from its 6 valid values: `allow`, `log`, `isolate`,
+  `isolate+log`, `deny`, `deny+log`. Note: values containing `+` (`isolate+log`, `deny+log`)
+  require special handling — shell completion implementations must emit them as single tokens,
+  not split on `+`. In bash: use `COMPREPLY` with the full string quoted; in zsh: use
+  `_values` with the full token; in fish: use `complete -a`. Test that `deny+log<TAB>` does
+  not split at the `+` in each supported shell before shipping completion scripts.
+- **`--unknown-syscall`:** the same `+` tokenization issue applies to `passthrough+log` and
+  `enosys+log`. Apply the identical shell-specific handling as for `--abstract-sockets`
+  combined values. Test `passthrough+log<TAB>` in each supported shell.
+- **`--root /path`, `--overlay /path`, `--tmpfs /path` shorthand suffix completion:** after
+  the user types a path and `:`, offer valid suffixes for that shorthand. For `--root` and
+  `--overlay`: `:ro`, `:rw`. For `--tmpfs`: `:ro`, `:rw`, `:overlay`, `:size=`, `:nr_inodes=`,
+  `:mode=`, `:uid=`, `:gid=`, `:noatime`, `:relatime`, `:strictatime`, `:noexec`, `:nosuid`,
+  `:nodev` (and `:mpol=`, `:huge=` for advanced use; note tier-1 requirement). The colon
+  introduces a comma-separated options list, so after `:`, complete the first option key/value;
+  subsequent completions after a comma within the suffix should offer remaining option keys.
+  For `--in-memory`: no suffixes (it accepts none).
+- **`simulacra run [flags] BINARY`:** the guest binary name should complete from `$PATH`
+  executables — use `ShellCompDirectiveDefault` or return a filtered executable list.
+- **`simulacra run [flags] BINARY ARGS...` (guest arguments after the binary name):**
+  **Path interception first:** before delegating to the guest binary's completion, check if
+  the word being completed looks like a path (starts with `/`, `./`, or `../`). If yes,
+  complete it from the VFS using `simulacra __complete-vfs-path [vfs-flags...] <partial>` —
+  the same infrastructure as `dst=` completion — and return without delegating. This makes
+  `simulacra run ls /et<TAB>` complete to `/etc/` from VFS paths rather than host paths.
+  `simulacra __complete-vfs-path` is an internal hidden subcommand that parses the VFS-config
+  flags already present in the partial command line, builds the mount table, resolves the
+  working directory (from `--workdir` or the reverse-lookup default), and enumerates matching
+  paths — resolving relative partials against `--workdir`. It is not user-facing and not shown
+  in `--help`.
+  **Non-path arguments:** delegate to the guest binary's own shell completion. This follows
+  the pattern used by `sudo`, `ssh -t`, and `docker exec` — the completion wrapper detects
+  we are past the guest binary boundary and invokes the appropriate completion context. In
+  bash: invoke `_completion_loader <binary>` then delegate; in zsh: invoke `_normal` with
+  the binary as context; in fish: use a condition function. This makes
+  `simulacra run docker ver<TAB>` complete to `simulacra run docker version`.
+  **Known limitation — nested delegation:** path interception applies only one level deep
+  (direct arguments to the guest binary). When the guest binary's own completion function
+  handles further path arguments — e.g. `simulacra run docker run -v /f<TAB>` where docker's
+  completion function controls the `-v` value — those paths complete from the real host
+  filesystem, not the VFS. Simulacra cannot intercept paths inside an arbitrary tool's
+  completion function without rewriting it per-tool, which is not feasible.
+- **`simulacra residual upgrade PATHS...`:** complete from filesystem paths (directories
+  containing `.simulacra-residual.json`). Same for the `migrate` alias.
+  **Alias completion:** cobra does NOT automatically complete aliases — `simulacra residual
+  <TAB>` offers only `upgrade`, not `migrate`. Explicitly register `migrate` as a valid
+  completion for `simulacra residual` using `cobra.FixedCompletions([]string{"migrate"}, ...)`
+  or by overriding the parent command's `ValidArgsFunction` to return both `upgrade` and
+  `migrate` as valid subcommand-name completions.
+- **In-guest path flags** — flags whose value is a destination path inside the VFS.
+  Use the same VFS-aware completion as `dst=` (non-overlay: lookup from the relevant `src`;
+  overlay: layered merge; whiteout handling best-effort):
+  - `--workdir` / `--chdir` / `-w` — in-guest working directory
+  - `--tmpfs PATH` — the PATH argument is the in-guest mount destination
+  - `--mount ...,dst=PATH` — covered separately above under `--mount` CSV completion
+  **Future:** `simulacra run [flags] BINARY` (the binary name) could complete from in-guest
+  executables using VFS-aware path lookup instead of host `$PATH`; deferred until VFS
+  completion infrastructure is built.
+- **Host path flags** (`--root`, `--overlay`):
+  use `ShellCompDirectiveFilterDirs` or file-path completion against the real host filesystem.
+- **`--log-output`**: offer `/dev/null` and `-` as fixed special values, THEN fall back to
+  file-path completion (`ShellCompDirectiveFilterFiles`). Use a `ValidArgsFunction` that
+  returns `[]string{"/dev/null", "-"}` merged with the normal file completion candidates.
+- **Free-form string flags** (`--hostname`, `--uname-machine`, `--kernel-version`, `--user`,
+  `--env`, `--env-unset`, `--plugin`): use `ShellCompDirectiveNoFileComp` (no completion
+  offered — these accept arbitrary values not enumerable at completion time).
+- **`--time`**: offer a static hint list to guide format: `@<unix-timestamp>` (e.g.
+  `@1704067200`), `+1h30m` (duration offset), `2006-01-02T15:04:05Z` (RFC3339). These are
+  not completions per se but examples that appear in the completion menu with descriptions.
+  Use `cobra.ShellCompDirectiveNoFileComp` with a `ValidArgsFunction` returning the example
+  tokens with short descriptions (e.g. `"@1234567890\tUnix timestamp"`,
+  `"+1h\tDuration offset"`, `"2006-01-02T15:04:05Z\tRFC3339"`). The user types the actual
+  value; the examples guide format without pretending to enumerate valid values.
+- **Boolean flags** (`--read-only`, `--env-clear`): no value completion needed
+  (cobra handles them transparently). Note: `--env-clear` suppresses the implicit
+  `WithEnviron(os.Environ())` call; it is not a "clear function" in the library sense.
+- **`--in-memory`** (once-only flag, NOT a simple boolean): no value completion needed, but
+  note that it must be registered as an integer counter or custom `Value` (not `BoolVar`) to
+  enforce the "at most once" invariant — see cobra implementation note in the `--in-memory`
+  flag spec.
+  (cobra handles boolean flags transparently).
+
+### Generated docs
+
+```go
+//go:generate go run ./tools/gen-docs  // generates man pages, markdown, ISOLATION.md
+```
+
+One `go generate` target generates all derived documentation: man pages, markdown, and the
+ISOLATION.md index. None of these are manually maintained.
+
+---
+
 ## Implementation Phases
 
 See [PHASES.md](PHASES.md) for the complete implementation roadmap — phase deliverables,
@@ -12016,6 +12193,94 @@ Win32 APIs to Linux; we handle the Linux side.
 Running Windows CONTAINERS: requires the actual Windows NT kernel, which means KVM + a Windows
 image. This is the Docker Desktop model. simulacra-nt with `/dev/kvm` passthrough (from the
 outer container) could bootstrap this, but it is fundamentally a different problem.
+
+### Checkpoint and restore
+
+Not planned, but the in-memory `Simulation` state structure is designed to be serializable. A
+future `simulacra checkpoint` subcommand could serialize the entire virtual kernel state to disk,
+enabling `simulacra restore`. This is analogous to CRIU but for our virtual kernel state only.
+
+### FUSE live-view and bidirectional mount propagation
+
+**Live view of a running simulation:** FUSE-mount a live simulation's VFS at a host path while
+the simulation is running, serving FUSE ops by calling into the existing VFS pipeline with a
+synthetic `SyscallCtx`. Requires daemon mode. Subcommand placement is TBD — the interaction
+pattern with daemon mode is not yet settled (could be `simulacra fuse --attach`,
+`simulacra mount`, `simulacractl fuse`, or a daemon API call). See the `simulacra fuse` CLI spec
+for the static (non-daemon) mode.
+
+**Bidirectional mount propagation:** once a live FUSE view exists, a host FUSE mountpoint can
+participate as a peer in the virtual mount propagation group (see `PropagationPeer` interface in
+the Mount Propagation section). When the guest mounts something at a path backed by a FUSE-peer
+entry, the FUSE daemon synthesises the corresponding mount event on the host side, making it
+appear as if the guest and host share a common MS_SHARED mount.
+
+A specific subtree of the FUSE view (e.g. `/mnt/sim-<id>/app/data`) is designated as a shared
+propagation point. When the guest mounts a new filesystem at `/app/data`, the FUSE daemon adds a
+corresponding submount to the host-side FUSE tree, making the guest's mount visible to host
+processes at `/mnt/sim-<id>/app/data`.
+
+**Implementation path:**
+1. Implement `PropagationPeer` on the FUSE daemon (receives `NotifyMount`/`NotifyUmount` events
+   from the virtual mount propagation system).
+2. When the guest `mount()` hits a path that is a shared FUSE-peer, the propagation walk
+   notifies the FUSE daemon, which services subsequent host FUSE ops on that subtree by
+   forwarding to the new mount's handler.
+3. Host-to-guest direction: FUSE write ops on the host that create/modify files under the shared
+   path are reflected into the overlay upper layer, visible to the guest on next VFS resolution.
+
+**UX note:** the exact operator experience and mount-path syntax for bidirectional FUSE
+propagation are not yet specified — placeholder for future design work.
+
+### Generic subdirectory mounting from plugin output
+
+When a plugin provides a virtual mount at a given `dst=` path, there is currently no
+mechanism to expose only a sub-path of that mount to a different destination. Use cases:
+a build plugin that materialises a full source tree at `/src`, where the user wants only
+`/src/lib` mounted at `/usr/local/lib`.
+
+Possible approaches:
+- A `subdir=PATH` mount option that offsets the plugin's root — the supervisor strips the
+  prefix when resolving paths through the plugin.
+- A VFS-to-VFS bind mount (binding within the virtual filesystem rather than from the host),
+  allowing `--mount type=bind,src=<virtual-path>,dst=/dst` after the plugin is mounted.
+
+Not yet designed. The interaction with Residual metadata, whiteout semantics, and overlay
+stacking for sub-mounts is non-trivial. Deferred until a concrete use case drives it.
+
+### Smarter overlay deletion and write-through
+
+The current implementation always places whiteouts in the topmost Residual layer and always
+writes metadata divergences to the Residual. A smarter strategy:
+
+**Write-through for metadata:** attempt real filesystem writes (chmod, lchown) before
+writing to the Residual. Succeed silently when the real FS accepts the write; write a
+Residual entry only for fields the real FS rejected. This is partially implemented for
+chmod (supervisor owns newly-created files) and lchown (gated on `RuntimeCaps.Has(CapChown)`).
+The generalization applies to all metadata writes on DirBackend.
+
+**Recursive deletion through writable layers:** instead of always placing a whiteout in the
+topmost Residual, walk down through writable layers and delete the file there directly. A
+whiteout is placed in the Residual only of the lowest reachable writable layer above a
+read-only layer that contains the target path. This matches what kernel overlayfs would do
+if all layers were writable, and avoids accumulating whiteouts that shadow live data in
+lower writable layers.
+
+This differs intentionally from kernel overlayfs (which always whiteouts in the upper layer
+regardless of lower-layer mutability). Simulacra controls all layers and can implement
+smarter cross-layer semantics — but the invariants across partially-writable stacks are
+complex and require a careful design pass before implementation.
+
+### mount.simulacra for fstab mounting
+
+A symlink `/sbin/mount.simulacra → simulacra` would allow fstab entries of the form:
+```
+none  /mnt  simulacra  <options>  0 0
+```
+This requires argv[0]-based dispatch and parsing the mount helper argument convention:
+`mount.simulacra [source] [target] -o [options]` — a different CLI surface from the
+current `simulacra fuse DEST [flags]` form. The option translation (mount helper `-o` style
+→ simulacra flags) is non-trivial. Deferred until there is a demonstrated fstab use case.
 
 ---
 
@@ -13423,6 +13688,21 @@ they require operator input when daemon mode design begins.
 Runtime Interface section above. This section documents the implementation design and the
 specific complexity hurdles that made it worth deferring.
 
+**Verified call chain:** Moby → containerd → `containerd-shim-runc-v2` → our binary
+(`simulacra oci-runtime create ...`). Moby does NOT call the OCI binary directly — it uses
+containerd's shimv2 protocol. Verified in Moby source:
+`daemon/internal/libcontainerd/remote/client.go` (commit bfb286671b). containerd's shim calls
+the OCI runtime binary using the runc-compatible CLI convention — `create <id> <bundle>`,
+`start <id>`, `kill <id> <sig>`, `delete <id>`, `state <id>`.
+
+**OCI Runtime Spec does not specify a CLI.** The spec defines lifecycle *operations* (Create,
+Start, Kill, Delete, State) but explicitly does NOT specify a CLI: "Note that these operations
+are not specifying any command line APIs." PR opencontainers/runtime-spec#513 attempted to add
+a CLI spec and was closed/rejected. The runc CLI is therefore a de facto convention, not an OCI
+standard. Our binary implements the runc-compatible convention because that is what
+`containerd-shim-runc-v2` expects. Verify against runc's implementation for any underdocumented
+behaviors when implementing Phase 7.
+
 **Subcommand structure:** OCI subcommands nest under `simulacra oci-runtime` to keep
 `simulacra --help` clean. Docker's `daemon.json` `runtimeArgs: ["oci-runtime"]` means Docker
 calls `simulacra oci-runtime create <id> <bundle>`.
@@ -13620,6 +13900,9 @@ debugging unexpected behavior (e.g. why cgroup enforcement is virtual-only).
 | Loop devices | Never — always virtual | Per-mount-namespace COW isolation: the loop CONTROL STATE (backing file associations, loop-control table entries) is virtualized per-namespace; data writes to a shared host loop device's backing file flow through normally. No passthrough flag needed. |
 | Hostname (`sethostname`) | Never — always virtual | Calling real sethostname would affect ALL simulacra instances sharing the outer Docker UTS namespace; virtual-only is correct |
 
+For all intercepted rlimits, the guest-requested value is stored in `Process.rlimits` for
+`getrlimit()` read-back regardless of whether real enforcement succeeded.
+
 **`setrlimit` injection is always available** via PTRACE_SYSCALL (PTRACE_SYSEMU skips execution; the injection mechanism in Foundational Constraints uses PTRACE_SYSCALL), but is NOT semantically
 equivalent to cgroup limits — these are approximate per-process limits, not container-aggregate
 limits. `RLIMIT_AS` ≠ `memory.max` (per-process virtual space vs aggregate RSS). `setpriority`
@@ -13649,359 +13932,3 @@ RLIMIT_NPROC=unlimited may still see unexpected EAGAIN from fork() if the host U
 quota is reached (e.g., outer container has `--pids-limit 1000` or the host sets per-UID nproc
 in `/etc/security/limits.conf`). Use cgroup `pids.max` for per-guest process quotas — it is
 enforced correctly without affecting the host UID's shared RLIMIT_NPROC.
-
-### Checkpoint and restore
-
-Not planned, but the in-memory `Container` state structure is designed to be serializable. A
-future `simulacra checkpoint` subcommand could serialize the entire virtual kernel state to disk,
-enabling `simulacra restore`. This is analogous to CRIU but for our virtual kernel state only.
-
-### D-Bus
-
-D-Bus (the IPC mechanism used by systemd, NetworkManager, and many system services) runs as
-either `dbus-daemon` (traditional) or `dbus-broker` (modern default on Fedora/RHEL/Arch).
-
-Note: kdbus (a proposed kernel-level D-Bus) was rejected from the Linux kernel and is not shipped
-in any distribution. All current D-Bus implementations are userspace programs using Unix sockets.
-
-D-Bus inside simulacra requires no special handling: `dbus-daemon` or `dbus-broker` is simply a
-guest process that binds a Unix socket at `/run/dbus/system_bus_socket`. Our VFS serves `/run/`
-as a writable overlay path. The process starts normally, creates its socket, and other guest
-processes connect to it via the virtual filesystem.
-
-Required setup: `/etc/machine-id` must exist (we generate one — a random UUID consistent for the
-lifetime of the Container instance). `/run/dbus/` must be writable (our overlay ensures this).
-
-### Resource limits
-
-`getrlimit()`/`setrlimit()`/`prlimit64()` are intercepted. The virtual resource limit table
-tracks per-process limits as set by the guest. Best-effort enforcement via the real `prlimit64()`
-is applied where possible (memory limits, open file count). Limits the guest sets are returned
-on subsequent `getrlimit()` calls regardless of whether enforcement succeeded.
-
-### Documentation strategy
-
-Documentation must be written incrementally, adjacent to the code it describes. Writing
-documentation retroactively produces incorrect documentation because the author's mental model
-has already shifted. Two distinct documentation surfaces need separate strategies:
-
-**Go library (godoc):**
-
-Write godoc comments for all exported types, functions, and methods as they are implemented.
-The godoc comment IS the documentation — it appears on `pkg.go.dev` automatically. The
-discipline is "write the comment before the function" (comment-driven development): if you
-cannot write a clear one-sentence summary of what a function does, its design is probably wrong.
-
-Minimum required for each exported symbol:
-- Package-level: what the package does and its primary entry point
-- Types: what the type represents, its zero value semantics
-- Functions/methods: what it does, what errors it returns, any non-obvious preconditions
-
-The library's public API is small (it is library-first but thin at the API boundary). godoc
-quality is higher priority than quantity.
-
-**Avoid premature interfaces.** Go interfaces with a single canonical implementation are painful
-to traverse in a codebase — every call requires an extra indirection. Use interfaces only when:
-(1) there are multiple concrete implementations, or (2) the interface defines a contract for
-external implementers. Justified: `FilesystemPlugin`, `DevicePlugin`, `KernelBackend`. Not
-justified: wrapping `*VFS`, `*PIDNamespace`, or `*Simulation` "for future flexibility." Use
-concrete types; add interfaces only when writing the second implementation.
-
-**Compiler enforcement of interface implementation.** Every type that claims to implement an
-interface gets a compile-time assertion adjacent to the type definition:
-```go
-var _ simulacra.FilesystemPlugin = (*Ext4Plugin)(nil) // in ext4_plugin.go, top of file
-```
-Fails to compile if `*Ext4Plugin` stops implementing `FilesystemPlugin`. No test infrastructure
-required; this is the Go standard for this.
-
-**CLI framework: cobra** (decided).
-
-Cobra is the right choice: nested subcommands (required for `oci-runtime`), man page and
-markdown generation via `cobra/doc`, tab completion, and familiarity to Docker ecosystem
-contributors. Used by Docker, Kubernetes, and Helm.
-
-Each `cobra.Command` has `Short` (one line, in parent `--help`), `Long` (multi-paragraph, in
-`command --help`), and per-flag `Usage` strings — adjacent to the code, cannot drift.
-
-For complex flags with mini-DSL syntax (like `--mount` with `type=`, `source=`, `target=` pairs):
-document the full syntax in the parent command's `Long` field under a `## Flags` subsection. The
-generated man page renders this in full. Do not try to fit complex flag syntax into a single
-`Usage` string.
-
-**Tab completion requirements:**
-
-All flags must have completion via cobra's `ValidArgsFunction` or `RegisterFlagCompletionFunc`.
-Specific cases:
-
-- **`--mount` CSV micro-format:** position-aware completion — inspect partial value for already-
-  present keys, offer remaining valid keys at the cursor. Same pattern as Docker's `--mount`.
-  **`dst=` path completion:** the precision achievable depends on whether the mount being
-  completed has `,overlay` or not:
-  - **Non-overlay mount** (`src=/foo,dst=/bar` without `,overlay`): the mount replaces that
-    path entirely — completions for `/bar/<tab>` come purely from `/foo`'s children. Exact,
-    no approximation needed.
-  - **Overlay mount** (`src=/foo,dst=/,overlay`): the mount layers over existing content —
-    completions require merging the src directories of all mounts at that destination, with
-    upper layers (later overlays) shadowing lower ones. This is straightforward to implement
-    and precise for the common 1-2 overlay case.
-  - **Whiteouts:** whiteout entries in `.simulacra-residual.json` files in each `src` could
-    be consulted to suppress hidden paths. Best-effort: skip whiteout processing if residuals
-    are not easily readable at completion time; hidden paths may appear but that is acceptable.
-  In all cases this is substantially better than a flat union of all `src=` paths. Implement
-  the non-overlay case as exact; the overlay case as layered merge; document whiteout
-  limitation if skipped.
-  **`type=tmpfs` key completion:** after `type=tmpfs,` (or when `type=tmpfs` is already
-  present in the partial value), offer the additional valid keys: `size=`, `nr_inodes=`,
-  `mode=`, `uid=`, `gid=`, `noatime`, `noexec`, `nosuid`, `nodev`, `mpol=`, `huge=`, plus
-  `ro`, `rw`, `overlay`, `dst=`. These are only valid for `type=tmpfs`; do not offer them
-  after `type=bind`. The completion function must be type-aware.
-  **`type=<plugin-name>` key completion:** plugin type names cannot be enumerated at completion
-  time (plugins are loaded at `NewSimulation` time, not at completion time). After `type=`,
-  offer `bind`, `tmpfs`, and `<plugin>` as a static hint token with description "(plugin type;
-  exact name depends on --plugin flags)". After a plugin type is present, offer no key
-  completion (all non-reserved keys pass through to the plugin; unknown at completion time).
-  **`residual=` value completion:** context-sensitive on `type=`:
-  - After `type=bind,...,residual=`: offer `on` (true), `off` (false, ignore), `ro`.
-  - After `type=tmpfs,...,residual=`: offer only `off` (only accepted value for tmpfs).
-  - After `type=<plugin>,...,residual=`: offer nothing (residual= is a startup error on plugin types).
-- **`--cap-add` / `--cap-drop`:** complete from the list of defined Linux capability names
-  (CAP_CHOWN, CAP_NET_ADMIN, etc. + `ALL`).
-- **`--ulimit`:** complete resource names (`nofile`, `nproc`, `memlock`, etc.).
-- **`--mount` key aliases:** `source` and `target` are accepted as aliases for `src` and `dst`
-  respectively. Completion should NOT offer `source=` or `target=` — only the canonical
-  `src=` and `dst=` forms are offered in completion; aliases are accepted at parse time for
-  Docker compatibility but canonical forms are preferred for discoverability.
-- **`--cgroup-mode`** (`v1`, `v2`, `hybrid`), **`--time-mode`** (each alias is a SEPARATE
-  completion candidate offered independently — NOT combined with `/`: offer `paused`, then
-  separately `running`, `advancing`, then separately `stopped`, `locked`, `fixed`, `frozen`), **`--color`**
-  (`auto`, `always`, `never`), **`--log-level`** (`warn`, `info`, `debug`), **`--unknown-syscall`**
-  (`passthrough+log`, `enosys+log`, `enosys`, `passthrough`), **`--pid`** (`host`):
-  complete from their valid value sets (and aliases for `--time-mode`).
-- **`--abstract-sockets`:** complete from its 6 valid values: `allow`, `log`, `isolate`,
-  `isolate+log`, `deny`, `deny+log`. Note: values containing `+` (`isolate+log`, `deny+log`)
-  require special handling — shell completion implementations must emit them as single tokens,
-  not split on `+`. In bash: use `COMPREPLY` with the full string quoted; in zsh: use
-  `_values` with the full token; in fish: use `complete -a`. Test that `deny+log<TAB>` does
-  not split at the `+` in each supported shell before shipping completion scripts.
-- **`--unknown-syscall`:** the same `+` tokenization issue applies to `passthrough+log` and
-  `enosys+log`. Apply the identical shell-specific handling as for `--abstract-sockets`
-  combined values. Test `passthrough+log<TAB>` in each supported shell.
-- **`--root /path`, `--overlay /path`, `--tmpfs /path` shorthand suffix completion:** after
-  the user types a path and `:`, offer valid suffixes for that shorthand. For `--root` and
-  `--overlay`: `:ro`, `:rw`. For `--tmpfs`: `:ro`, `:rw`, `:overlay`, `:size=`, `:nr_inodes=`,
-  `:mode=`, `:uid=`, `:gid=`, `:noatime`, `:relatime`, `:strictatime`, `:noexec`, `:nosuid`,
-  `:nodev` (and `:mpol=`, `:huge=` for advanced use; note tier-1 requirement). The colon
-  introduces a comma-separated options list, so after `:`, complete the first option key/value;
-  subsequent completions after a comma within the suffix should offer remaining option keys.
-  For `--in-memory`: no suffixes (it accepts none).
-- **`simulacra run [flags] BINARY`:** the guest binary name should complete from `$PATH`
-  executables — use `ShellCompDirectiveDefault` or return a filtered executable list.
-- **`simulacra run [flags] BINARY ARGS...` (guest arguments after the binary name):**
-  **Path interception first:** before delegating to the guest binary's completion, check if
-  the word being completed looks like a path (starts with `/`, `./`, or `../`). If yes,
-  complete it from the VFS using `simulacra __complete-vfs-path [vfs-flags...] <partial>` —
-  the same infrastructure as `dst=` completion — and return without delegating. This makes
-  `simulacra run ls /et<TAB>` complete to `/etc/` from VFS paths rather than host paths.
-  `simulacra __complete-vfs-path` is an internal hidden subcommand that parses the VFS-config
-  flags already present in the partial command line, builds the mount table, resolves the
-  working directory (from `--workdir` or the reverse-lookup default), and enumerates matching
-  paths — resolving relative partials against `--workdir`. It is not user-facing and not shown
-  in `--help`.
-  **Non-path arguments:** delegate to the guest binary's own shell completion. This follows
-  the pattern used by `sudo`, `ssh -t`, and `docker exec` — the completion wrapper detects
-  we are past the guest binary boundary and invokes the appropriate completion context. In
-  bash: invoke `_completion_loader <binary>` then delegate; in zsh: invoke `_normal` with
-  the binary as context; in fish: use a condition function. This makes
-  `simulacra run docker ver<TAB>` complete to `simulacra run docker version`.
-  **Known limitation — nested delegation:** path interception applies only one level deep
-  (direct arguments to the guest binary). When the guest binary's own completion function
-  handles further path arguments — e.g. `simulacra run docker run -v /f<TAB>` where docker's
-  completion function controls the `-v` value — those paths complete from the real host
-  filesystem, not the VFS. Simulacra cannot intercept paths inside an arbitrary tool's
-  completion function without rewriting it per-tool, which is not feasible.
-- **`simulacra residual upgrade PATHS...`:** complete from filesystem paths (directories
-  containing `.simulacra-residual.json`). Same for the `migrate` alias.
-  **Alias completion:** cobra does NOT automatically complete aliases — `simulacra residual
-  <TAB>` offers only `upgrade`, not `migrate`. Explicitly register `migrate` as a valid
-  completion for `simulacra residual` using `cobra.FixedCompletions([]string{"migrate"}, ...)`
-  or by overriding the parent command's `ValidArgsFunction` to return both `upgrade` and
-  `migrate` as valid subcommand-name completions.
-- **In-guest path flags** — flags whose value is a destination path inside the VFS.
-  Use the same VFS-aware completion as `dst=` (non-overlay: lookup from the relevant `src`;
-  overlay: layered merge; whiteout handling best-effort):
-  - `--workdir` / `--chdir` / `-w` — in-guest working directory
-  - `--tmpfs PATH` — the PATH argument is the in-guest mount destination
-  - `--mount ...,dst=PATH` — covered separately above under `--mount` CSV completion
-  **Future:** `simulacra run [flags] BINARY` (the binary name) could complete from in-guest
-  executables using VFS-aware path lookup instead of host `$PATH`; deferred until VFS
-  completion infrastructure is built.
-- **Host path flags** (`--root`, `--overlay`):
-  use `ShellCompDirectiveFilterDirs` or file-path completion against the real host filesystem.
-- **`--log-output`**: offer `/dev/null` and `-` as fixed special values, THEN fall back to
-  file-path completion (`ShellCompDirectiveFilterFiles`). Use a `ValidArgsFunction` that
-  returns `[]string{"/dev/null", "-"}` merged with the normal file completion candidates.
-- **Free-form string flags** (`--hostname`, `--uname-machine`, `--kernel-version`, `--user`,
-  `--env`, `--env-unset`, `--plugin`): use `ShellCompDirectiveNoFileComp` (no completion
-  offered — these accept arbitrary values not enumerable at completion time).
-- **`--time`**: offer a static hint list to guide format: `@<unix-timestamp>` (e.g.
-  `@1704067200`), `+1h30m` (duration offset), `2006-01-02T15:04:05Z` (RFC3339). These are
-  not completions per se but examples that appear in the completion menu with descriptions.
-  Use `cobra.ShellCompDirectiveNoFileComp` with a `ValidArgsFunction` returning the example
-  tokens with short descriptions (e.g. `"@1234567890\tUnix timestamp"`,
-  `"+1h\tDuration offset"`, `"2006-01-02T15:04:05Z\tRFC3339"`). The user types the actual
-  value; the examples guide format without pretending to enumerate valid values.
-- **Boolean flags** (`--read-only`, `--env-clear`): no value completion needed
-  (cobra handles them transparently). Note: `--env-clear` suppresses the implicit
-  `WithEnviron(os.Environ())` call; it is not a "clear function" in the library sense.
-- **`--in-memory`** (once-only flag, NOT a simple boolean): no value completion needed, but
-  note that it must be registered as an integer counter or custom `Value` (not `BoolVar`) to
-  enforce the "at most once" invariant — see cobra implementation note in the `--in-memory`
-  flag spec.
-  (cobra handles boolean flags transparently).
-
-Generated external docs:
-```go
-//go:generate go run ./tools/gen-docs  // generates man pages, markdown, ISOLATION.md
-```
-
-One `go generate` target generates all derived documentation: man pages, markdown, and the
-ISOLATION.md index. None of these are manually maintained.
-
-**The OCI runtime interface** needs careful documentation. The call chain verified in Moby source
-(`daemon/internal/libcontainerd/remote/client.go`, commit
-[bfb286671b](https://github.com/moby/moby/blob/bfb286671b/daemon/internal/libcontainerd/remote/client.go)):
-Moby → containerd → `containerd-shim-runc-v2` → our binary (`simulacra oci-runtime create ...`).
-Moby does NOT call the OCI binary directly — it uses containerd's shimv2 protocol. containerd's
-shim then calls the OCI runtime binary using the **runc-compatible CLI convention** —
-`create <id> <bundle>`, `start <id>`, `kill <id> <sig>`, `delete <id>`, `state <id>`.
-
-**Important nuance:** The [OCI Runtime Specification](https://github.com/opencontainers/runtime-spec/blob/v1.3.0/runtime.md)
-defines lifecycle *operations* (Create, Start, Kill, Delete, State) but explicitly does NOT
-specify a CLI: "Note that these operations are not specifying any command line APIs."
-[PR opencontainers/runtime-spec#513](https://github.com/opencontainers/runtime-spec/pull/513)
-attempted to add a CLI spec and was closed/rejected. The runc CLI is therefore a de facto
-convention, not an OCI standard. Our binary implements the runc-compatible convention because
-that is what `containerd-shim-runc-v2` expects. Verify against runc's implementation for any
-underdocumented behaviors when implementing Phase 7.
-
-**When to write:** Incrementally, during implementation of each phase. Phase 0 establishes the
-`go generate` target for external doc generation. Each phase's implementation includes the
-godoc and CLI Long descriptions for the new symbols it introduces. There is no "documentation
-phase" — docs are part of the definition of "done" for each implementation item.
-
-### Plugin startup failure
-
-When a plugin binary fails to start or crashes during handshake:
-- If the plugin is a REQUIRED built-in (e.g., ext4): log FATAL and exit at startup.
-- If the plugin is OPTIONAL (user-specified via `--plugin`): **hard error — exit at startup.**
-  The user explicitly requested this plugin; silently running without it produces a simulation
-  that does not match the requested configuration, which is worse than failing loudly. Log a
-  clear error message identifying the plugin name and failure reason, then exit non-zero.
-  Note: `unix.ENOTSUP` from `golang.org/x/sys/unix` — `syscall.ENOTSUP` does NOT exist in
-  Go's stdlib `syscall` package on Linux; only `unix.ENOTSUP` from x/sys/unix is available.
-
-Plugin crashes AFTER successful startup (subprocess dies): log ERROR, mark the plugin as
-unavailable, and handle subsequent calls with EOPNOTSUPP (unix.EOPNOTSUPP). Do not attempt to restart the plugin
-automatically (restart logic creates complex state management; let the user handle it).
-If the crashed plugin had active VFS mounts, mark those mount table entries as DEAD. Subsequent
-guest access to paths under those mounts returns ENODEV (the device was removed). This is
-logged at WARN so the operator knows which paths are affected.
-
-### FUSE host-view of VFS (two distinct use cases)
-
-**Use case A — Static VFS view (`simulacra fuse`):**
-Given a set of layers (identical `--mount` arguments as `simulacra run`), mount the merged VFS
-at a host path without running any guest process. No simulation required; just VFS construction
-and FUSE serving. Useful for `ls`, `diff`, `tar`, `docker cp`, and debuggers against the merged
-view before any simulation starts. Accepts the same `--root`/`--overlay`/`--in-memory`/`--tmpfs`/
-`--mount` flags as `simulacra run` — NOT scoped under `simulacra overlay` because the VFS may
-contain mounts with no overlay at all (pure bind or tmpfs). `simulacra fuse DEST [flags]` where
-DEST is the host path to mount the FUSE filesystem. Initial target: read-only; write support
-(propagating writes back through the overlay upper and Residual) is a natural follow-on.
-
-**Use case B — Live view of a running simulation:**
-FUSE-mount a live simulation's VFS at a host path while the simulation is running. Services FUSE
-ops by calling into the existing VFS pipeline with a synthetic `SyscallCtx` (external-observer
-context, no guest PID — or virtual PID 1 for PID-relative paths). Requires daemon mode.
-**Subcommand placement is TBD** — the interaction pattern with daemon mode is not yet settled
-(could be `simulacra fuse --attach`, `simulacra mount`, `simulacractl fuse`, or a daemon API
-call). Do not specify this further until daemon mode shape is clear.
-
-Simulacra's VFS pipeline (overlay resolution, Residual, synthetic handlers, plugins) already
-resolves any path to a definitive answer — either use case just adds FUSE as the serving layer
-on top.
-
-### FUSE bidirectional mount propagation (future phase)
-
-A host FUSE mountpoint can participate as a peer in the virtual mount propagation group (see
-`PropagationPeer` interface in the Mount Propagation section). When the guest mounts something
-at a path backed by a FUSE-peer entry, the FUSE daemon synthesises the corresponding mount event
-on the host side, making it appear as if the guest and host share a common MS_SHARED mount.
-
-**Connection to FUSE host-view:** the bidirectional propagation builds directly on the host-view
-FUSE filesystem. A specific subtree of the FUSE view (e.g. `/mnt/sim-<id>/app/data`) is
-designated as a shared propagation point. When the guest mounts a new filesystem at `/app/data`,
-the FUSE daemon adds a corresponding submount to the host-side FUSE tree, making the guest's
-mount visible to host processes at `/mnt/sim-<id>/app/data`.
-
-**Implementation path:**
-1. Implement `PropagationPeer` on the FUSE daemon (receives `NotifyMount`/`NotifyUmount` events
-   from the virtual mount propagation system).
-2. When the guest `mount()` hits a path that is a shared FUSE-peer, the propagation walk
-   notifies the FUSE daemon, which services subsequent host FUSE ops on that subtree by
-   forwarding to the new mount's handler.
-3. Host-to-guest direction: FUSE write ops on the host that create/modify files under the shared
-   path are reflected into the overlay upper layer, visible to the guest on next VFS resolution.
-
-**UX note:** the exact operator experience and mount-path syntax for bidirectional FUSE propagation are not yet specified — this section is a placeholder for future design work. [section incomplete — to be drafted when FUSE bidirectional propagation is prioritised] 
-
-### Generic subdirectory mounting from plugin output
-
-When a plugin provides a virtual mount at a given `dst=` path, there is currently no
-mechanism to expose only a sub-path of that mount to a different destination. Use cases:
-a build plugin that materialises a full source tree at `/src`, where the user wants only
-`/src/lib` mounted at `/usr/local/lib`.
-
-Possible approaches:
-- A `subdir=PATH` mount option that offsets the plugin's root — the supervisor strips the
-  prefix when resolving paths through the plugin.
-- A VFS-to-VFS bind mount (binding within the virtual filesystem rather than from the host),
-  allowing `--mount type=bind,src=<virtual-path>,dst=/dst` after the plugin is mounted.
-
-Not yet designed. The interaction with Residual metadata, whiteout semantics, and overlay
-stacking for sub-mounts is non-trivial. Deferred until a concrete use case drives it.
-
-### Smarter overlay deletion and write-through
-
-The current implementation always places whiteouts in the topmost Residual layer and always
-writes metadata divergences to the Residual. A smarter strategy:
-
-**Write-through for metadata:** attempt real filesystem writes (chmod, lchown) before
-writing to the Residual. Succeed silently when the real FS accepts the write; write a
-Residual entry only for fields the real FS rejected. This is partially implemented for
-chmod (supervisor owns newly-created files) and lchown (gated on `RuntimeCaps.Has(CapChown)`).
-The generalization applies to all metadata writes on DirBackend.
-
-**Recursive deletion through writable layers:** instead of always placing a whiteout in the
-topmost Residual, walk down through writable layers and delete the file there directly. A
-whiteout is placed in the Residual only of the lowest reachable writable layer above a
-read-only layer that contains the target path. This matches what kernel overlayfs would do
-if all layers were writable, and avoids accumulating whiteouts that shadow live data in
-lower writable layers.
-
-This differs intentionally from kernel overlayfs (which always whiteouts in the upper layer
-regardless of lower-layer mutability). Simulacra controls all layers and can implement
-smarter cross-layer semantics — but the invariants across partially-writable stacks are
-complex and require a careful design pass before implementation.
-
-### mount.simulacra for fstab mounting
-
-A symlink `/sbin/mount.simulacra → simulacra` would allow fstab entries of the form:
-```
-none  /mnt  simulacra  <options>  0 0
-```
-This requires argv[0]-based dispatch and parsing the mount helper argument convention:
-`mount.simulacra [source] [target] -o [options]` — a different CLI surface from the
-current `simulacra fuse DEST [flags]` form. The option translation (mount helper `-o` style
-→ simulacra flags) is non-trivial. Deferred until there is a demonstrated fstab use case.

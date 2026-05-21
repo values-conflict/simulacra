@@ -122,6 +122,18 @@ func Process(r io.Reader) (*Result, error)
 func NewClient(cfg Config) *Client
 ```
 
+### Compiler enforcement of interface satisfaction
+
+Every type that claims to implement an interface gets a compile-time assertion
+adjacent to the type definition:
+
+```go
+var _ simulacra.FilesystemPlugin = (*Ext4Plugin)(nil) // in ext4_plugin.go, top of file
+```
+
+Fails to compile if `*Ext4Plugin` stops implementing `FilesystemPlugin`. No test
+infrastructure required; this is the Go standard for this pattern.
+
 ### Small, focused packages
 
 A package should have a clear, single responsibility that can be stated in one
