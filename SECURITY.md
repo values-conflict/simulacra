@@ -67,8 +67,8 @@ matters.
 simulacra limits the blast radius of supervisor bugs by:
 
 - Dropping all capabilities not needed for ongoing operation after setup (retaining only
-  `CAP_MKNOD` and `CAP_CHOWN`; `CAP_NET_ADMIN` additionally retained when virtual networking
-  is active; `CAP_SYS_PTRACE` is not required — `ptrace`/`process_vm_readv` are allowed
+  `CAP_MKNOD` and `CAP_CHOWN`; `CAP_NET_RAW` and `CAP_NET_ADMIN` additionally retained when
+  virtual networking is active; `CAP_SYS_PTRACE` is not required — `ptrace`/`process_vm_readv` are allowed
   unconditionally by Docker's seccomp on kernel ≥ 4.8, and `PTRACE_TRACEME` needs no capability
   from the parent — see deployment modes below for the minimal-capability form)
 - Confining all filesystem operations derived from guest-provided paths to the simulation's
@@ -122,6 +122,7 @@ else, and the listed caps are effective because the process UID is 0.
 ```shell
 docker run \
     --cap-add SYS_ADMIN \
+    --cap-add NET_RAW \
     --security-opt seccomp=<(simulacra operator seccomp-profile) \
     --mount type=bind,src="$PWD/simulacra",dst=/simulacra,ro \
     docker:dind \
@@ -134,6 +135,11 @@ kernel-enforced. The simulacra seccomp profile additionally enables full Phase 2
 (replacing Docker's ERRNO rules for `mount`, `unshare`, and hostname syscalls with
 `SECCOMP_RET_USER_NOTIF`) and restricts syscalls guests do not legitimately need. Use
 `simulacra operator seccomp-profile` to inspect or extract the profile.
+
+`--cap-add NET_RAW` enables `AF_PACKET` raw socket access for simulacra's virtual networking
+layer. `CAP_NET_RAW` is in Docker's default capability set; this flag makes the requirement
+explicit. Without it, virtual networking falls back to the socket-proxy backend (TCP/UDP only,
+no ICMP or guest raw socket external reach).
 
 Note: `--cap-add SYS_ADMIN` causes Docker to compile a more permissive BPF filter at
 container startup — the capability-gated ALLOW rules are included in the compiled program.

@@ -128,7 +128,7 @@ Implementation — see DESIGN.md for full specification:
 **Goal:** `simulacra curl https://example.com` works.
 
 **Phase 5 prerequisites:**
-- `CAP_NET_RAW` required for `AF_PACKET`. Without it, fall back to virtual-only (no external connectivity); document requirement.
+- Link endpoint fallback hierarchy: `AF_PACKET` (`pkg/net/link/afpacket`; requires `CAP_NET_RAW` in effective set) → TUN/TAP (requires `CAP_NET_ADMIN`; not in Docker's default capability set) → socket-proxy (`pkg/net/link/proxy`; no caps; TCP/UDP only — ICMP and guest raw socket traffic has no external reach). Phase 5 implements all three tiers.
 - Alpine Linux (musl 1.2.5) does NOT use clone3 — valid Phase 5 validation target.
 - `NETLINK_SOCK_DIAG` (protocol 4) MUST be implemented in Phase 5 — return `NLMSG_DONE` with `nlmsg_flags=NLM_F_MULTI`, `nlmsg_seq=request.nlmsg_seq`, `nlmsg_pid=0`. Without this, runc/containerd's libnetwork hangs indefinitely.
 
