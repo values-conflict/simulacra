@@ -147,6 +147,15 @@ classify namespace-creating syscalls as `SCMP_ACT_ALLOW` rather than interceptin
 emulating them, reducing overhead from ~10–50µs per syscall to near-zero BPF filter cost at
 each nesting level.
 
+**`--security-opt seccomp=unconfined` (auto-hardened):**
+
+If you must disable Docker's seccomp entirely, simulacra detects the absence of an outer
+filter at startup (`prctl(PR_GET_SECCOMP) == 0`) and self-applies `contrib/seccomp.json`
+automatically. No operator action required — the effect is the same as the Recommended form
+above. Note: this is not a recommended deployment posture (prefer the Recommended form
+instead); it is a safety net for environments where `seccomp=unconfined` is required for
+other reasons.
+
 **Bare host (simulacra as a better chroot):**
 
 Running simulacra directly on the host — not inside a Docker container — positions it as a
@@ -154,7 +163,8 @@ replacement for `chroot`: filesystem confinement plus syscall interception, virt
 and fakeroot, without requiring a privileged daemon or `CAP_SYS_CHROOT`. `PTRACE_TRACEME` needs
 no capability, so simulacra can run as an unprivileged user. With root or `CAP_SYS_ADMIN`
 available, all isolation dimensions become kernel-enforced and there are no outer seccomp
-constraints to work around.
+constraints to work around. Auto-application of the seccomp profile also applies here
+(bare-host has no outer filter by definition).
 
 ## Known Gaps and Limitations
 
