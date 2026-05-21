@@ -1266,12 +1266,45 @@ simulacra operator seccomp-profile > simulacra-seccomp.json
 docker run --security-opt seccomp=simulacra-seccomp.json ...
 ```
 
-The profile does two things: (1) replaces Docker's ERRNO rules for `mount`, `unshare`,
-`sethostname`, and `setdomainname` with `SECCOMP_RET_USER_NOTIF`, enabling full Phase 2
-interception of those syscalls without falling back to the hybrid PTRACE_SYSEMU path; (2)
-restricts guest syscalls that simulacra never needs, tightening the attack surface.
+The profile starts from Docker's default seccomp profile and makes two targeted modifications:
+
+1. **ERRNO → USER_NOTIF** for all syscalls in simulacra's interception set that Docker's
+   default profile would block with ERRNO (priority ordering: ERRNO wins over USER_NOTIF,
+   so Docker's ERRNO rules would defeat Phase 2 interception without this change). The full
+   set includes at minimum: `mount`, `umount`, `umount2`, `unshare`, `sethostname`,
+   `setdomainname`, `setns`, `clone3`. Add any syscall in simulacra's interception set that
+   the Moby default profile blocks with ERRNO.
+
+2. **CAP_SYS_ADMIN-gated ALLOW → USER_NOTIF** for the same interception-set syscalls. The
+   Moby default profile uses capability-gated ALLOW rules (`includes: {caps: ["CAP_SYS_ADMIN"]}`)
+   for `mount`, `unshare`, etc. Without this change, adding `--cap-add SYS_ADMIN` would make
+   those syscalls ALLOW (kernel executes them directly) instead of routing to simulacra's
+   USER_NOTIF handler. Both paths — with AND without `--cap-add SYS_ADMIN` — must use
+   USER_NOTIF for syscalls simulacra intercepts.
+
+The profile does NOT need to restrict guest syscalls beyond what Docker's default already
+restricts; its only job is enabling full Phase 2 interception. A separate "tightening" layer
+can be added later; keep the profile minimal and auditable.
 
 Profile lives at `contrib/seccomp.json` in the repository. Embedded via `//go:embed contrib/seccomp.json` in the binary. The `simulacra operator seccomp-profile` subcommand simply writes the embedded bytes to stdout.
+
+**Auto-application when seccomp is unconfined:** at supervisor startup, check
+`prctl(PR_GET_SECCOMP)`. If the result is 0 (seccomp disabled — Docker was started with
+`--security-opt seccomp=unconfined`, or simulacra is running bare on the host), simulacra
+SHOULD self-apply `contrib/seccomp.json` via `seccomp(SECCOMP_SET_MODE_FILTER, ...)`. This
+auto-hardens the supervisor without requiring the operator to pass the profile explicitly.
+
+This is distinct from the Sentry-style tight self-seccomp (deferred in §Security Model gap
+table): it does not enumerate Go runtime syscalls and does not provide strong containment
+against a compromised supervisor. It merely ensures that `--security-opt seccomp=unconfined`
+deployments get the same protection as explicit `--security-opt seccomp=<(simulacra operator
+seccomp-profile)` deployments.
+
+**Constraint:** only valid when `prctl(PR_GET_SECCOMP) == 0`. If an outer seccomp filter is
+already installed (Docker default or custom), do NOT self-apply — seccomp filters stack and
+can only tighten. Silently installing a second filter on top of an existing one would
+unexpectedly change the effective policy. Check at startup, log at `debug` level whether
+self-application occurred or was skipped and why.
 
 **`simulacra operator`** subcommand group: host-side integration helpers. Everything a user needs to configure their environment before running simulacra. Adding new integration artifacts (`daemon-json` for OCI runtime registration, etc.) follows the same pattern.
 
@@ -2035,6 +2068,37 @@ namespaces, those syscalls (`clone(CLONE_NEWPID)`, `mount`, etc.) can be classif
 at the outer supervisor level. ALLOW costs only BPF filter evaluation; emulation costs a full
 supervisor round-trip (~10-50us). Nesting overhead decreases as available capabilities
 increase.
+
+**What progressive enhancement changes at the interception level**
+
+When a kernel primitive is active, some syscalls can move from USER_NOTIF to `SCMP_ACT_ALLOW`
+(the supervisor never sees them; the kernel handles them directly). Others remain intercepted
+despite the kernel primitive — they serve cross-dimension purposes that the kernel primitive
+does not eliminate. Data structure simplifications (e.g. removing the virtual namespace struct)
+are implementation-time decisions; this spec does not pre-specify them.
+
+The test per syscall: *"Is this syscall intercepted ONLY for this dimension's virtualization,
+or for other reasons too?"* Only-for-this-dimension → can become ALLOW. Also-for-other-reasons
+→ stays intercepted regardless of kernel primitive.
+
+| Kernel primitive | Syscalls that can become ALLOW | Syscalls that stay intercepted | Reason stays |
+|---|---|---|---|
+| `CLONE_NEWUTS` | `gethostname`, `sethostname`, `getdomainname`, `setdomainname` | — | None; these are UTS-only |
+| `CLONE_NEWIPC` | SysV IPC syscalls (`shmget`, `semget`, `msgget`, `shmctl`, etc.) | — | None; these are IPC-only |
+| `CLONE_NEWPID` | — | `getpid`, `getppid`, and all PID-translating syscalls | SCM_CREDENTIALS si_pid rewriting, /proc virtualization, signal routing all require virtual PID table regardless |
+| `CLONE_NEWNS` | — | `mount`, `umount`, `pivot_root` | Overlay VFS semantics (whiteouts, COW, Residual) still require interception even with real mount namespace |
+| `CLONE_NEWNET` | — | `socket`, `bind`, `connect`, netlink | Per-netNS gVisor dispatch already handles this; no additional simplification from real netns |
+| Real cgroup subtree | — | Cgroup-related ioctls and /proc/self/cgroup | Virtual cgroup tree still serves the presentation layer; real subtree only adds enforcement |
+
+"Stays intercepted" does NOT mean the kernel primitive is not worth using. `CLONE_NEWPID`
+with `CAP_SYS_ADMIN` still gives kernel-enforced PID isolation — a supervisor bug can no
+longer leak host PIDs to the guest. The isolation benefit is real and independent of whether
+the interception set simplifies. The table is scoped only to BPF filter changes.
+
+**ALLOW reclassification is a startup decision.** At `NewSimulation` time, detect which kernel
+primitives are available (via `RuntimeCaps`), create the real namespaces where applicable, and
+build the BPF filter with the corresponding syscalls classified as ALLOW. This happens once;
+the interception set does not change at runtime.
 
 **process_vm_readv / process_vm_writev**
 
