@@ -11151,16 +11151,20 @@ These are compiled into simulacra as built-in plugins (statically linked), not e
 for performance. The plugin interface still applies, enabling them to be replaced with external
 implementations if needed.
 
-### Example plugins: type=tar and type=jsonl
+### Example plugins: type=tar, type=jsonl, and type=rust
 
-These are the canonical early example plugins. Both are **external plugins** — separate
-binaries communicating with the supervisor via socketpair and SCM_RIGHTS. Neither is compiled
-into the simulacra binary. Archive parsing in an isolated process is the correct security
-posture (parser crashes and memory corruption are contained). Simulacra locates them by
-searching for `simulacra-plugin-tar` / `simulacra-plugin-jsonl` in the same directory as the
-main binary, then `$PATH`.
+These are the canonical early example plugins. All are **external plugins** — separate
+binaries communicating with the supervisor via socketpair. None is compiled into the simulacra
+binary. Source lives under `contrib/plugins/`: `fs-tar/`, `fs-jsonl/`, and `syscall-rust/`.
 
-**type=tar** — read-only archive mount, canonical `srcFD` example:
+The filesystem plugins (`fs-tar`, `fs-jsonl`) communicate via socketpair and SCM_RIGHTS;
+archive parsing in an isolated process is the correct security posture (parser crashes and
+memory corruption are contained). Simulacra locates them by searching for
+`simulacra-plugin-tar` / `simulacra-plugin-jsonl` in the same directory as the main binary,
+then `$PATH`. The Rust plugin uses the socketpair but no SCM_RIGHTS; it is loaded by explicit
+path via `--plugin`.
+
+**type=tar** (`contrib/plugins/fs-tar/`) — read-only archive mount, canonical `srcFD` example:
 
 `--mount type=tar,src=/path/to/rootfs.tgz,dst=/` mounts a tar or tar.gz archive as a
 read-only VFS layer.
@@ -11174,7 +11178,7 @@ read-only VFS layer.
 - **Non-seekable sources** (piped tar stream): opt-in `stream-copy` mount option copies the
   stream to a temporary seekable file before mounting. TODO: specify and implement.
 
-**type=jsonl** — read-write JSONL filesystem, canonical rw VFSMount example:
+**type=jsonl** (`contrib/plugins/fs-jsonl/`) — read-write JSONL filesystem, canonical rw VFSMount example:
 
 `--mount type=jsonl,src=/path/to/fs.jsonl,dst=/` mounts a JSONL file as a natively
 read-write VFS layer. Each line is one filesystem entry (path, metadata, inline content).
@@ -11188,6 +11192,22 @@ read-write VFS layer. Each line is one filesystem entry (path, metadata, inline 
   per-path metadata structure as the Residual, with inline file data added. The JSONL plugin
   is a fully self-contained portable filesystem in a single human-readable, diff-friendly file.
 - **Use cases**: debug/inspection format, portable container image format, test backend.
+
+**type=rust** (`contrib/plugins/syscall-rust/`) — `SyscallPlugin` example in Rust, canonical non-Go plugin:
+
+`--plugin uname-spoof=/path/to/simulacra-plugin-uname` intercepts `uname(2)` and returns a
+spoofed kernel version string.
+
+- **Language**: Rust. Demonstrates that plugins are language-agnostic — the wire protocol is
+  JSON over a socketpair; any language that can open an fd and speak JSON can implement a plugin.
+- **Syscall**: `uname(2)` (nr 63 on amd64). No SCM_RIGHTS required — no fd is passed in
+  either direction.
+- **Purpose**: simplest possible plugin. Exercises only the plugin handshake and per-syscall
+  dispatch; no VFS, no fd passing, no state machine. Intended as the starting point for
+  anyone writing a plugin in a non-Go language.
+- **Wire protocol**: implementing this plugin forces specification of the SyscallPlugin message
+  schema (supervisor → plugin: syscall event with register state; plugin → supervisor: return
+  value and output struct). That schema is not yet specified; define it here when implementing.
 
 ### Plugin startup failure
 
