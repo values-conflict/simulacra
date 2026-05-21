@@ -24,6 +24,8 @@ docker run --user 1000:1000 --security-opt no-new-privileges \
 
 simulacra is library-first. The Go API is the primary interface; the CLI is a thin layer on
 top. Every CLI flag that affects simulation behaviour has a corresponding `SimulationOption`.
+See `coding-standards-go.md` for the library-first implementation rules (testability,
+`os.Exit`/`io.Writer` conventions, separation of UI from library logic).
 
 ```go
 import "github.com/values-conflict/simulacra/runtime"

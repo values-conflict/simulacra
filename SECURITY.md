@@ -67,8 +67,10 @@ matters.
 simulacra limits the blast radius of supervisor bugs by:
 
 - Dropping all capabilities not needed for ongoing operation after setup (retaining only
-  `CAP_SYS_PTRACE`, `CAP_MKNOD`, and `CAP_CHOWN`; `CAP_NET_ADMIN` is additionally retained
-  when virtual networking is active)
+  `CAP_MKNOD` and `CAP_CHOWN`; `CAP_NET_ADMIN` additionally retained when virtual networking
+  is active; `CAP_SYS_PTRACE` is not required — `ptrace`/`process_vm_readv` are allowed
+  unconditionally by Docker's seccomp on kernel ≥ 4.8, and `PTRACE_TRACEME` needs no capability
+  from the parent — see deployment modes below for the minimal-capability form)
 - Confining all filesystem operations derived from guest-provided paths to the simulation's
   upper layer using `openat2(RESOLVE_IN_ROOT)` — enforced by the kernel, not just by code
 
@@ -174,8 +176,9 @@ The two most important gaps to understand before deploying:
   full read/write access to guest process memory and is a large trusted computing base.
 - **Protection when the outer container has `CAP_SYS_PTRACE`.** A process that can ptrace the
   supervisor can break all isolation.
-- **Resource exhaustion limits.** simulacra does not prevent fork bombs or resource exhaustion.
-  Use host-level cgroups or ulimits for this.
+- **Resource exhaustion limits.** simulacra virtualizes `setrlimit`/`getrlimit`/`prlimit64`
+  so guests see correct virtual limits, but does not prevent guests from exhausting HOST
+  resources (fork bombs, unbounded memory). Use host-level cgroups or ulimits for containment.
 
 ## Plugins
 

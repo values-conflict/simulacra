@@ -127,10 +127,10 @@ docker run --user 1000:1000 --security-opt no-new-privileges \
     /simulacra run --user 0:0 -- dockerd
 ```
 
-The key insight is that the combination of ptrace (allowed in default Docker) and `PTRACE_SYSEMU`
-gives us the ability to intercept and service every syscall a guest process makes before the kernel
-ever sees it — including syscalls that Docker's seccomp profile would otherwise block, because
-PTRACE_SYSEMU: with `_TIF_SYSCALL_EMU` set, `syscall_trace_enter()` calls the ptrace hook then returns -1L immediately — seccomp is NEVER reached for PTRACE_SYSEMU intercepted syscalls. The outer Docker seccomp filter simply does not evaluate these syscalls.
+The key insight: `PTRACE_SYSEMU` intercepts every guest syscall before the kernel sees it —
+including syscalls Docker's seccomp profile would block — because seccomp is never reached for
+PTRACE_SYSEMU-intercepted syscalls. See §Constraints: Vanilla docker run for the seccomp
+profile analysis; see §Core Architecture — Syscall interception for the kernel-level mechanism.
 
 ---
 
@@ -279,7 +279,7 @@ Guest exit code is propagated directly. Simulacra-specific errors use 125 (confi
 - **126** — guest binary found but not executable (EACCES from exec path resolution)
 - **127** — guest binary not found (ENOENT from exec path resolution). Note: explicit `--workdir` pointing to a non-existent VFS path is NOT a hard failure — the supervisor logs WARN and uses the path as-is (see Working directory section).
 - **1** — supervisor internal crash (T_ptrace goroutine panic after recovery). This is an exception to reserving 1 for guests; internal crashes use 1 deliberately (Go panics exit with 2 by default; exit code 1 is reserved for T_ptrace-recovered crashes specifically). **Ambiguity:** if the guest also exits with code 1, the caller cannot distinguish this from a supervisor crash — accepted limitation.
-- **2** — watchdog deadlock (`syscall.Exit(2)` called by the watchdog goroutine after detecting a T_ptrace stall). **Watchdog specification:** a background goroutine that monitors T_ptrace liveness. T_ptrace must process at least one ptrace event every 30 seconds; the watchdog sends a periodic heartbeat via an internal channel and calls `syscall.Exit(2)` (NOT `os.Exit` — cleanup hooks may deadlock) if T_ptrace fails to acknowledge within the timeout. The watchdog runs independently of B_pid goroutines; a slow child does not trigger the watchdog (only T_ptrace stalls do). Implementation: use a `time.NewTicker(30*time.Second)` heartbeat channel with a 30-second acknowledgment timeout per tick and a `select` in T_ptrace's event loop acknowledging each tick. Worst-case stall detection = 60s (one 30s tick interval + one 30s ack window). **Ambiguity:** same as code 1 — known limitation of the exit code design.
+- **2** — watchdog: B_pid goroutine stall detected (`syscall.Exit(2)` from the watchdog after a B_pid stops processing events, causing dispatchCh to fill and freezing all guests. See §Core Architecture — Watchdog for the full specification. **Ambiguity:** same as code 1 — known limitation.
 
 Exit codes 0 and 3–124 and 128+ come from the guest process propagated directly. Exit codes 1, 2, 125, 126, 127 are supervisor-controlled.
 
@@ -364,7 +364,8 @@ when the answer is yes. Canonical examples:
 implementation strategies that produce equivalent guest-visible behavior, and compile-time
 summaries. The user doesn't need this to understand the simulation; developers and power
 users need it to diagnose implementation issues. Canonical examples:
-- **RuntimeCaps** — which host capabilities are available (CAP_SYS_ADMIN, CgroupWritable, etc.)
+- **RuntimeCaps** — which host capabilities are available (CAP_SYS_ADMIN, CgroupWritable, etc.;
+  see §Pending Design Decisions — Native capability detection and fallback for the full struct)
 - **Tmpfs backing tier** — which of the three tiers was selected and why.
 - **BPF filter compile summary** — counts per action (USER_NOTIF / ALLOW / ENOSYS).
 - **Plugin transport** — subprocess vs Unix socket per plugin.
@@ -430,6 +431,8 @@ See flag definitions below for full semantics.
 #### --plugin flag
 **Experimental:** the plugin system is experimental. Plugin configuration syntax, the
 plugin protocol, and the plugin Go API are subject to breaking changes between releases.
+See §Plugin System — Philosophy for the built-in vs external distinction and the plugin
+architecture; this section covers only the CLI flag syntax and configuration mechanics.
 
 Run-specific flag. Repeatable. Format: `--plugin name=path[,key=value,key=value,...]`.
 Plugin NAME must match `[a-zA-Z][a-zA-Z0-9_-]*` (same pattern as key names). Names are
@@ -1013,7 +1016,8 @@ Future: username form (`--user www-data`). Resolution requires parsing `/etc/pas
 the guest's VFS, which isn't available at flag-parse time. Shell expansion is the idiomatic
 workaround: `--user "$(getent passwd www-data | cut -d: -f3,4)"`. Also raises questions about
 supplementary groups and nsswitch/LDAP. Both are future work.
-Duplicate: startup error.
+Duplicate: startup error. See §fakeroot and Permission Virtualization for what these values do
+(syscall interception, VFS permission bypass, Residual-based ownership).
 
 #### --color flag
 --color=auto|always|never  (default: auto)
@@ -1080,6 +1084,8 @@ library users may set it via `WithDomainname` if needed.
 Duplicate: startup error.
 
 #### --kernel-version flag
+See §Kernel Version Virtualization for the full semantics, `Since`/`Until` gating, and
+BPF syscall classification. CLI-specific details (parsing, defaults, errors) below.
 Format: MAJOR.MINOR[.PATCH] (e.g. 5.15 or 5.15.0). PATCH defaults to 0 if omitted.
 
 **Default: the real host kernel version** (read from `uname()` at startup, stored as
@@ -1358,7 +1364,9 @@ See also: the `--mount` spec for exact plugin mount behavior under `--read-only`
 API: WithReadOnly()
 
 #### --cap-add / --cap-drop flags
-Run-specific flags. Repeatable (multiple `--cap-add` flags allowed; each adds one capability).
+Run-specific flags. Repeatable. See §fakeroot and Permission Virtualization for the mechanism
+by which virtual capabilities affect permission checks (virtual UID 0 bypasses all; non-root
+VIDs use mode bits via the Residual).
 
 - **`--cap-add CAP_NET_ADMIN`** — add to virtual capability set (effective/permitted/inheritable/bounding)
 - **`--cap-drop CAP_NET_RAW`** — remove from virtual capability set (effective/permitted/inheritable/bounding)
@@ -1483,11 +1491,9 @@ these types. Users setting `--ulimit sigpending=X` or `--ulimit msgqueue=X` get 
 tracking; actual enforcement against the real kernel resource is not guaranteed.
 
 #### --network flag
-TBD — see the Networking section for the two-tier architecture (Tier 1 passthrough for
-direct guest processes, Tier 2 virtual networking for nested containers). The right flag
-design depends on that architecture and needs to be defined in terms of it, not borrowed
-from Docker's model which has different semantics. To be specified when networking is
-implemented in Phase 5.
+TBD — see §Networking — Architecture overview for the two-tier model. The right flag design
+depends on that architecture and must be defined in terms of it, not borrowed from Docker's
+model which has different semantics. To be specified when networking is implemented in Phase 5.
 
 **Note on `--network=none`:** the CLONE_NEWNET handler already specifies what an isolated
 virtual network namespace looks like (empty interface table, no routes, socket calls
@@ -1558,12 +1564,8 @@ mode initialization, but the clock then advances rather than freezing).
     freeze immediately. `date && sleep 10 && date` prints the same timestamp twice. Equivalent
     to `--time @<epoch-at-startup> --time-mode paused`.
 
-**At startup: set
-    `RootTimeNS.clockOwned=true`, initialize `RootTimeNS.virtualEpoch` to the current
-    wall-clock time in nanoseconds, AND capture `RootTimeNS.monotonicAnchor = CLOCK_MONOTONIC_now`.
-    The monotonicAnchor is required for the Mode 3→2 transition formula after the guest calls
-    clock_settime(); without it, the advancing formula `virtualEpoch + (now - monotonicAnchor)`
-    uses monotonicAnchor=0 and produces incorrect results.**
+**At startup: same initialization sequence as Mode 3 — see §Time Virtualization, Mode 3 and
+    Mode 1→2 transition (clockOwned, virtualEpoch, monotonicAnchor).**
 - `--time-mode running` (without `--time`): no time is captured. The clock remains in Mode 1
     (host-deferred, `clockOwned=false`) — `clock_gettime` reads from the host at call time.
     Functionally identical to specifying no flags at all but makes the mode explicit.
@@ -1571,9 +1573,7 @@ mode initialization, but the clock then advances rather than freezing).
     freeze (same as `paused`), but additionally prevents guest `clock_settime()` from changing
     the frozen value (Phase 3 deliverable).
 
-**At startup: set `RootTimeNS.clockOwned=true`,
-    initialize `RootTimeNS.virtualEpoch` to the current wall-clock time, AND capture
-    `RootTimeNS.monotonicAnchor = CLOCK_MONOTONIC_now` (same requirement as `paused`).**
+**At startup: same initialization as `paused` — see §Time Virtualization.**
     `settimeofday()` and `adjtimex()` write operations under `--time-mode stopped` also return
     EPERM (not just `clock_settime()`): all syscalls that attempt to change the clock are blocked
     in stopped mode. The difference from `paused` is only in clock-settime-family handling
@@ -1700,6 +1700,9 @@ Duplicate: startup error.
 
 #### --abstract-sockets flag
 Controls isolation of abstract Unix domain sockets (names beginning with \0).
+See §Security Model — abstract sockets for the isolation mechanism, naming scheme, and
+unmangling security rules. The implementation details (autobind detection, sendmsg/recvmsg
+paths, accept/accept4 unmangling, exit-stop restoration) are in §Interception Set.
 Valid values (case-sensitive):
 - **`allow`** — pass through unchanged (no isolation)
 - **`log`** — pass through + log all abstract socket activity
@@ -2310,6 +2313,20 @@ that called `PTRACE_ATTACH` or whose child attached via `PTRACE_TRACEME`. This i
   then drop the `cmd` variable. Plugin processes must be registered by PID in the plugin
   registry so goroutine A can identify them; initial guest PID is similarly tracked via
   `Simulation.Processes`.
+
+### Watchdog (liveness monitoring)
+
+The dangerous deadlock is a stalled B_pid goroutine, not T_ptrace. A stalled B_pid fills its
+buffered dispatchCh; T_ptrace then blocks on send, freezing ALL other guests. The watchdog
+monitors per-B_pid liveness, not T_ptrace liveness.
+
+**Implementation:** each B_pid goroutine updates its own `atomic.Int64` timestamp after each
+event handled. A background watchdog goroutine checks: if any active B_pid has a non-empty
+dispatchCh but has not processed an event in 1 second, call `syscall.Exit(2)` (NOT `os.Exit`
+— `os.Exit` runs cleanup hooks that may themselves deadlock; `syscall.Exit` invokes `exit_group`
+unconditionally). This kills all guests via PTRACE_O_EXITKILL. Exit code 2 is reserved for
+this condition (see exit code table in §CLI and library UX conventions).
+
 ---
 
 ## The Shim
@@ -2362,7 +2379,9 @@ in Phase 2 when seccomp-unotify is added. Pure ptrace setup:
                → delivers SIGTRAP to parent
 5. Supervisor: wait4(child) → receives initial SIGTRAP
 6. Supervisor: ptrace(PTRACE_SETOPTIONS, child,
-                 PTRACE_O_EXITKILL     |  // guest dies if supervisor's TRACER THREAD exits
+                 PTRACE_O_EXITKILL     |  // guest dies if supervisor's TRACER THREAD exits.
+                                          // Essential: without it, orphaned guests hang forever
+                                          // with no one servicing their syscalls.
                                           // (per-thread, not per-process: if T_ptrace's OS thread
                                           // exits even if the supervisor process survives, all tracees
                                           // get SIGKILL; T_ptrace goroutine must NEVER return — only
@@ -2445,10 +2464,6 @@ in Phase 2 when seccomp-unotify is added. Pure ptrace setup:
 7. Supervisor: ptrace(PTRACE_SYSEMU, child, 0, 0)
 8. Supervisor: event loop
 ```
-
-`PTRACE_O_EXITKILL` is essential: if the supervisor crashes or is killed, all guest processes
-are automatically killed. Without it, orphaned guest processes would continue running with no
-one servicing their syscalls, hanging forever.
 
 **Orphan reaping:** the supervisor is the real kernel parent of all guest processes (via
 ptrace). When a guest process exits without reaping its children, those children become
@@ -2867,24 +2882,48 @@ type Process struct {
     thread      *tracedThread
     // Per-process virtual credentials (updated by setuid/setgid/setresuid/etc.)
     // Must also intercept: getresuid/getresgid (returns real/effective/saved UIDs),
-    // setreuid/setregid (POSIX two-arg set-UID), setfsuid/setfsgid (filesystem UID).
+    // setreuid/setregid (POSIX two-arg set-UID), setfsuid/setfsgid (filesystem UID),
+    // setgroups/getgroups (supplementary groups).
     // Passthrough of setfsuid/setfsgid changes the GUEST's REAL fsuid (not the supervisor's
     // — these are separate processes), diverging it from the virtual fsuid we track.
     // Subsequent getfsuid() would return the real value, bypassing virtualization.
     // Linux credentials: each has REAL, EFFECTIVE, SAVED set-user-ID.
     // getuid()=rUID, geteuid()=eUID, getresuid()=rUID/eUID/sUID, setfsuid()=fsUID.
     //
-    // **CLONE_THREAD credential sharing:** In Linux, setuid()/setgid() and related calls
-    // must update credentials for the ENTIRE thread group atomically (POSIX requirement).
-    // glibc implements this by sending SIGSETXID (a private signal) to all threads so they
-    // all update simultaneously. The supervisor must use a SHARED credentials struct for all
-    // threads in the same thread group (those sharing CLONE_THREAD):
+    // **CLONE_THREAD credential sharing:** In Linux, setuid()/setgid()/setgroups() and
+    // related calls must update credentials for the ENTIRE thread group atomically (POSIX
+    // requirement). glibc implements this by sending SIGSETXID (a private signal) to all
+    // threads so they all update simultaneously. The supervisor must use a SHARED credentials
+    // struct for all threads in the same thread group. Supplementary groups are part of
+    // Linux's struct cred and share the same CLONE_THREAD semantics — virtualGroups belongs
+    // in sharedCreds, NOT directly on Process.
     //   creds *sharedCreds  // pointer, shared across all threads with CLONE_THREAD
-    // When any thread calls setuid()/setresuid()/etc., the supervisor updates the shared
-    // creds struct; all threads in the group immediately see the new credentials via getuid().
+    // When any thread calls setuid()/setresuid()/setgroups()/etc., the supervisor updates the
+    // shared creds struct; all threads in the group immediately see the new values.
     // Do NOT copy credentials per-thread — multithreaded guests that change UID (su, sudo,
     // sshd privilege separation) will see wrong values from threads that haven't updated.
-    creds *sharedCreds  // shared across CLONE_THREAD threads (setuid affects whole group)
+    //
+    // **Full sharedCreds definition** (all fields required for correct implementation):
+    //   type sharedCreds struct {
+    //       virtualRUID    uint32         // real UID (set by setuid/setresuid; read by getuid)
+    //       virtualEUID    uint32         // effective UID (set by setuid/setresuid; read by geteuid)
+    //       virtualSUID    uint32         // saved set-user-ID (setresuid target)
+    //       virtualRGID    uint32         // real GID
+    //       virtualEGID    uint32         // effective GID
+    //       virtualSGID    uint32         // saved set-group-ID
+    //       virtualFsUID   uint32         // filesystem UID (setfsuid; usually == eUID)
+    //                                     // **REQUIRED: initialize to virtualEUID at process
+    //                                     // creation** (Linux: fsuid starts equal to euid).
+    //                                     // Do NOT rely on Go's zero-initialization —
+    //                                     // zero would mean fsuid=0 (root) even for
+    //                                     // --user 1000:1000, breaking VFS permission checks
+    //                                     // and making setfsuid() return 0 as "previous value."
+    //       virtualFsGID   uint32         // filesystem GID (setfsgid; usually == eGID)
+    //                                     // **REQUIRED: initialize to virtualEGID at process creation.**
+    //       virtualGroups  []uint32       // supplementary groups (setgroups)
+    //       mu             sync.RWMutex   // protects all fields above
+    //   }
+    creds *sharedCreds  // shared across CLONE_THREAD threads (setuid/setgroups affect whole group)
     // Virtual file descriptor table. CLONE_THREAD and CLONE_FILES are INDEPENDENT flags in
     // the kernel ABI. In practice, pthread_create always passes both; but the supervisor
     // must track fd-table sharing by CLONE_FILES flag, not by CLONE_THREAD membership.
@@ -2912,46 +2951,38 @@ type Process struct {
     //     (UID/GID/mode) for fakeroot without a separate inode→path reverse index.
     //     Empty string for fds that have no meaningful path (sockets, pipes, eventfds).
     // kind discriminates how read/write/ioctl/poll are serviced:
-    //   fdKindReal     → pass through to real kernel (hostFD is valid)
-    //   fdKindSynthetic → supervisor-served device (/dev/null, /dev/zero, etc.)
-    //   fdKindNetlink  → virtual netlink; send/recv flow through the injected AF_UNIX socketpair
-    //                    (kernel delivers data); socket-family-aware ops (bind/getsockname/
-    //                    getsockopt/setsockopt) are intercepted and spoofed by the supervisor
-    //   fdKindFUSE     → /dev/fuse SOCK_SEQPACKET pair (NOT a pipe — FUSE uses datagram
-    //                    semantics: each read() must return exactly one request struct;
-    //                    pipes are byte-streams and would merge/split FUSE messages)
-    //   fdKindTCPIP    → gVisor TCP/UDP stack; read/write routed to gVisor
-    //   fdKindPath     → O_PATH fd (no read/write; usable as dirfd; fstat works; read/write → EBADF)
-    //   fdKindPidfd    → pidfd_open() result; hostPID stored; pidfd_send_signal looks up hostPID
-    //   fdKindFanotify → fanotify_init() result; backed by supervisor-side event queue
-    //   fdKindEpoll    → epoll_create() result; paired real epoll fd + eventfds for virtual fds
-    //   fdKindInotify  → inotify_init() result; backed by supervisor-side event queue
-    //   fdKindEventfd  → eventfd()/eventfd2() results; supervisor-managed; read returns uint64 counter
-    //   fdKindTimerfd  → timerfd_create() results; supervisor creates a REAL timerfd in supervisor
-    //                    space (unix.TimerfdCreate()), stores hostFD; timerfd_settime/gettime proxy
-    //                    to unix.TimerfdSettime/gettime(hostFD). read() on guest fd intercepts and
-    //                    calls unix.Read(hostFD, buf, 8) from supervisor space to get the uint64
-    //                    expiry count, then writes it to guest memory. DO NOT track expiries in a
-    //                    Go data structure — proxy to the real kernel timerfd for correctness
-    //                    (kernel handles clock, overruns, blocking semantics, etc.).
-    //                    timerfd_settime/timerfd_gettime must also be in interception set (dispatch to hostFD)
-    //   fdKindSignalfd → signalfd()/signalfd4() results; supervisor-managed; read returns signalfd_siginfo structs
-    //                    supervisor must filter pending signals by mask and synthesize siginfo on read()
-    // All fdKind values must be declared in the implementation as a Go iota const block:
     //   const (
     //       fdKindReal      fdKind = iota // 0: real kernel fd; pass through
     //       fdKindSynthetic               // 1: /dev/null, /dev/zero, /dev/full, etc.
-    //       fdKindNetlink                 // 2: virtual netlink AF_UNIX socketpair
-    //       fdKindFUSE                    // 3: /dev/fuse SOCK_SEQPACKET pair
+    //       fdKindNetlink                 // 2: virtual netlink AF_UNIX socketpair;
+    //                                     //    socket-family-aware ops (bind/getsockname/
+    //                                     //    getsockopt/setsockopt) intercepted and spoofed
+    //       fdKindFUSE                    // 3: /dev/fuse SOCK_SEQPACKET pair (NOT a pipe —
+    //                                     //    FUSE uses datagram semantics: each read() must
+    //                                     //    return exactly one request struct; pipes are
+    //                                     //    byte-streams and would merge/split FUSE messages)
     //       fdKindTCPIP                   // 4: gVisor TCP/UDP stack
-    //       fdKindPath                    // 5: O_PATH fd (no read/write; usable as dirfd)
-    //       fdKindPidfd                   // 6: pidfd_open() result; stores hostPID
+    //       fdKindPath                    // 5: O_PATH fd (no read/write; usable as dirfd;
+    //                                     //    fstat works; read/write → EBADF)
+    //       fdKindPidfd                   // 6: pidfd_open() result; stores hostPID;
+    //                                     //    pidfd_send_signal looks up hostPID
     //       fdKindFanotify                // 7: fanotify_init() result; event queue
     //       fdKindEpoll                   // 8: epoll_create() result; paired real epoll fd
+    //                                     //    + eventfds for virtual fds
     //       fdKindInotify                 // 9: inotify_init() result; event queue
     //       fdKindEventfd                 // 10: eventfd()/eventfd2(); read returns uint64 counter
-    //       fdKindTimerfd                 // 11: timerfd_create(); read returns uint64 expiry count
-    //       fdKindSignalfd                // 12: signalfd()/signalfd4(); read returns signalfd_siginfo
+    //       fdKindTimerfd                 // 11: timerfd_create(); supervisor creates a REAL timerfd
+    //                                     //    in supervisor space; timerfd_settime/gettime proxy to
+    //                                     //    unix.TimerfdSettime/gettime(hostFD). read() calls
+    //                                     //    unix.Read(hostFD) to get uint64 expiry count.
+    //                                     //    DO NOT track expiries in a Go data structure —
+    //                                     //    proxy to the real kernel timerfd for correctness
+    //                                     //    (kernel handles clock, overruns, blocking semantics).
+    //                                     //    timerfd_settime/timerfd_gettime must also be in
+    //                                     //    interception set (dispatch to hostFD)
+    //       fdKindSignalfd                // 12: signalfd()/signalfd4(); read returns signalfd_siginfo;
+    //                                     //    supervisor must filter pending signals by mask and
+    //                                     //    synthesize siginfo on read()
     //       fdKindMemfd                   // 13: memfd_create(); anonymous file backed by real memfd hostFD
     //       fdKindNamespace               // 14: open(/proc/PID/ns/<type>); stores one of the concrete
     //                                     //     namespace types (*MountNamespace, *NetworkNamespace,
@@ -2977,31 +3008,6 @@ type Process struct {
     //       hostFD = fds.Get(VirtualFD(args[0]))  // translate VirtualFD → host fd
     //   }
     // NEVER call fds.Get(VirtualFD(-100)) — -100 is not in the fd table and returns "not found".
-    // Virtual supplementary groups (for getgroups/setgroups):
-    // virtualGroups must be in sharedCreds (NOT directly on Process) — Linux supplementary
-    // groups are part of struct cred and shared via CLONE_THREAD. setgroups() from one thread
-    // must update all threads in the group atomically (same as UID/GID via SIGSETXID).
-    // The sharedCreds struct already handles CLONE_THREAD sharing — add virtualGroups there.
-    // **Full sharedCreds field definition** (all fields required for correct implementation):
-    //   type sharedCreds struct {
-    //       virtualRUID    uint32         // real UID (set by setuid/setresuid; read by getuid)
-    //       virtualEUID    uint32         // effective UID (set by setuid/setresuid; read by geteuid)
-    //       virtualSUID    uint32         // saved set-user-ID (setresuid target)
-    //       virtualRGID    uint32         // real GID
-    //       virtualEGID    uint32         // effective GID
-    //       virtualSGID    uint32         // saved set-group-ID
-    //       virtualFsUID   uint32         // filesystem UID (setfsuid; usually == eUID)
-    //                                     // **REQUIRED: initialize to virtualEUID at process
-    //                                     // creation** (Linux: fsuid starts equal to euid).
-    //                                     // Do NOT rely on Go's zero-initialization —
-    //                                     // zero would mean fsuid=0 (root) even for
-    //                                     // --user 1000:1000, breaking VFS permission checks
-    //                                     // and making setfsuid() return 0 as "previous value."
-    //       virtualFsGID   uint32         // filesystem GID (setfsgid; usually == eGID)
-    //                                     // **REQUIRED: initialize to virtualEGID at process creation.**
-    //       virtualGroups  []uint32       // supplementary groups (setgroups)
-    //       mu             sync.RWMutex   // protects all fields above
-    //   }
     // Virtual filesystem state — SHARED across CLONE_FS threads.
     // All POSIX threads (created with CLONE_FS, which pthread_create always passes) share
     // filesystem state: chdir() from any thread affects ALL threads in the group.
@@ -3288,6 +3294,7 @@ type Process struct {
     // **CRITICAL: RLIMIT_NPROC (=6) MUST be excluded from injection** — it is a per-host-UID
     // limit, not per-process; injecting it would affect all processes sharing the host UID.
     // Check: if entry.resource == RLIMIT_NPROC { skip prlimit64 injection; virtual tracking only }
+    // See §CLI/library UX conventions — --ulimit flag for the full isolation rationale.
     // Protected by Process.mu. See "setrlimit injection" for the RIP-rewind protocol.
     // rlimitEntry type:
     //   type rlimitEntry struct {
@@ -3443,12 +3450,13 @@ const (
 All of the following are intercepted via PTRACE_SYSEMU and handled in our virtual process model.
 None of them result in real kernel namespace creation, since that would require CAP_SYS_ADMIN.
 
-- **PID namespace** (`CLONE_NEWPID`): Virtual PID mapping per namespace level. `getpid()`,
-  `getppid()`, `kill()`, `waitpid()`, `/proc/PID/` all use virtual PIDs.
+- **PID namespace** (`CLONE_NEWPID`): See §Virtual Process Model for the PIDNamespace struct,
+  modes, and PID overflow semantics. Syscalls using virtual PIDs: `getpid()`, `getppid()`,
+  `kill()`, `waitpid()`, `/proc/PID/`.
 
-- **Mount namespace** (`CLONE_NEWNS`): Per-namespace virtual mount table. When a process calls
-  `mount()` or `umount()`, the change applies to its virtual mount namespace only. Other processes
-  in different mount namespaces see different mount tables.
+- **Mount namespace** (`CLONE_NEWNS`): Per-namespace virtual mount table; `mount()`/`umount()`
+  affect the caller's namespace only. See §Virtual Process Model for the Mount and
+  MountNamespace structs.
 
 - **Network namespace** (`CLONE_NEWNET`): Per-namespace virtual network interface table, routing
   table, and socket namespace. `socket()`, `bind()`, `connect()` etc. consult the process's
@@ -3456,6 +3464,8 @@ None of them result in real kernel namespace creation, since that would require 
 
 - **UTS namespace** (`CLONE_NEWUTS`): Per-namespace virtual hostname and domainname. `gethostname()`,
   `sethostname()`, `getdomainname()`, `setdomainname()` all operate on the virtual UTS state.
+  See §The Simulation Abstraction — UTSNamespace for clone semantics, the delegation/ownership
+  model (empty string = delegate to parent), and the `VirtualNSInode` field.
 
 - **IPC namespace** (`CLONE_NEWIPC`): Virtual System V IPC (semaphores, message queues, shared
   memory) and POSIX IPC. Most workloads use these lightly; virtualization is straightforward.
@@ -3869,7 +3879,9 @@ The overlay provides the `--root` semantic: a guest can write anywhere it wants,
 in the upper layer. The lower layers (real host filesystem, or additional `--overlay` paths) are
 never modified. The upper layer is simulacra's own in-memory storage (`--in-memory`), a host
 directory (`--overlay /path`), or the passthrough root when neither is specified (writes go
-directly to the real filesystem). No kernel overlayfs is used — overlay semantics are implemented
+directly to the real filesystem). See §fakeroot and Permission Virtualization — The Residual for
+the Residual writability rules per layer, `residual=` flag semantics, whole-record replacement,
+and copy-up on metadata write. No kernel overlayfs is used — overlay semantics are implemented
 entirely in userspace via the Residual and virtual mount table.
 
 **Guest-issued overlay mounts (runc/containerd container setup):**
@@ -4036,6 +4048,8 @@ check would INCORRECTLY succeed for buffers of 24-31 bytes when the first entry 
 causing truncated output. Must compute the actual entry size dynamically from the first pending name.
 The supervisor must validate guest buffer count before beginning the
 copy-out phase, and NOT advance the cursor position if EINVAL is returned.
+See §Interception Set — getdents64/getdents for the `getdents` (syscall 78) variant with its
+different `linux_dirent` struct layout and `d_type` placement.
 
 This merge must be done as a whole before returning to the guest. Returning partial results
 across multiple `getdents64()` calls (the kernel buffer-pagination path) requires saving the
@@ -6097,8 +6111,8 @@ autoloading. Note: `overlay` is NOT a valid Linux network link type — `ip link
 is not a valid command. Do NOT add netlink handling for an `overlay` link type; only `vxlan`
 needs to be handled. The overlay FILESYSTEM module (`fs-overlay`) is loaded by `mount -t overlay`
 (different subsystem entirely). In simulacra, this NETLINK_ROUTE request arrives at
-our netlink server. We check our module registry, find `vxlan` is implemented, and create a
-virtual vxlan interface. No host module loading occurs; the operation succeeds for an entirely
+our netlink server (see §Networking — Netlink server). We check our module registry, find
+`vxlan` is implemented, and create a virtual vxlan interface. No host module loading occurs; the operation succeeds for an entirely
 different reason than on a real kernel, but the outcome is identical.
 
 ---
@@ -6912,19 +6926,18 @@ bypassing the overlay requires an `// ISOLATION:` comment explaining the justifi
 
 ### Progressive enhancement security model
 
-simulacra's isolation strength scales with available kernel primitives. Some dimensions are
-always supervisor-enforced; others can be promoted to kernel-enforced by adjusting the
-deployment configuration. See [SECURITY.md](SECURITY.md) for the deployment matrix, recommended
-`docker run` invocations, and the no-`--privileged` axiom.
+See §Core Architecture — Progressive enhancement for the design principle. Applied to security:
+some isolation dimensions are always supervisor-enforced; others can be promoted to
+kernel-enforced by adjusting the deployment configuration. See [SECURITY.md](SECURITY.md) for
+the deployment matrix, recommended `docker run` invocations, and the no-`--privileged` axiom.
 
-**Note on the simulacra seccomp profile (Phase 2):** Docker's default seccomp profile returns
-ERRNO for `mount`, `unshare`, `sethostname`, and `setdomainname` before `SECCOMP_RET_USER_NOTIF`
-fires. In Phase 2, this disables VFS virtualization, mount namespace support, and UTS
-virtualization in the USER_NOTIF path, forcing hybrid fallback to PTRACE_SYSEMU for those
-syscalls. The simulacra seccomp profile (`simulacra operator seccomp-profile`) replaces these
-ERRNO rules with USER_NOTIF, fully enabling Phase 2 without degraded features or hybrid mode.
-This also improves performance: USER_NOTIF for those syscalls instead of PTRACE_SYSEMU means
-one context switch instead of two for every `mount`, `unshare`, and hostname change.
+**Note on the simulacra seccomp profile (Phase 2):** Docker's default ERRNO ordering for
+`mount`, `unshare`, `sethostname`, and `setdomainname` blocks them before USER_NOTIF fires (see
+§Constraints: Vanilla docker run for the full analysis). This forces hybrid PTRACE_SYSEMU
+fallback for those syscalls in Phase 2. The simulacra seccomp profile
+(`simulacra operator seccomp-profile`) replaces those ERRNO rules with USER_NOTIF, fully
+enabling Phase 2 without degraded features or hybrid mode — and reduces those syscalls from
+two context switches (PTRACE_SYSEMU) to one (USER_NOTIF).
 
 **Isolation gaps and their status:**
 
@@ -7170,9 +7183,9 @@ AND update `msghdr.msg_controllen` in the guest's msghdr struct (also via proces
 the msghdr address). Without these writebacks, the rewrite is lost — the kernel already filled the
 guest's original buffer and the supervisor's modified copy is discarded.
 Do NOT set `cmsg_len = 0` — that is malformed and causes CMSG_NXTHDR to stop iteration.
-Alternatively, substitute a sentinel (PID=0, UID=65534/nobody, GID=65534/nogroup) in the
-SCM_CREDENTIALS record if credential presence is required by the receiving application.
-dockerd validates clients via SO_PASSCRED — wrong PIDs/UIDs will cause auth failures.
+Alternatively, substitute a sentinel (PID=0, UID=65534/nobody, GID=65534/nogroup) if credential
+presence is required (dockerd validates clients via SO_PASSCRED — wrong PIDs/UIDs cause auth
+failures).
 **Supervisor-injected socketpairs and SO_PASSCRED:** the supervisor may create a socketpair and
 inject one end into the guest via `SECCOMP_IOCTL_NOTIF_ADDFD` (Phase 2+) or by passing it as
 a file descriptor at fork/exec. If the GUEST holds one end and the SUPERVISOR holds the other,
@@ -7463,7 +7476,8 @@ stripping the sim-<id>- prefix from the returned address bytes.
 **Security:** unmangling must ONLY strip the prefix matching THIS simulation's own ID. If the
 returned name has a `sim-<other-id>-` prefix from a different Simulation, return it as-is —
 stripping it would leak cross-Simulation information. Detect: prefix starts with `\0sim-`
-AND the 8 hex digits match `os.Getpid()` formatted as `%08x`.
+AND the decimal PID segment (between `sim-` and the next `-`) matches `os.Getpid()`
+AND the counter segment (between the second and third `-`) matches this simulation's counter.
 **`/proc/net/unix` leaks mangled names:** the real kernel's `/proc/net/unix` shows all
 abstract sockets including mangled ones, exposing the simulation ID prefix to any guest that
 reads it. `/proc/net/unix` must be virtualized to unmangle socket names before serving.
@@ -7471,37 +7485,34 @@ reads it. `/proc/net/unix` must be virtualized to unmangle socket names before s
 explicitly bound to `\0sim-<simID>-foo`, mangled to `\0sim-<simID>-sim-<simID>-foo`), strip
 only the outer `sim-<simID>-` layer, returning `\0sim-<simID>-foo` to the guest. Do NOT
 recursively unmangle (the guest intentionally named its socket with the sim- prefix).
-The Simulation ID is the supervisor's host PID formatted as **zero-padded 8-digit lowercase hex**
-(e.g. PID 6827 → `00001aab`). Zero-padding gives a fixed-width ID regardless of PID magnitude,
-making the prefix length constant: `sim-` (4) + 8 hex digits + `-` (1) = **13 bytes always**.
+The Simulation ID uses the canonical format `fmt.Sprintf("%d-%d", os.Getpid(), simCounter)` —
+decimal PID, dash, counter (e.g. `6827-0`, `6827-1`; see §CLI/library UX conventions —
+Simulation ID). The abstract socket prefix is `sim-<PID>-<counter>-` with variable length.
+Worst-case prefix: `sim-4194304-999-` = 16 bytes (max Linux PID 4,194,304 = 7 digits; 3-digit
+counter assumes ≤999 simulations per process; `sim-` = 4 bytes, two dashes = 2 bytes). Each
+additional counter digit costs 1 byte from `avail`; extreme library-mode usage (>999 simulations
+in one process) reduces the budget proportionally but remains far above practical path lengths.
 
 Abstract socket name budget (Linux limit = 108 bytes total including leading `\0`):
 - Leading `\0`: 1 byte
-- Prefix `sim-<simID>-`: 13 bytes
-- Remaining for virtual path + hash: 107 - 13 = **94 bytes** (this is the TOTAL for path+hash
-  combined — **NOT** 94 bytes available for the path alone; see below)
+- Prefix `sim-<simID>-`: variable; let `pfx = len("sim-" + simID + "-")` (e.g. 11 for `6827-0`)
+- Remaining: `avail = 107 - pfx`; worst case 91 bytes, typical 94–96 bytes
 
-If the virtual path alone exceeds 70 bytes (NOT 94 — the 94-byte total is split 70+24):
-- Truncate it to **70 bytes** (path portion)
-- Append the first 12 BYTES of SHA-256(full_virtual_path) formatted as 24 lowercase hex chars
-  (**hash portion = 24 bytes**; 70 + 24 = 94 bytes total for path+hash combined)
-- **CRITICAL off-by-24 trap:** an implementer who reads "94 bytes remaining" and truncates the
-  path to 94 bytes (then appends 24-byte hash) gets 1+13+94+24=132 bytes > 108 limit, corrupting
-  the sockaddr_un. The correct split is always path=70, hash=24, total=94.
+If the virtual path alone exceeds `avail - 24` bytes:
+- Truncate it to `avail - 24` bytes (path portion)
+- Append the first 12 BYTES of SHA-256(full_virtual_path) as 24 lowercase hex chars
+  (hash = 24 bytes; path + hash = avail bytes total)
   (Go: `fmt.Sprintf("%x", sha256sum[:12])` — 12 raw bytes → 24 hex characters)
-  (8 bytes = 64-bit birthday collision at ~4B paths; 12 bytes = 96-bit, ~2^48 birthday — safe)
+  (12 bytes = 96-bit collision resistance, ~2^48 birthday attacks — safe)
   **SHA-256 input encoding:** hash the path bytes: `sun_path[1 : addrlen-2]` (Go slice notation).
-  Rationale: `addrlen` includes `sizeof(sa_family_t)` (2 bytes) and `sun_path[0]=\0` (1 byte),
-  so path bytes are at `sun_path[1]` through `sun_path[addrlen-3]` inclusive (Go slice `[1:addrlen-2]`
-  is HALF-OPEN: last element included is index addrlen-3, NOT addrlen-2; inclusive end = addrlen-3
-  in 0-indexed terms, but Go slice `[1:addrlen-2]` correctly gives addrlen-3 bytes).
-  **Do NOT use** `sun_path[1..addrlen-sizeof(sa_family_t)-1]` (that would be `sun_path[1:addrlen-3]`
-  which excludes the last path byte — an off-by-one that causes distinct paths to hash identically
-  if they differ only in the final byte). Do NOT include the leading `\0` in the hash input.
-- Truncate virtual path to 70 bytes: 70 + 24 = 94 bytes ✓
+  `addrlen` includes `sizeof(sa_family_t)` (2 bytes) and `sun_path[0]=\0` (1 byte), so path bytes
+  are `sun_path[1]` through `sun_path[addrlen-3]` inclusive. Go slice `[1:addrlen-2]` is half-open
+  (last included index = addrlen-3). **Do NOT use** `[1:addrlen-3]` — that excludes the last path
+  byte, causing distinct paths to hash identically if they differ only in the final character.
+  Do NOT include the leading `\0` in the hash input.
 
-Final name: `\0` + prefix(13) + truncated_path(70) + hash(24) = 108 bytes exactly. Edge case
-is rare in practice (virtual abstract socket paths are usually short) but must be handled.
+Final name: `\0` + prefix(pfx) + path(avail-24) + hash(24) = 108 bytes exactly. Edge case is
+rare in practice (virtual abstract socket paths are usually short) but must be handled.
 
 **Guest attempting to bind the mangled format directly:** if a guest calls `bind(\0sim-<simID>-foo)`,
 the transform is applied again, producing `\0sim-<simID>-sim-<simID>-foo` (double-mangled).
@@ -7997,12 +8008,8 @@ real kernel. Key members (not exhaustive):
   `18 + namlen + 2 = 19 + namlen + 1 = 20 + namlen`. Both formulas produce the same result for
   all name lengths. Use either formula; just don't accidentally omit the trailing byte.
   Do NOT omit alignment.
-  **`getdents` (syscall 78) EINVAL for buffer-too-small:** same rule as `getdents64` — if the
-  guest's buffer is smaller than the DYNAMICALLY COMPUTED size of the first pending entry (NOT
-  a fixed 24-byte minimum — see the getdents64 buffer-too-small note above for why a fixed
-  minimum is wrong). Compute `needed = align_to_8(18 + namlen_of_first_pending_entry + 2)` and
-  return EINVAL if `guest_buf_size < needed`, without advancing the cursor. Without this check,
-  the supervisor might advance the cursor on EINVAL, permanently skipping directory entries.), `readlink`,
+  **`getdents` (syscall 78) EINVAL for buffer-too-small:** same rule as `getdents64` (see
+  §Virtual Filesystem — getdents64 merge algorithm). Formula: `align_to_8(18 + namlen_of_first_pending_entry + 2)`; return EINVAL if `guest_buf_size < needed`, do not advance cursor.), `readlink`,
   `unlink`, `unlinkat`, `rename`, `renameat`, `renameat2`, `mkdir`, `mkdirat`,
   `symlink`, `symlinkat`, `link`, `linkat`, `readlinkat`,
   `chmod` (syscall 90), `fchmod` (91), `chown` (92), `fchown` (93), `lchown` (94)
@@ -8133,6 +8140,8 @@ real kernel. Key members (not exhaustive):
   to a non-directory (stat() shows it's a file) → ENOTDIR. On success, update sharedFsState.virtualCwd.
 - FD management: `close`, `dup`, `dup2`, `dup3`,
   `pipe` (syscall 22), `pipe2` (syscall 293), `socketpair` (**must be in interception set**;
+  see §Virtual Process Model — Virtual file descriptor table for the virtualFDTable, fdEntry
+  struct, and fdKind definitions referenced throughout this section);
   these create fds in the guest's kernel fd table if not intercepted, bypassing the VirtualFD
   table entirely; subsequent close/dup/fcntl/read/write operations would fail to find the fd.
   Intercept: call real pipe()/pipe2()/socketpair() in the SUPERVISOR process to get host fds,
@@ -8559,10 +8568,9 @@ real kernel. Key members (not exhaustive):
   PTRACE_SYSEMU model to be active in Phase 2.
   Without this interception: hostTID leaks to `pd->tid` and subsequent `tgkill` from
   `pthread_kill` passes `hostTID` to the supervisor, which expects `virtualTID` → ESRCH.),
-  `setpgid`, `getpgid`, `setsid`, `getsid` (**required for job control** — without interception,
-  real kernel setpgid/setsid affect the SUPERVISOR's real process group/session, not the virtual
-  session table; the virtual job control model (pgid, sid fields on Process) never gets updated;
-  shells, dockerd, and systemd rely on these),
+  `setpgid`, `getpgid`, `setsid`, `getsid` (**required for job control** — see §Virtual Process
+  Model — job control for the virtual session/PGID table; without interception, real kernel calls
+  affect the SUPERVISOR's real process group/session instead of the virtual table),
   **`ioctl(TIOCSPGRP)` / `ioctl(TIOCGPGRP)` handler (tcsetpgrp/tcgetpgrp wrappers):**
   TIOCSPGRP (0x5410) sets the foreground process group of a PTY; TIOCGPGRP (0x540F) reads it.
   Both take/return a `pid_t` (virtual PGID). MUST intercept via ioctl handler. These MUST be
@@ -8716,13 +8724,11 @@ real kernel. Key members (not exhaustive):
   Find the thread group by TGID (PIDNamespace.procs[virtualTGID] → Process leader). Within
   that group, find the thread with virtualTID (iterate Process.threads or use a per-TGID TID map).
   Validate that the TID belongs to the TGID — return ESRCH if not (matches real kernel).
-  **`sig == 0` (existence check): answer entirely from the virtual table** — return 0 if the
-  virtual thread exists (including zombie threads still in the Process table), ESRCH if not.
-  Do NOT call the real kernel for sig=0; zombie threads may have exited the real kernel but
-  still exist in the virtual process table. This matches the same rule for `kill(pid, 0)`.
-  `pthread_kill(thr, 0)` (used heavily by Go runtime, libc, and JVMs as a liveness check) maps
-  to `tgkill(TGID, tid, 0)` — a thread that has exited but whose cleanup is pending must return
-  0 (alive in virtual table) not ESRCH (which the real kernel would return for the gone hostTID).
+  **`sig == 0` (existence check):** same rule as `kill(pid, 0)` — see §Virtual Process Model —
+  signal routing. Answer entirely from the virtual table; include zombie threads; do NOT call
+  the real kernel. `pthread_kill(thr, 0)` maps to `tgkill(TGID, tid, 0)` — a thread whose
+  cleanup is pending must return 0 (alive in virtual table), not ESRCH (real kernel's answer
+  for the gone hostTID).
   For sig != 0: Call `real tgkill(hostTGID, hostTID_of_virtualTID, sig)`. In Phase 1 the first guest
   process gets virtualPID=1 but hostPID=kernel-assigned; virtualTID != hostTID — always
   use the lookup table, never assume identity between virtualTID and hostTID.
@@ -9301,7 +9307,10 @@ real kernel. Key members (not exhaustive):
   guestKernelFD, register it in the VirtualFD table as fdKindReal (VirtualFD == guestKernelFD).
   Set `awaitingPassthroughExit=true` before PTRACE_SYSCALL; clear at exit stop. This maintains
   the Phase 1 VirtualFD == guestKernelFD invariant for sockets.
-  **Phase 2-4 socket() USER_NOTIF response — use NOTIF_ADDFD to assign a known fd number:**
+  **Phase 2-4 socket() USER_NOTIF response — use NOTIF_ADDFD to assign a known fd number**
+  (see §Networking — Netlink server for the architecture; see §Security Model —
+  SECCOMP_IOCTL_NOTIF_ADDFD for ordering invariants, ENOENT cleanup, and race handling;
+  below is the socket-handler-specific protocol)**:**
   `socket()` is in the interception set and hits USER_NOTIF in Phase 2. Do NOT use
   `SECCOMP_USER_NOTIF_FLAG_CONTINUE` for socket() in Phase 2-4 — FLAG_CONTINUE lets the kernel
   pick an arbitrary fd number that the supervisor cannot observe, making it impossible to register
@@ -9400,6 +9409,9 @@ real kernel. Key members (not exhaustive):
   has only 5 arguments so optlen is at R8) via a separate `process_vm_writev` call. Without this
   write-back, the guest's optlen pointer retains whatever large value the caller passed (e.g.
   256), causing it to read beyond the 11 valid bytes and mis-parse the security label.
+  **Abstract socket interception** (see §Security Model — abstract sockets for the naming
+  scheme and isolation policy; see §CLI/library UX conventions — --abstract-sockets for the
+  flag semantics; below are the handler-level implementation details):
   **`getsockname`/`getpeername` required to unmangle abstract
   socket names. `sendmsg`/`recvmsg` required for abstract socket address mangling when
   msg_name is set (SOCK_DGRAM abstract sockets, used by D-Bus). `bind()` with zero-length
@@ -10017,7 +10029,9 @@ real kernel. Key members (not exhaustive):
 - I/O multiplexing: `poll`, `ppoll`, `select`, `pselect6`, `epoll_create`/`epoll_create1`,
   `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2` — **required for event-loop
   programs (systemd, dockerd, nginx). Virtual fds (netlink, synthetic files) must be
-  serviced; the real kernel has no knowledge of them.**
+  serviced; the real kernel has no knowledge of them.** The `poll`/`ppoll`/`select`/`pselect6`
+  ABI details, sigmask handling, pselect6 wrapper-struct, and blockedSigMask invariants are
+  specified in the `poll`/`ppoll`/`select`/`pselect6` handler section further below.
   **epoll for passthrough socket fds (DEFAULT path without pidfd_getfd):** For passthrough
   sockets (guest-created via PTRACE_SYSCALL passthrough, no supervisor-side hostFD), the
   supervisor cannot add them to its paired real epoll (supervisor has no copy of that fd).
@@ -10308,7 +10322,9 @@ real kernel. Key members (not exhaustive):
   }
   ```
   Without this select, B_pid deadlocks if SIGKILL arrives while it's blocking on helperCh.
-  On PTRACE_EVENT_EXIT or guest death: B_pid signals the helper to stop (via a cancel channel). **poll/ppoll/select/pselect6 with virtual fds:** translate the
+  On PTRACE_EVENT_EXIT or guest death: B_pid signals the helper to stop (via a cancel channel).
+  **poll/ppoll/select/pselect6 with virtual fds** (using the paired-real-epoll infrastructure
+  defined in the epoll section above)**:** translate the
   virtual fd list to a mixed set of real fds + eventfds (one eventfd per virtual fd in the
   list), build a real poll/select call for the combined set, apply the same blocking mechanism,
   then translate results back to virtual fd numbers before returning to the guest.
@@ -10442,8 +10458,9 @@ real kernel. Key members (not exhaustive):
   is used by modern glibc for all wait* functions; `pidfd_*` used by dockerd, containerd.**
 - `seccomp` (syscall 317 on x86-64): **must be in the interception set** — when a guest calls
   `seccomp(SECCOMP_SET_MODE_FILTER, ...)` to install its own BPF filter, the supervisor must
-  intercept, perform BPF rewriting (ERRNO/KILL_THREAD/KILL_PROCESS/TRAP → ALLOW for intercepted
-  syscalls), and then let the real kernel install the rewritten filter.
+  intercept, rewrite, and let the real kernel install the rewritten filter. For the full BPF
+  analysis algorithm and action-rewrite priority ladder (ERRNO/KILL_PROCESS/KILL_THREAD/TRAP/TRACE
+  → ALLOW), see §Security Model — seccomp BPF rewriting. Handler-specific notes below:
   **BPF instruction count limit (BPF_MAXINSNS = 4096):** after rewriting, verify the total
   instruction count is ≤ 4096. Rewriting may EXPAND the filter (e.g., if each ERRNO rule is
   expanded with a prefix check). If the rewritten program exceeds 4096 instructions, the real
@@ -10510,37 +10527,11 @@ real kernel. Key members (not exhaustive):
   in Simulation.Processes; if so, allow (the supervisor is already tracing it, so the guest
   can't attach — return EPERM with a note that nested ptrace requires cooperative de-nesting,
   or issue 9 of Phase 6+ design). For cross-Simulation: return EPERM by default.
-  **Phase 2 shim PTRACE_TRACEME exemption:** the shim calls `ptrace(PTRACE_TRACEME)` at step 6.5,
-  AFTER the notifierFd handshake completes (step 6). By that point, the supervisor's notifier
-  event loop is ALREADY RUNNING (it started before sending "ready" at step 9). Therefore, when
-  the shim's PTRACE_TRACEME hits USER_NOTIF, the supervisor can IMMEDIATELY respond with
-  SECCOMP_USER_NOTIF_FLAG_CONTINUE — no BPF carve-out needed. The supervisor tracks the shim PID's
-  `shimBootstrapInProgress=true` flag; USER_NOTIFs for `ptrace` from that PID before PTRACE_EVENT_EXEC
-  receive FLAG_CONTINUE (passthrough). After PTRACE_EVENT_EXEC, normal `ptrace` interception applies.
-  **CRITICAL: PTRACE_SETOPTIONS timing — call at step 9.5 (the shim's plain SIGTRAP ptrace-stop).**
-  **NOT at PTRACE_TRACEME USER_NOTIF, and NOT at execve USER_NOTIF.**
-  **Correct sequence:**
-  (1) PTRACE_TRACEME USER_NOTIF (step 6.5): respond FLAG_CONTINUE. Do NOT call PTRACE_SETOPTIONS.
-      Reason: PT_PTRACED not yet set → ptrace_check_attach() → ESRCH.
-  (2) FLAG_CONTINUE causes PTRACE_TRACEME to execute → PT_PTRACED is now set on the shim.
-  (3) Shim calls execve (step 7) → execve hits USER_NOTIF. Respond FLAG_CONTINUE. Do NOT call
-      PTRACE_SETOPTIONS here. Reason: the shim is in TASK_KILLABLE state (seccomp USER_NOTIF
-      suspension), NOT in a ptrace-stop (TASK_TRACED/TASK_STOPPED). The Linux kernel's
-      ptrace_check_attach() checks task_is_stopped_or_traced() — TASK_KILLABLE fails this check
-      → PTRACE_SETOPTIONS returns ESRCH even though PT_PTRACED is set.
-  (4) execve executes → shim enters plain SIGTRAP ptrace-stop (PTRACE_O_TRACEEXEC not yet set →
-      plain SIGTRAP, not PTRACE_EVENT_EXEC). Supervisor's wait4 returns with WIFSTOPPED+SIGTRAP.
-  (5) **At this SIGTRAP ptrace-stop (step 9.5):** child is in TASK_TRACED (a real ptrace-stop).
-      ptrace_check_attach() succeeds. Call PTRACE_SETOPTIONS HERE. ALSO perform all post-exec
-      actions at this stop (AT_SYSINFO_EHDR zeroing, O_CLOEXEC fd cleanup, SUID transitions,
-      sibling cleanup) — using shimBootstrapInProgress to recognize this as the bootstrap execve.
-      The plain SIGTRAP is at the execve boundary (new binary mapped, no guest code run yet) —
-      semantically identical to PTRACE_EVENT_EXEC for post-exec action timing.
-  (6) Resume with PTRACE_CONT. Clear shimBootstrapInProgress.
-  (7) All SUBSEQUENT guest execves (invoked by the guest binary) generate PTRACE_EVENT_EXEC
-      (PTRACE_O_TRACEEXEC is now set → correct!). Handle post-exec actions there normally.
-  **Why NOT at execve USER_NOTIF:** seccomp USER_NOTIF suspension puts the thread in TASK_KILLABLE,
-  not TASK_TRACED. ptrace_check_attach() requires TASK_TRACED or TASK_STOPPED → ESRCH.
+  **Phase 2 shim PTRACE_TRACEME exemption:** respond FLAG_CONTINUE at the PTRACE_TRACEME
+  USER_NOTIF (step 6.5) and at the execve USER_NOTIF (step 7); call PTRACE_SETOPTIONS only
+  at the plain SIGTRAP ptrace-stop at step 9.5. See §The Shim — Phase 2 shim sequence for
+  the full rationale (TASK_KILLABLE vs TASK_TRACED, ptrace_check_attach). Summary: USER_NOTIF
+  suspension is TASK_KILLABLE, not TASK_TRACED; ptrace_check_attach fails on TASK_KILLABLE.
   **`shimBootstrapInProgress` lifecycle (per-Simulation shim PID tracking):**
   - Store as `shimBootstrapInProgress map[int]bool` on `Simulation` (keyed by hostPID), protected by
     `Simulation.mu`. Add: set `shimBootstrapInProgress[shimHostPID] = true` after the supervisor receives
@@ -10596,8 +10587,8 @@ real kernel. Key members (not exhaustive):
   `awaitingPassthroughExit`. The rt_sigreturn exit stop (ORIG_RAX=-1) will follow — handled
   per above (resume PTRACE_SYSCALL(0), still NOT clearing awaitingPassthroughExit). The actual
   clone/fork exit stop (ORIG_RAX==clone_syscall_number) follows and is consumed normally.
-- **`chmod`/`fchmod`/`chown`/`fchown`/`lchown`**: do NOT call through to the real kernel.
-  The supervisor may not own the file (EPERM), and for MemBackend there is no real file.
+- **`chmod`/`fchmod`/`chown`/`fchown`/`lchown`**: do NOT call through to the real kernel
+  (see §fakeroot and Permission Virtualization — The Residual for the full rationale).
   **The Residual is the sole authority for mode bits and ownership.** Write to Residual, return
   success.
 - **Unimplemented module errno**: use `ENOENT` (module file not found), not `ENOTSUP`.
@@ -12042,6 +12033,8 @@ real process namespace. These terms are used consistently throughout.
 type VirtualPID int32
 
 // CgroupMode selects the cgroup hierarchy presented to guests.
+// See §Cgroup Virtualization for detection semantics, statfs magic numbers, and user-facing
+// mode definitions. The struct fields and runtime semantics are documented here.
 type CgroupMode int
 const (
     CgroupV2      CgroupMode = iota // default; CGROUP2_SUPER_MAGIC
@@ -12126,16 +12119,13 @@ type CgroupNode struct {
     mu       sync.RWMutex
 }
 
-// Residual stores per-path virtual inode metadata for a host-backed filesystem layer.
-// DirBackend: persisted to .simulacra-residual.json in the layer's directory (any host-backed
-// layer — bind mount, overlay upper, upgrade-path tmpfs; not just overlay upper layers).
-// MemBackend: entries live in the in-memory inode table; path is empty, JSON file unused.
-// All keys are absolute paths from the virtual root (e.g. "/etc/shadow").
-// Missing entry = use real filesystem metadata (Residual is sparse).
+// Residual: per-path virtual inode metadata for host-backed layers.
+// See §fakeroot and Permission Virtualization — The Residual for the full specification.
+// DirBackend: .simulacra-residual.json in the layer directory. MemBackend: in-memory; no file.
 type Residual struct {
     path    string                    // path to .simulacra-residual.json; empty for MemBackend
     entries map[string]*ResidualRecord    // absolute path → metadata (incl. whiteout/opaque)
-    version int
+    version int                          // format version; bump on ResidualRecord schema changes
     mu      sync.RWMutex
 }
 
@@ -12842,12 +12832,10 @@ type Simulation struct {
     // Gap logging
     GapLog      *GapLogger
 
-    // Phase 2 shim bootstrap: tracks which shim PIDs are in bootstrap state (between
-    // cmd.Start() and PTRACE_EVENT_EXEC). USER_NOTIFs for ptrace/execve from these PIDs
-    // receive FLAG_CONTINUE without normal interception. Protected by Simulation.mu.
-    // shimBootstrapInProgress: the shim has started but the guest has not yet exec'd — a
-    // liminal state between worlds, neither running nor not running.
-    // (Mobil Avenue — the Train Station between the Matrix and the machine world, Matrix Revolutions.)
+    // Phase 2 shim bootstrap: hostPID → true if shim is in bootstrap window (cmd.Start()
+    // through step 9.5 SIGTRAP). See §Interception Set — ptrace shimBootstrapInProgress
+    // handling for lifecycle, set/clear timing, and stale-flag failure mode.
+    // (Mobil Avenue — the Train Station between worlds. Matrix Revolutions.)
     shimBootstrapInProgress map[int]bool  // hostPID → true if shim is in bootstrap window
 
     // Simulation-wide mount ID counter. Linux stx_mount_id is globally unique; IDs must not
@@ -13205,7 +13193,8 @@ at the `--time-mode` flag definition (absolute → paused default; duration → 
 **Lifecycle:** The supervisor process runs until the initial guest process (virtual PID 1)
 exits. When virtual PID 1 exits, the supervisor sends SIGKILL to all remaining guest processes
 in all namespaces (matching Linux behavior: init death collapses the process tree), waits for
-them to exit, then propagates virtual PID 1's exit status:
+them to exit, then propagates virtual PID 1's exit status (see §CLI/library UX conventions —
+exit code table for the full mapping including supervisor-reserved codes 1, 2, 125–127):
 ```go
 if wstatus.Exited() {
     os.Exit(wstatus.ExitStatus())
@@ -13822,18 +13811,6 @@ underdocumented behaviors when implementing Phase 7.
 `go generate` target for external doc generation. Each phase's implementation includes the
 godoc and CLI Long descriptions for the new symbols it introduces. There is no "documentation
 phase" — docs are part of the definition of "done" for each implementation item.
-
-### Supervisor liveness and deadlock
-
-The dangerous deadlock is goroutine B_pid stalling (not goroutine A, which just calls wait4
-in a loop). A stalled B_pid fills its buffered dispatchCh, then A blocks on send, freezing
-all other guests. The watchdog must track per-B_pid heartbeats: each B_pid updates its own
-`atomic.Int64` timestamp after each event handled. The watchdog fires if any active B_pid
-has pending events (channel non-empty) but hasn't processed one in 1 second. If any deadline
-is missed, the watchdog calls `syscall.Exit(2)` (NOT `os.Exit`). This kills all guests via PTRACE_O_EXITKILL.
-Note: `syscall.Exit` (not `os.Exit`) is required for deadlock recovery — `os.Exit` runs cleanup
-handlers and registered hooks which may themselves deadlock. `syscall.Exit` directly invokes
-`exit_group(2)`, terminating all goroutines unconditionally from any state including deadlocked.
 
 ### Plugin startup failure
 
