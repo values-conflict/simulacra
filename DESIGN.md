@@ -11519,6 +11519,32 @@ which means the start of `main()` or `TestMain()`.
 `MaybeRunFunc` is a net-add safety net. Forgetting it is not catastrophic; the happy path never
 reaches it.
 
+### Performance benchmarking
+
+The ptrace round-trip overhead (~10-50µs per intercepted syscall) has not been formally
+quantified for real workloads. Before any production deployment, benchmark:
+- dockerd startup time under simulacra vs native
+- Container start latency under simulacra vs native
+- Throughput for file-I/O-heavy workloads
+- The Anomaly test performance at each nesting level
+
+The seccomp-unotify fast path (Phase 2, using `SECCOMP_RET_USER_NOTIF`) is expected to significantly reduce overhead
+for passthrough syscalls, but this should be measured rather than assumed.
+
+### Snapshot testing for VFS
+
+VFS behavior (what files appear where, what stat() returns for various paths) is amenable to
+snapshot testing: record the expected output once, compare on every subsequent test run. This
+catches regressions in path resolution, synthetic file content, and metadata faking.
+
+### End-to-end smoke testing
+
+Run Moby's upstream integration test suite inside simulacra to verify correctness of the
+full simulation surface under realistic workloads. If the systemd project has an integration
+test suite, run that as well. These would serve as aspirational correctness bars rather than
+CI gates (runtime is too long for per-commit runs), but catching regressions before release
+is valuable.
+
 ---
 
 ## OCI Runtime Interface
@@ -13630,18 +13656,6 @@ Not planned, but the in-memory `Container` state structure is designed to be ser
 future `simulacra checkpoint` subcommand could serialize the entire virtual kernel state to disk,
 enabling `simulacra restore`. This is analogous to CRIU but for our virtual kernel state only.
 
-### Performance benchmarking
-
-The ptrace round-trip overhead (~10-50µs per intercepted syscall) has not been formally
-quantified for real workloads. Before any production deployment, benchmark:
-- dockerd startup time under simulacra vs native
-- Container start latency under simulacra vs native
-- Throughput for file-I/O-heavy workloads
-- The Anomaly test performance at each nesting level
-
-The seccomp-unotify fast path (Phase 2, using `SECCOMP_RET_USER_NOTIF`) is expected to significantly reduce overhead
-for passthrough syscalls, but this should be measured rather than assumed.
-
 ### D-Bus
 
 D-Bus (the IPC mechanism used by systemd, NetworkManager, and many system services) runs as
@@ -13894,12 +13908,6 @@ If the crashed plugin had active VFS mounts, mark those mount table entries as D
 guest access to paths under those mounts returns ENODEV (the device was removed). This is
 logged at WARN so the operator knows which paths are affected.
 
-### Snapshot testing for VFS
-
-VFS behavior (what files appear where, what stat() returns for various paths) is amenable to
-snapshot testing: record the expected output once, compare on every subsequent test run. This
-catches regressions in path resolution, synthetic file content, and metadata faking.
-
 ### FUSE host-view of VFS (two distinct use cases)
 
 **Use case A — Static VFS view (`simulacra fuse`):**
@@ -13986,14 +13994,6 @@ This differs intentionally from kernel overlayfs (which always whiteouts in the 
 regardless of lower-layer mutability). Simulacra controls all layers and can implement
 smarter cross-layer semantics — but the invariants across partially-writable stacks are
 complex and require a careful design pass before implementation.
-
-### End-to-end smoke testing
-
-Run Moby's upstream integration test suite inside simulacra to verify correctness of the
-full simulation surface under realistic workloads. If the systemd project has an integration
-test suite, run that as well. These would serve as aspirational correctness bars rather than
-CI gates (runtime is too long for per-commit runs), but catching regressions before release
-is valuable.
 
 ### mount.simulacra for fstab mounting
 
