@@ -229,10 +229,14 @@ requires CAP_NET_RAW to already be in BOTH inheritable AND permitted sets. With 
 and no file caps, the permitted set is empty — caps cannot be moved from bounding to permitted
 without CAP_SETPCAP in the effective set (which is also empty). `--cap-add NET_RAW` adds to
 bounding only. So option (b) is infeasible without additional setup (e.g., SUID file cap or
-Docker --cap-add with special cap-set manipulation). The practical prerequisite for Phase 5:
-run as UID 0 inside the container (`--user 0:0`), OR accept EPERM from AF_PACKET and fall back
-to TUN/TAP (if CAP_NET_ADMIN is available) or virtual-only networking. Document Phase 5
-prerequisites clearly in user-facing documentation.
+Docker --cap-add with special cap-set manipulation). The practical prerequisite for Phase 5: link endpoint selection follows a three-tier fallback.
+(1) `AF_PACKET` (`pkg/net/link/afpacket`): requires `CAP_NET_RAW` in the effective set; requires
+UID 0 or file caps since the effective set is empty for non-root without ambient cap setup.
+(2) TUN/TAP: requires `CAP_NET_ADMIN`; NOT in Docker's default capability set — must be added
+explicitly. (3) Socket-proxy (`pkg/net/link/proxy`): no caps required; any process can create
+TCP/UDP sockets; provides external TCP/UDP connectivity with no special privileges. ICMP and
+guest raw socket traffic has no external reach in tier 3. Tier 3 covers the common case
+(HTTP/HTTPS workloads) with zero additional capabilities.
 
 Not present: `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, `CAP_NET_ADMIN`, `CAP_BPF`.
 
@@ -6367,6 +6371,28 @@ the loopback of outgoing frames — `PACKET_IGNORE_OUTGOING` is the correct fix 
 
 Writing our own TCP/IP stack would be months of work for a correctness-critical component. The
 tradeoff is clear.
+
+### Socket-proxy link endpoint
+
+A capability-free link endpoint for external TCP/UDP connectivity when neither `CAP_NET_RAW`
+(AF_PACKET) nor `CAP_NET_ADMIN` (TUN/TAP) is available — for example, the Standard deployment
+form (`--user 1000:1000`), where the effective capability set is empty.
+
+Instead of forwarding raw Ethernet frames (AF_PACKET) or IP packets (TUN/TAP), the socket-proxy
+backend intercepts TCP connections and UDP datagrams that gVisor's stack has fully assembled and
+forwards them via plain `socket(AF_INET/AF_INET6, SOCK_STREAM/SOCK_DGRAM, ...)` calls on the
+host. No capabilities are required — any process can create TCP/UDP sockets.
+
+**Coverage:** TCP and UDP reach the real network. ICMP and guest raw socket traffic is handled
+by the virtual stack with no external reach.
+
+**Implementation:** `pkg/net/link/proxy`, implementing the `PacketLink` interface (see
+`pkg/net/link/`). Selected automatically at startup when AF_PACKET and TUN/TAP both fail.
+
+Link endpoint selection order at startup:
+1. `pkg/net/link/afpacket` — `AF_PACKET` raw socket on `eth0`; requires `CAP_NET_RAW` in effective set
+2. TUN/TAP — requires `CAP_NET_ADMIN`; not in Docker's default capability set
+3. `pkg/net/link/proxy` — socket-proxy; no caps required; TCP/UDP only
 
 ### Netlink server
 
