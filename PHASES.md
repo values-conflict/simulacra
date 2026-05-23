@@ -13,16 +13,11 @@ See [DESIGN.md](DESIGN.md) for the architecture and design rationale. See
 ---
 
 
-### Phase 0: Skeleton
+### ~~Phase 0: Skeleton~~
 
-Deliverables: project skeleton, no implementation.
-
-- `go mod init github.com/values-conflict/simulacra` — Go version floor: see §Foundational Constraints
-- Binary structure: `main.go` shimFlag check and `shimMain()` branch — see §The Shim
-- `Simulation` struct sketch with enough fields to not foreclose daemon mode — see §The Simulation Abstraction
-- Package skeleton (no implementation): `pkg/runtime`, `pkg/simulation`, `pkg/vfs`, `pkg/vfs/inode`, `pkg/vfs/upper`, `pkg/proc`, `pkg/pid`, `pkg/net`, `pkg/net/netlink`, `pkg/net/filter`, `pkg/net/link` (+ build-tag backends), `pkg/cgroup`, `pkg/ptrace`, `pkg/loader`, `pkg/trap`, `pkg/trap/posix`, `pkg/module`, `pkg/kernel`, `pkg/seccomp`, `pkg/time`, `pkg/plugin`, `pkg/gap`
-- CI pipeline wired: fmt/vet/lint/test/licenses/vuln steps — see §CI/CD; vuln informational only until Phase 2
-- Coverage reporting and `posix_trap` CI job wired from day one — see §Testing Strategy
+`main.go` shimFlag guard + `shimMain` stub; `Simulation` struct sketch; 24 package stubs
+with build-tag backends (`linux`/`!linux`/`posix_trap`). GitHub Actions CI with `go tool`
+deps, coverage, and `posix-trap` job. See §CI/CD §Platform in DESIGN.md.
 
 ---
 
