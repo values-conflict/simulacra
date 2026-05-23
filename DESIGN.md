@@ -252,21 +252,36 @@ This does not require `CAP_SYS_PTRACE`.
 
 **License: Apache 2.0.** The project is licensed under the Apache License, Version 2.0.
 All dependencies must be compatible with Apache 2.0. License compliance is checked in CI
-using `github.com/google/go-licenses` (pure Go, managed as a `go tool` dependency):
+using `github.com/google/go-licenses` (managed as a `go tool` dep in `.go-tools/`):
 ```sh
 # In CI (fails if any dependency has an incompatible or unknown license)
-go tool go-licenses check ./...
+go -C .go-tools tool go-licenses check ../...
 # Generate license report for distribution
-go tool go-licenses report ./... > LICENSES.txt
+go -C .go-tools tool go-licenses report ../... > licenses.csv
 ```
-Add `go-licenses check` to the Phase 0 CI pipeline as step 2 (after `fmt`, before `test`) — it is cheap and should fail fast. The Phase 0 CI spec places it as the final step for readability but license checking SHOULD run early to avoid wasting compute on test runs that will fail on license violations.
-Run `go-licenses report` as a `go generate` target to keep `LICENSES.txt` current.
+Run `go-licenses report` as a `go generate` target (`main.go`) to keep `licenses.csv` current.
 If a dependency has an unknown or restricted license, it must be replaced before merging.
 
 **Go version: 1.25 minimum.** Declare `go 1.25` in `go.mod`. The floor is driven by
 `os.Root` write methods (Symlink, Link, Rename, Chmod, Chown, Lchown, Chtimes, MkdirAll,
 RemoveAll, Readlink), which require Go 1.25. `os.Root` (type only) requires 1.24; `log/slog`
 requires 1.21. Use 1.25 as the single floor to get the complete DirBackend API.
+
+**Go version support matrix.** CI tests on three versions via `actions/setup-go` aliases:
+- `stable` — current Go release (always tested)
+- `oldstable` — previous Go release (always tested)
+- `go.mod` — the floor version declared in `go.mod` (tested when it differs from `oldstable`;
+  coincides with `oldstable` today but diverges whenever the floor is bumped)
+
+The floor is only raised when a required feature demands it. `GOTOOLCHAIN: local` is set
+on all matrix jobs to prevent Go from silently upgrading past the tested version. Lint
+and static analysis run on `stable` only; vet and tests run on all three matrix entries.
+
+**Dependency versioning policy.** Library deps: use the minimum version that satisfies
+correctness and avoids known vulnerabilities — do not bump gratuitously. Tool deps (in
+`.go-tools/`): use `@latest` on initial add; bump aggressively when `govulncheck` reports
+fixable issues, as long as the tool still works. Because tool deps are isolated in
+`.go-tools/`, their version choices never constrain library consumers.
 
 **No CGo.** The entire implementation must be pure Go. CGo complicates cross-compilation,
 increases binary size, introduces C toolchain dependencies, and makes the build environment
@@ -2761,6 +2776,48 @@ sent before the exec, so the shim has the bytes ready immediately. See Plugin Sy
 
 The socketpair (not stdin/stdout) is required because `SCM_RIGHTS` (kernel-level file descriptor
 passing between processes) requires a Unix domain socket. Pipes do not support it.
+
+### Embedding and test integration (Phase 2+)
+
+When Phase 2 activates seccomp-unotify, the supervisor re-execs `os.Executable()` with
+`--there-is-no-spoon`. In the standalone simulacra binary this is handled by `main()`.
+In embedding contexts (a binary importing `pkg/runtime`) or in Tier 2 test binaries that
+call `runtime.Run()`, the host binary must also handle this flag.
+
+**`runtime.MaybeShim()`** serves dual purpose: if `os.Args[1] == shimFlag` it runs the shim
+setup and never returns; otherwise it records that this binary is shim-capable. The runtime
+consults this at simulation start:
+- Shim registered → Phase 2 fast path (seccomp-unotify)
+- Shim not registered → Phase 1 ptrace fallback, logged at `info` level; not an error
+
+Calling `MaybeShim()` is the opt-in. Omitting it silently falls back to Phase 1 -- acceptable
+for test binaries or embedders that do not need maximum performance.
+
+Embedders place it at the top of `main()`, before any CLI framework init. Tier 2 test files
+that call `runtime.Run()` should use a `TestMain`:
+
+```go
+func TestMain(m *testing.M) {
+    runtime.MaybeShim() // registers shim capability; handles --there-is-no-spoon if present
+    os.Exit(m.Run())
+}
+```
+
+Test binaries without `TestMain` still work -- they get the ptrace fallback automatically.
+
+**Implicit fallback logging:** when the runtime selects Phase 1 because shim was not
+registered, it logs once at `info` level suggesting `MaybeShim()`. This is not a warning --
+the fallback is intentionally supported and fully correct, just slower.
+
+**Explicit ptrace opt-in:** `WithPtraceBackend()` (a `SimulationOption`) forces Phase 1 for
+the simulation regardless of shim registration. Useful for debugging (every syscall stop is
+visible and inspectable), benchmarking Phase 1 vs Phase 2, regression-testing the ptrace
+path, or running on platforms that have ptrace but not seccomp-unotify (WSL1, LX zones,
+certain containerised CI environments). When `WithPtraceBackend()` is set, the info-level
+fallback log is suppressed -- the choice was explicit.
+
+**Phase 2 `main.go` refactor:** the inline shimFlag check in `main.go` becomes a single
+`runtime.MaybeShim()` call, moving the logic into the library where embedders share it.
 
 ---
 
@@ -11237,9 +11294,24 @@ See Side Quests / Future Work — Android and GPU support.
 
 ### Platform
 
-**TBD — to be decided before Phase 0 is considered complete.** The choice (GitHub Actions,
-GitLab CI, etc.) belongs here as an architectural decision, not assumed from context.
-Record the decision and the rationale when made.
+**GitHub Actions.** Chosen at Phase 0 because:
+- The module path is `github.com/values-conflict/simulacra` — native integration, no
+  extra explicit infrastructure management.
+- `ubuntu-latest` runners provide a real Linux kernel with `PTRACE_SYSEMU` and
+  `seccomp-unotify`, which are required for meaningful testing from Phase 1 onward.
+- A future runner matrix testing different Docker confinement levels (default Moby seccomp
+  profile, unconfined, `simulacra operator seccomp-profile`) is more valuable than an OS
+  version matrix for this project, since the goal is emulation fidelity, not
+  cross-distro portability. Reconsider when Phase 2 has observable behaviour.
+
+Workflow: `.github/workflows/ci.yml`. Two jobs:
+- `lint` (stable only): fmt → tidy → staticcheck → licenses → vuln (informational)
+- `test` (matrix: `go.mod`, `oldstable`, `stable`): vet → test → test (posix_trap,
+  merged into same coverage profile) → coverage artifacts (stable only)
+
+Tool dependencies (`staticcheck`, `go-licenses`, `govulncheck`) live in `.go-tools/`
+(a separate sub-module) so their transitive deps never appear in the library's module
+graph. Invoked via `go -C .go-tools tool X ../...`. See §Tool dependencies.
 
 ### Philosophy
 
@@ -11267,16 +11339,31 @@ it speculatively before that point.
 4. `test` — slowest; no point waiting for it if lint fails
 
 **LLM guidance:** before marking any task complete, run each CI step locally (read the
-yaml for the exact commands). Do not open PRs or declare implementation done without all
-steps passing.
+yaml for the exact commands). Exception: `git diff --exit-code` steps should be run as
+`git diff` locally — `--exit-code` is only meaningful in CI where a non-zero exit fails
+the step. Do not open PRs or declare implementation done without all steps passing.
 
 ### Tool dependencies
 
-Linters and code-generation tools are managed as `go tool` dependencies in `go.mod`
-(Go 1.24+), pinned to specific versions with hashes in `go.sum`. This gives the same
-supply chain guarantees as regular Go dependencies with no additional toolchain required.
-Add a tool: `go get -tool golang.org/x/tools/cmd/staticcheck@latest`.
-Run a tool: `go tool staticcheck ./...`.
+Linters and code-generation tools live in `.go-tools/` — a Go sub-module separate from
+the library. This isolates tool transitive deps (old `go-git`, `opencensus`, etc.) from
+the library's module graph. Downstream library consumers never see them.
+
+`.go-tools/go.work` includes both the tools module (`.`) and the root module (`..`),
+enabling cross-module invocation without changing directory:
+```sh
+go -C .go-tools tool staticcheck ../...   # analyze root module packages
+go -C .go-tools mod tidy                  # tidy the tools module
+go -C .go-tools work sync                 # sync the workspace checksum file
+```
+
+To add a tool: `go -C .go-tools get -tool honnef.co/go/tools/cmd/staticcheck@latest`
+
+**Versioning policy for tool deps:** use `@latest` when adding. Bump tool versions
+themselves (not just transitive deps) whenever a new release is available and the bump
+does not cause workflow breakage or loss of fidelity in the tool's output. Also
+proactively bump transitive deps to the minimum version that fixes any `govulncheck`
+findings. All bumps are best-effort — not a blocker.
 
 No external task runners (Make, just, Task) are used. The CI yaml is plain shell.
 
