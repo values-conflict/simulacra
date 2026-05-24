@@ -90,6 +90,29 @@ jobs:
         # this exercises load-bearing platform code that can vary by Go version.
         run: go test -tags posix_trap -coverpkg=./... -race -count=1 ./... -args -test.gocoverdir="$GOCOVERDIR"
 
+      # Both smoke steps below are intentionally minimal: they test the simplest
+      # observable correctness property (virtual PID == 1) so they run fast and
+      # have no external dependencies. As more features land, add trivial new
+      # assertions to whichever step is the right home -- keep them one-liners
+      # that are obviously correct and obviously catch a real regression.
+      - name: simulacra run
+        # Built with -cover so the binary contributes to the coverage merge.
+        # Only runs on stable to avoid redundant binary builds across the matrix.
+        run: |
+          go build -cover -covermode=atomic -o simulacra .
+          pid="$(./simulacra run sh -c 'echo $$' 2>/dev/null)"
+          [ "$pid" = 1 ]
+        if: matrix.go == 'stable'
+
+      - name: simulacra-ptrace-run
+        # Regression guard: supervisor library must work without Bootstrap().
+        # Built with -cover so coverage merges with the rest of the stable run.
+        run: |
+          go build -cover -covermode=atomic -o simulacra-ptrace-run ./contrib/simulacra-ptrace-run/
+          pid="$(./simulacra-ptrace-run sh -c 'echo $$' 2>/dev/null)"
+          [ "$pid" = 1 ]
+        if: matrix.go == 'stable'
+
       - name: go tool covdata percent
         run: go tool covdata percent -i "$GOCOVERDIR"
         if: matrix.go != 'stable'

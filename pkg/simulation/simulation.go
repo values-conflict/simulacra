@@ -1,25 +1,19 @@
-// Package simulation defines the Simulation type and the virtual kernel state it
-// manages: PID namespaces, mount namespaces, network, cgroups, and time.
-// All goroutines servicing guest syscalls hold a *Simulation.
+// Package simulation defines the Simulation type and the virtual kernel state it manages: PID namespaces, mount namespaces, network, cgroups, and time.  All goroutines servicing guest syscalls hold a *Simulation.
 package simulation
 
 import (
 	"context"
-	"syscall"
+	"sync"
+	"sync/atomic"
 )
 
-// VirtualPID is a PID as seen by processes inside a virtual PID namespace.
-// The same real process has a different VirtualPID in each ancestor namespace.
-// Typed as int32 to match Linux pid_t.
+// VirtualPID is a PID as seen by processes inside a virtual PID namespace. The same real process has a different VirtualPID in each ancestor namespace.  Typed as int32 to match Linux pid_t.
 type VirtualPID int32
 
-// VirtualFD is a file descriptor number as seen by a guest process.
-// Distinct from the real host fd number.
+// VirtualFD is a file descriptor number as seen by a guest process.  Distinct from the real host fd number.
 type VirtualFD int
 
-// KernelVersion represents a Linux kernel version for virtual kernel feature gating.
-// Used exclusively for the virtual kernel presented to guests -- not for host
-// capability detection.
+// KernelVersion represents a Linux kernel version for virtual kernel feature gating.  Used exclusively for the virtual kernel presented to guests -- not for host capability detection.
 type KernelVersion struct{ Major, Minor, Patch int }
 
 // AtLeast reports whether v is at least o.
@@ -46,9 +40,7 @@ const (
 	CgroupV1
 	// CgroupHybrid presents cgroupv1 controllers with a cgroupv2 unified subtree.
 	CgroupHybrid
-	// CgroupVirtual is an internal runtime fallback when the supervisor cannot write
-	// host cgroup.subtree_control (EPERM). Not user-selectable via WithCgroupMode;
-	// NewSimulation returns an error if a caller supplies it.
+	// CgroupVirtual is an internal runtime fallback when the supervisor cannot write host cgroup.subtree_control (EPERM).  Not user-selectable; [NewSimulation] returns an error if [Config.CgroupMode] is [CgroupVirtual].
 	CgroupVirtual
 )
 
@@ -86,22 +78,36 @@ const (
 type UnknownSyscallPolicy int
 
 const (
-	// UnknownSyscallEnosysLog logs the syscall and returns ENOSYS (default).
-	UnknownSyscallEnosysLog UnknownSyscallPolicy = iota
-	// UnknownSyscallPassthroughLog logs and passes through to the real kernel.
-	UnknownSyscallPassthroughLog
+	// UnknownSyscallPassthroughLog logs and passes through to the real kernel (default).
+	UnknownSyscallPassthroughLog UnknownSyscallPolicy = iota
+	// UnknownSyscallEnosysLog logs the syscall and returns ENOSYS.
+	UnknownSyscallEnosysLog
 	// UnknownSyscallEnosys returns ENOSYS without logging.
 	UnknownSyscallEnosys
 	// UnknownSyscallPassthrough passes through silently.
 	UnknownSyscallPassthrough
 )
 
+// MemAccessBackend selects how the supervisor reads/writes guest process memory (register values are always set via PTRACE_SETREGS -- this only governs bulk data transfer).
+type MemAccessBackend int
+
+const (
+	// MemAccessAuto probes once, lazily, whether process_vm_readv/writev actually work on this host and uses them if so; falls back to /proc/PID/mem otherwise (default).  The fallback decision is logged once at info level; see [MemAccessProcfs] for the explicit, silent equivalent.
+	MemAccessAuto MemAccessBackend = iota
+	// MemAccessProcessVM forces process_vm_readv/writev.  NewSimulation does not validate host support for this (that would require a live syscall probe at construction time); an unsupported host surfaces failures at first use instead of at startup.
+	MemAccessProcessVM
+	// MemAccessProcfs forces the /proc/PID/mem fallback, bypassing process_vm_readv/writev entirely regardless of host support.  Useful for regression-testing the fallback path on a host where the fast path also works.  Unlike the automatic fallback under [MemAccessAuto], this explicit choice is not logged.
+	MemAccessProcfs
+)
+
 // ResidualMode controls per-mount Residual inode metadata tracking.
 type ResidualMode int
 
 const (
-	// ResidualModeOn enables Residual tracking, following mount writability (default).
-	ResidualModeOn ResidualMode = iota
+	// ResidualModeDefault applies the type-appropriate default (zero value): bind mounts use ResidualModeOn; tmpfs mounts use ResidualModeOff.
+	ResidualModeDefault ResidualMode = iota
+	// ResidualModeOn enables Residual tracking, following mount writability.
+	ResidualModeOn
 	// ResidualModeOff disables Residual tracking for this mount.
 	ResidualModeOff
 	// ResidualModeRO forces a read-only Residual regardless of mount mode.
@@ -120,56 +126,36 @@ const (
 	ActionENOSYS
 )
 
-// --- stub types for namespaces and internal structures ---
-// Full implementations are distributed to sub-packages beginning in Phase 1.
-
-// PIDNamespace is the virtual PID namespace for one process group.
-type PIDNamespace struct{}
-
-// MountNamespace holds the virtual mount table for one mount namespace.
+// MountNamespace holds the virtual mount table for one mount namespace.  Full implementation in Phase 2.
 type MountNamespace struct{}
 
-// NetworkNamespace holds the virtual network state for one network namespace.
+// NetworkNamespace holds the virtual network state for one network namespace.  Full implementation in Phase 5.
 type NetworkNamespace struct{}
 
-// UTSNamespace holds the per-namespace hostname and domainname.
+// UTSNamespace holds the per-namespace hostname and domainname.  Full implementation in Phase 3.
 type UTSNamespace struct{}
 
-// IPCNamespace holds virtual SysV IPC and POSIX message queue state.
+// IPCNamespace holds virtual SysV IPC and POSIX message queue state.  Full implementation in Phase 6.
 type IPCNamespace struct{}
 
-// CgroupNamespace determines the root of the cgroup hierarchy visible to a process.
+// CgroupNamespace determines the root of the cgroup hierarchy visible to a process.  Full implementation in Phase 4.
 type CgroupNamespace struct{}
 
-// TimeNamespace holds CLOCK_MONOTONIC/BOOTTIME offset and virtual CLOCK_REALTIME state.
+// TimeNamespace holds CLOCK_MONOTONIC/BOOTTIME offset and virtual CLOCK_REALTIME state.  Full implementation in Phase 3.
 type TimeNamespace struct{}
 
-// CgroupNode is a node in the virtual cgroup hierarchy tree.
+// CgroupNode is a node in the virtual cgroup hierarchy tree.  Full implementation in Phase 4.
 type CgroupNode struct{}
 
-// Process represents one guest process in the supervisor's virtual process model.
-type Process struct{}
-
-// PluginRegistry holds all registered capability handlers (built-in and external).
+// PluginRegistry holds all registered capability handlers (built-in and external).  Full implementation in Phase 8.
 type PluginRegistry struct{}
 
-// GapLogger records unhandled syscalls, unrecognised modules, and other gaps.
-// All entries are emitted regardless of --log-level.
+// GapLogger records unhandled syscalls, unrecognised modules, and other gaps.  All entries are emitted regardless of --log-level.
 type GapLogger struct{}
 
-// RemoveProcess clears all deduplication state for virtualPID on process exit.
-// Must be called before removing the Process entry from Simulation.Processes.
-func (g *GapLogger) RemoveProcess(_ VirtualPID) {}
-
-// tracedThread holds per-guest-thread ptrace state for a B_pid goroutine.
-type tracedThread struct{}
-
-// Simulation holds the complete virtual kernel state for one guest environment --
-// a reference to the Matrix (1999): "there is no spoon." None of the kernel
-// interfaces visible to guest processes are real; they are all served here.
+// Simulation holds the complete virtual kernel state for one guest environment -- a reference to the Matrix (1999): "there is no spoon." None of the kernel interfaces visible to guest processes are real; they are all served here.
 //
-// In single-invocation mode this is an in-process pointer. Daemon mode (future)
-// backs it via a socket, enabling docker exec against a persistent supervisor.
+// In single-invocation mode this is an in-process pointer.  Daemon mode (future) backs it via a socket, enabling docker exec against a persistent supervisor.
 type Simulation struct {
 	// Identity -- used for abstract socket mangling and cgroup naming.
 	ID string
@@ -177,11 +163,10 @@ type Simulation struct {
 	// RootUTSNS is the root UTS namespace for this Simulation.
 	RootUTSNS *UTSNamespace
 
-	// RootPIDNS is the root virtual PID namespace.
-	// nil means --pid=host passthrough (no virtual PID namespace).
+	// RootPIDNS is the root virtual PID namespace. nil means --pid=host passthrough (no virtual PID namespace).
 	RootPIDNS *PIDNamespace
 
-	// Processes maps host PID to Process.
+	// Processes maps host PID to Process. Protected by mu.
 	Processes map[int]*Process
 
 	// LoadedModules tracks modules loaded via finit_module.
@@ -202,63 +187,84 @@ type Simulation struct {
 	// CgroupRoot is the root node of the virtual cgroup hierarchy tree.
 	CgroupRoot *CgroupNode
 
-	// CgroupMode is the runtime cgroup mode; may be overridden to CgroupVirtual
-	// if the supervisor cannot write host cgroup.subtree_control.
+	// CgroupMode is the runtime cgroup mode; may be overridden to CgroupVirtual if the supervisor cannot write host cgroup.subtree_control.
 	CgroupMode CgroupMode
 
 	// requestedCgroupMode is the user-requested mode, never changed after init.
-	// Use this (not CgroupMode) for presentation decisions when CgroupMode has
-	// been overridden to CgroupVirtual.
 	requestedCgroupMode CgroupMode
 
-	// CgroupWritable is true when /sys/fs/cgroup is read-write. When true, cgroup
-	// mkdir/rmdir and cgroup.procs writes are propagated to the real host hierarchy.
+	// CgroupWritable is true when /sys/fs/cgroup is read-write.
 	CgroupWritable bool
 
 	// RootTimeNS is the root virtual time namespace.
 	RootTimeNS *TimeNamespace
 
-	// TimeMode governs virtual CLOCK_REALTIME behaviour. Read-only after init.
+	// TimeMode governs virtual CLOCK_REALTIME behaviour.  Read-only after init.
 	TimeMode TimeMode
 
-	// timeModeExplicit is true when WithTimeMode was called explicitly.
-	// When false, NewSimulation applies the default based on the TimeSpec type.
-	timeModeExplicit bool
-
-	// VirtualUID and VirtualGID are the fake UID/GID presented to guest processes.
+	// VirtualUID and VirtualGID are the virtual UID/GID presented to guest processes.
 	VirtualUID uint32
 	VirtualGID uint32
 
 	// KernelVer is the virtual kernel version returned by uname. Read-only after init.
 	KernelVer KernelVersion
 
-	// UnameMachine is the machine field in uname responses. Read-only after init.
-	// An empty string at construction time resolves to the host machine.
+	// UnameMachine is the machine field in uname responses. Read-only after init. An empty string at construction time resolves to the host machine.
 	UnameMachine string
 
-	// Hostname and Domainname are config-time initial values used only by
-	// NewSimulation to seed RootUTSNS. Do not read after construction.
-	Hostname   string
-	Domainname string
+	// UnknownSyscall is the policy for syscalls without an explicit handler.
+	UnknownSyscall UnknownSyscallPolicy
 
 	// Plugins is the plugin registry. Read-only after init.
 	Plugins *PluginRegistry
 
+	// MemAccessBackend selects how the supervisor reads/writes guest process memory. Read-only after init.
+	MemAccessBackend MemAccessBackend
+
 	// GapLog records unhandled syscalls and other gaps for operator review.
 	GapLog *GapLogger
+
+	// Environ is the base guest process environment.  Nil means no environment (not inherit); callers that want to inherit set this to os.Environ().
+	Environ []string
+
+	// nextNSID is an atomic counter for virtual namespace inode numbers.
+	nextNSID atomic.Uint64
+
+	// mu protects Processes and any state modified at fork/exit time. Lock order: mu → per-Process mu.
+	mu sync.RWMutex
 }
 
-// NewSimulation creates a new Simulation configured by opts.
-func NewSimulation(opts ...SimulationOption) (*Simulation, error) {
-	sim := &Simulation{
-		Processes:     make(map[int]*Process),
-		LoadedModules: make(map[string]struct{}),
+// NewSimulation creates a new [Simulation] configured by cfg.  It validates cfg fully, including config consistency and host-path checks; [supervisor.Runtime.Run] performs all irreversible resource acquisition (ptrace setup, kernel object allocation, process launch).
+func NewSimulation(cfg Config) (*Simulation, error) {
+	if cfg.CgroupMode == CgroupVirtual {
+		return nil, &invalidOptionError{msg: "CgroupVirtual is not user-selectable; use CgroupV2"}
 	}
-	for _, opt := range opts {
-		opt(sim)
+	sim := &Simulation{
+		Processes:           make(map[int]*Process),
+		LoadedModules:       make(map[string]struct{}),
+		GapLog:              &GapLogger{},
+		VirtualUID:          cfg.VirtualUID,
+		VirtualGID:          cfg.VirtualGID,
+		CgroupMode:          cfg.CgroupMode,
+		requestedCgroupMode: cfg.CgroupMode,
+		KernelVer:           cfg.KernelVer,
+		UnameMachine:        cfg.UnameMachine,
+		UnknownSyscall:      cfg.UnknownSyscall,
+		TimeMode:            cfg.TimeMode,
+		Plugins:             cfg.Plugins,
+		MemAccessBackend:    cfg.MemAccessBackend,
+		Environ:             cfg.Environ,
+	}
+	sim.nextNSID.Store(1)
+	if !cfg.PIDHost {
+		sim.RootPIDNS = newPIDNamespace(sim.nextNSID.Add(1))
 	}
 	return sim, nil
 }
+
+type invalidOptionError struct{ msg string }
+
+func (e *invalidOptionError) Error() string { return e.msg }
 
 // RunResult is returned by Simulation.Run and runtime.Run in tests.
 type RunResult struct {
@@ -267,22 +273,18 @@ type RunResult struct {
 	ExitCode int
 }
 
-// SyscallCtx carries the context for one guest syscall interception.
-// Handlers read arguments from ctx, service the syscall, and write the return value.
-// To pass the syscall to the real kernel, set Passthrough = true before returning.
+// SyscallCtx carries the context for one guest syscall interception. Handlers set Thread.HasPendingRaxRewrite + Thread.PendingRax to override the return value; leave those clear for pure passthrough.  Set Passthrough = true for unknown syscalls that should reach the real kernel unmodified.
 type SyscallCtx struct {
 	Ctx        context.Context
 	Sim        *Simulation
-	Thread     *tracedThread
+	Process    *Process
+	Thread     *TracedThread
 	HostPID    int
 	VirtualPID VirtualPID
 	Nr         uintptr
 	Args       [6]uintptr
-	// Passthrough, when true, causes the dispatcher to resume with PTRACE_SYSCALL
-	// rather than PTRACE_SYSEMU, letting the kernel execute the syscall.
-	// Handlers must not call SetReturn when setting Passthrough.
+	// Passthrough, when true, means the syscall is unknown and passes through to the real kernel. The dispatcher logs it per UnknownSyscall policy.
 	Passthrough bool
-	SetReturn   func(ret uintptr, errno syscall.Errno)
 	ReadMem     func(addr uintptr, buf []byte) error
 	WriteMem    func(addr uintptr, buf []byte) error
 }
