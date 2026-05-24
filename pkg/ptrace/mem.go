@@ -1,0 +1,203 @@
+//go:build linux
+
+package ptrace
+
+import (
+	"encoding/binary"
+	"fmt"
+	"log/slog"
+	"os"
+	"sync"
+	"syscall"
+	"unsafe"
+
+	"github.com/values-conflict/simulacra/pkg/simulation"
+	"golang.org/x/sys/unix"
+)
+
+// crossMemAttachProbe caches, process-wide, whether process_vm_readv/writev
+// actually work on this host.  Some hardened/minimal kernel builds omit
+// CONFIG_CROSS_MEMORY_ATTACH even on Linux >= 4.8, which returns ENOSYS
+// despite the syscalls being unconditionally seccomp-allowed by Moby's
+// default profile (seccomp policy and kernel implementation are different
+// questions -- see DESIGN.md's Constraints section).  Probed lazily once,
+// not eagerly at Bootstrap, since it is purely an implementation detail of
+// readMem/writeMem.
+var (
+	crossMemAttachOnce      sync.Once
+	crossMemAttachAvailable bool
+)
+
+// probeCrossMemAttach reports whether process_vm_readv works on this host,
+// via a harmless self-directed read.  Any error (not just ENOSYS) is
+// treated as unavailable -- the goal is robustness, not precise diagnosis.
+func probeCrossMemAttach() bool {
+	crossMemAttachOnce.Do(func() {
+		buf := make([]byte, 1)
+		local := []unix.Iovec{{Base: &buf[0]}}
+		local[0].SetLen(1)
+		remote := []unix.RemoteIovec{{Base: uintptr(unsafe.Pointer(&buf[0])), Len: 1}}
+		_, err := unix.ProcessVMReadv(os.Getpid(), local, remote, 0)
+		crossMemAttachAvailable = err == nil
+		if !crossMemAttachAvailable {
+			slog.Info("process_vm_readv/writev unavailable; falling back to /proc/PID/mem for guest memory access", "err", err)
+		}
+	})
+	return crossMemAttachAvailable
+}
+
+// readMem reads len(buf) bytes from pid's memory at addr, using
+// process_vm_readv or /proc/PID/mem per sim.MemAccessBackend.
+func (s *supervisor) readMem(pid int, addr uintptr, buf []byte) error {
+	switch s.sim.MemAccessBackend {
+	case simulation.MemAccessProcfs:
+		return readMemProcfs(pid, addr, buf)
+	case simulation.MemAccessProcessVM:
+		return readMemProcessVM(pid, addr, buf)
+	default: // simulation.MemAccessAuto
+		if probeCrossMemAttach() {
+			return readMemProcessVM(pid, addr, buf)
+		}
+		return readMemProcfs(pid, addr, buf)
+	}
+}
+
+// writeMem writes buf to pid's memory at addr, using process_vm_writev or
+// /proc/PID/mem per sim.MemAccessBackend.
+func (s *supervisor) writeMem(pid int, addr uintptr, buf []byte) error {
+	switch s.sim.MemAccessBackend {
+	case simulation.MemAccessProcfs:
+		return writeMemProcfs(pid, addr, buf)
+	case simulation.MemAccessProcessVM:
+		return writeMemProcessVM(pid, addr, buf)
+	default: // simulation.MemAccessAuto
+		if probeCrossMemAttach() {
+			return writeMemProcessVM(pid, addr, buf)
+		}
+		return writeMemProcfs(pid, addr, buf)
+	}
+}
+
+// readMemProcessVM / writeMemProcessVM use process_vm_readv/writev -- one
+// syscall, no /proc overhead.  The fast path on any host that has it.
+func readMemProcessVM(pid int, addr uintptr, buf []byte) error {
+	if len(buf) == 0 {
+		return nil
+	}
+	local := []unix.Iovec{{Base: &buf[0]}}
+	local[0].SetLen(len(buf))
+	remote := []unix.RemoteIovec{{Base: addr, Len: len(buf)}}
+	n, err := unix.ProcessVMReadv(pid, local, remote, 0)
+	if err != nil {
+		return err
+	}
+	if n != len(buf) {
+		return syscall.EIO
+	}
+	return nil
+}
+
+func writeMemProcessVM(pid int, addr uintptr, buf []byte) error {
+	if len(buf) == 0 {
+		return nil
+	}
+	local := []unix.Iovec{{Base: &buf[0]}}
+	local[0].SetLen(len(buf))
+	remote := []unix.RemoteIovec{{Base: addr, Len: len(buf)}}
+	n, err := unix.ProcessVMWritev(pid, local, remote, 0)
+	if err != nil {
+		return err
+	}
+	if n != len(buf) {
+		return syscall.EIO
+	}
+	return nil
+}
+
+// readMemProcfs / writeMemProcfs fall back to pread/pwrite on
+// /proc/<pid>/mem -- always available on any Linux-compatible platform
+// (gated only by ptrace access, which the supervisor already has), unlike
+// process_vm_readv/writev which additionally require CONFIG_CROSS_MEMORY_ATTACH.
+// Costs one extra open+close per call versus the fast path; acceptable for
+// a fallback, not the common case.
+func readMemProcfs(pid int, addr uintptr, buf []byte) error {
+	if len(buf) == 0 {
+		return nil
+	}
+	f, err := os.OpenFile(fmt.Sprintf("/proc/%d/mem", pid), os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	n, err := f.ReadAt(buf, int64(addr))
+	if err != nil {
+		return err
+	}
+	if n != len(buf) {
+		return syscall.EIO
+	}
+	return nil
+}
+
+func writeMemProcfs(pid int, addr uintptr, buf []byte) error {
+	if len(buf) == 0 {
+		return nil
+	}
+	f, err := os.OpenFile(fmt.Sprintf("/proc/%d/mem", pid), os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	n, err := f.WriteAt(buf, int64(addr))
+	if err != nil {
+		return err
+	}
+	if n != len(buf) {
+		return syscall.EIO
+	}
+	return nil
+}
+
+// zeroAuxvSysinfoEhdr walks the guest stack to zero AT_SYSINFO_EHDR (33), disabling the vDSO so glibc/musl fall back to the syscall path for clock_gettime -- which the supervisor can then intercept for time virtualization
+func (s *supervisor) zeroAuxvSysinfoEhdr(pid int, regs *syscall.PtraceRegs) {
+	rsp := regs.Rsp
+
+	var argcBuf [8]byte
+	if err := s.readMem(pid, uintptr(rsp), argcBuf[:]); err != nil {
+		return
+	}
+	argc := binary.LittleEndian.Uint64(argcBuf[:])
+
+	// stack: argc(8) | argv[0..argc-1] | NULL(8) | envp... | NULL | auxv...
+	auxvAddr := rsp + 8 + (argc+1)*8
+
+	// scan past envp NULLs to reach auxv
+	for {
+		var word [8]byte
+		if err := s.readMem(pid, uintptr(auxvAddr), word[:]); err != nil {
+			return
+		}
+		auxvAddr += 8
+		if binary.LittleEndian.Uint64(word[:]) == 0 {
+			break
+		}
+	}
+
+	const atSysinfoEhdr = 33
+	for {
+		var entry [16]byte
+		if err := s.readMem(pid, uintptr(auxvAddr), entry[:]); err != nil {
+			return
+		}
+		typ := binary.LittleEndian.Uint64(entry[0:8])
+		if typ == 0 {
+			return
+		}
+		if typ == atSysinfoEhdr {
+			zero := [8]byte{}
+			s.writeMem(pid, uintptr(auxvAddr+8), zero[:]) //nolint:errcheck
+			return
+		}
+		auxvAddr += 16
+	}
+}

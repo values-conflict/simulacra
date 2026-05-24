@@ -115,6 +115,8 @@ Analyzed directly from `vendor/github.com/moby/profiles/seccomp/default.json` an
 
   These were initially believed to be capability-gated, but the profile has two separate rules: an unconditional allow on kernel >= 4.8 (the common case), and a second rule that adds `kcmp`, `pidfd_getfd`, and `process_madvise` when `CAP_SYS_PTRACE` is present.  The unconditional allow is what makes simulacra's core mechanism work without special capabilities.
 
+  **Seccomp policy allowing a syscall is not the same question as the kernel implementing it.** `process_vm_readv`/`process_vm_writev` additionally require `CONFIG_CROSS_MEMORY_ATTACH` at kernel build time; some hardened or minimal kernel builds omit it even on Linux >= 4.8, in which case the syscall reaches the kernel (seccomp permits it) but returns `ENOSYS` (the kernel doesn't implement it) -- Docker's SBX agent-sandboxing product is a real deployment target that hits exactly this.  `ptrace` has no equivalent build-time gate.  See the `MemoryAccess`/`readMem`/`writeMem` fallback in §Side Quests / Future Work → Platform portability layer for how the supervisor handles this.
+
 - `seccomp` (the prctl/syscall): always allowed.  This lets us install our own seccomp filters on guest processes.
 
 **Blocked without `CAP_SYS_ADMIN`:**
@@ -207,11 +209,11 @@ Guest exit code is propagated directly.  Simulacra-specific errors use 125 (conf
 
 - **127**: guest binary not found (ENOENT from exec path resolution).  Note: explicit `--workdir` pointing to a non-existent VFS path is NOT a hard failure -- the supervisor logs WARN and uses the path as-is (see Working directory section).
 
-- **1**: supervisor internal crash (T_ptrace goroutine panic after recovery).  This is an exception to reserving 1 for guests; internal crashes use 1 deliberately (Go panics exit with 2 by default; exit code 1 is reserved for T_ptrace-recovered crashes specifically).
+- **1**: supervisor internal crash (T_ptrace goroutine panic, recovered).  This is an exception to reserving 1 for guests; internal crashes use 1 deliberately (Go panics exit with 2 by default; exit code 1 is reserved for T_ptrace-recovered crashes specifically).  Mechanism: `pkg/ptrace` is library code and must never call `os.Exit`/`syscall.Exit` directly (see coding-standards-go.md) -- doing so would kill the whole host process, not just this Simulation's guests, which is wrong for any embedder running more than one Simulation per process (including this project's own Tier 2 test suite).  Instead the panic is recovered, wrapped in `simulation.ErrSupervisorCrashed`, and returned as the error from `Run`; the T_ptrace goroutine then returns normally, and `runtime.LockOSThread`'s documented behaviour terminates just that locked OS thread, which triggers `PTRACE_O_EXITKILL` for that thread's own tracees only.  Only `main.go` maps `errors.Is(err, simulation.ErrSupervisorCrashed)` to `os.Exit(1)`.
 
   **Ambiguity:** if the guest also exits with code 1, the caller cannot distinguish this from a supervisor crash -- accepted limitation.
 
-- **2**: watchdog: B_pid goroutine stall detected (`syscall.Exit(2)` from the watchdog after a B_pid stops processing events, causing dispatchCh to fill and freezing all guests.  See §Core Architecture -- Watchdog for the full specification.  **Ambiguity:** same as code 1 -- known limitation.
+- **2**: watchdog: B_pid goroutine stall detected (dispatchCh backs up because a B_pid goroutine stopped processing events, freezing that guest).  Same mechanism as code 1: the watchdog wraps the stall in `simulation.ErrWatchdogStalled` and returns it from `Run` rather than calling `os.Exit` itself; `main.go` maps it to `os.Exit(2)`.  See §Core Architecture -- Watchdog for the full specification.  **Ambiguity:** same as code 1 -- known limitation.
 
 Exit codes 0 and 3-124 and 128+ come from the guest process propagated directly.  Exit codes 1, 2, 125, 126, 127 are supervisor-controlled.
 
@@ -378,7 +380,7 @@ Shorthand for `--mount type=bind,src=PATH,dst=/,overlay`.  Layers PATH over the 
 
 Takes NO positional argument (unlike `--root /path`, `--overlay /path`, `--tmpfs /path`).  `--in-memory` is a boolean-style flag with no value.  `simulacra run --in-memory echo hello` is correct; `simulacra run --in-memory /path echo hello` is NOT valid -- `/path` would be treated as the command to run, not a path for `--in-memory`.  This is intentional: `--in-memory` always uses the host tmpfs / memfd backend with no user-specified backing path.  Conceptually expands to `--mount type=tmpfs,dst=/,overlay` but with an additional invariant: **position-independent topmost ordering**: `--in-memory` is always the topmost `dst=/` layer regardless of argv position.  A literal desugar of `--in-memory` into `--mount type=tmpfs,dst=/,overlay` would LOSE this invariant (the explicit canonical form is ordered by declaration, not position-independent).
 
-**There is NO canonical `--mount` form that faithfully reproduces `--in-memory` semantics.** Library users must call `WithInMemory()` -- there is no `WithMount(...)` call that replicates the position-independent-topmost guarantee.  Implementation must track a `fromInMemory bool` on the mount entry to distinguish the two forms.  The tmpfs is backed by in-process memory (MemBackend) -- this IS the implementation of `type=tmpfs` in simulacra, since a real kernel tmpfs requires root privileges the supervisor does not have.  All writes go to in-process memory; nothing persists after the simulation exits.
+`--mount type=tmpfs,dst=/,overlay` placed as the final `dst=/` entry is behaviorally equivalent to `--in-memory`.  The distinction is position-independence: `--in-memory` is always the topmost `dst=/` layer regardless of flag order; an explicit `--mount type=tmpfs,dst=/,overlay` is ordered by declaration.  Library callers set `Config.InMemory` (no `Mounts` entry needed); `fromInMemory bool` on the internal mount entry distinguishes the two forms for singleton enforcement and error messages.  The tmpfs is backed by in-process memory (MemBackend) -- a real kernel tmpfs requires root privileges the supervisor does not have.  All writes go to in-process memory; nothing persists after the simulation exits.
 
 #### --mount flag
 
@@ -391,6 +393,8 @@ Canonical: `type=bind|tmpfs|<plugin-name>,...,src=PATH,dst=PATH` -- a comma-sepa
 **If `type=<plugin-name>` is used without a corresponding `--plugin <plugin-name>=...` flag:** startup error: "unknown mount type '<plugin-name>'; register the plugin first (via `--plugin <plugin-name>=<path>` or `WithPlugin(...)` in the Go API)."  Note: the older error text "load the plugin via `--plugin`" is CLI-centric and would confuse library API users -- use the neutral "register the plugin first" phrasing that works for both contexts.  Plugin types are validated at NewSimulation time after all options are applied.  The `--mount` CLI spec covers `bind` and `tmpfs` explicitly; plugin-defined keys/values pass through to the plugin handler.
 
 **Reserved key conflict:** if a plugin's mount option uses a supervisor-reserved key (`type`, `src`/`source`, `dst`/`target`, `ro`, `rw`, `residual`, `overlay`), the supervisor consumes it first -- the plugin never sees it in `MountOptions.Extra`.  Plugin authors must avoid these names.
+
+**Plugin boolean options in Extra:** bare flags in plugin `--mount` options (eg `,foo`) map to `{"foo": ""}` in `MountOptions.Extra`; key=value options (eg `,key=val`) map to `{"key": "val"}`.  The supervisor passes all non-reserved options through unchanged; the plugin decides all semantics including negation conventions (eg `,nofoo` arrives as `{"nofoo": ""}` -- the plugin interprets it).
 
 **`residual=` on plugin mount types is a startup error**: `residual=` is a supervisor-level option meaningful only for `type=bind`; it produces the generic unknown-option error on plugin types.
 
@@ -506,27 +510,15 @@ The writable upper is the final `,overlay` mount in declaration order (or the on
 
 **This position-independence extends to the canonical `--mount` form:** `--in-memory --mount type=bind,src=/a,dst=/,overlay` and `--mount type=bind,src=/a,dst=/,overlay --in-memory` are also identical -- `--in-memory` is the topmost `dst=/` layer regardless of whether the other layer was specified via `--overlay` shorthand or via the equivalent canonical `--mount` expansion.
 
-**Why `/a` is effectively read-only:** `--overlay` expands to `--mount type=bind,src=/a,dst=/,overlay` which by itself is a writable bind overlay.  When `--in-memory` is also present, it becomes the topmost layer (writable upper); the VFS write path routes writes to the topmost writable layer only, so lower layers are **never targeted by writes**.
-
-If `/a` was specified with `:ro`, `Mount.ReadOnly = true` is set on it (reflecting user intent), but this has no behavioral effect since writes are routed away by the VFS regardless; it correctly preserves intent so that if `/a` is ever promoted to topmost (e.g., by `umount` of the layer above), EROFS is enforced.
-
-**`:ro` on a non-topmost `--overlay`:** `ReadOnly = true` is set on the mount regardless of stack position -- the same as for any other mount type.  Writes are routed to the upper layer by the VFS; `ReadOnly = true` on a lower layer is a no-op for current write behavior but preserves intent for future stack changes (e.g., `umount` promotion).  No info-level log is emitted for `:ro` on a non-topmost layer -- this is valid and correct.  On the topmost overlay layer, `ReadOnly = true` actively enforces EROFS -- no writable upper layer exists to absorb writes, so writes are rejected.
-
-**`Mount.ReadOnly` semantics (canonical definition):** `Mount.ReadOnly` always reflects the mount's own explicit `,ro`/`,rw` flag, or the effective default applied by `--read-only` (which changes the default for bind mounts from `rw` to `ro`).  This applies uniformly to all mount types and all overlay stack positions -- there are no exceptions based on position.  `Mount.ReadOnly = true` means EROFS for any write targeting that layer directly; VFS write routing (which routes writes to the topmost writable layer) operates independently of this field.  For non-topmost overlay layers, `ReadOnly = true` is a behavioral no-op for current write routing but is correct and required for future-proof layer promotion semantics.
-
-**`--overlay /a:rw` with `--in-memory`:** explicit `:rw` on `--overlay /a` (which expands to `--mount type=bind,src=/a,dst=/,rw,overlay`) is accepted (not a startup error) but the `,rw` is superseded by `--in-memory` being topmost; an info-level log is emitted per the General rule below.  Writes to paths under `/a` go to RAM, not to `/a`.  This is NOT an error -- `:rw` on a lower layer simply has no effect when a writable upper layer exists above it.
-
-**General rule (applies beyond `--in-memory`):** `:rw` on any `--overlay` that is not the final/topmost layer in the `dst=/` stack is accepted (no startup error); the `,rw` has no effect.  For example, `--overlay /a:rw --overlay /b` (where `/b` is the writable upper) accepts `:rw` on `/a` as redundant, logging at `info` level per the requirement below.  Log at `info` level whenever `:rw` is set on a non-topmost `--overlay`: "overlay `<path>`: `:rw` has no effect -- writes go to the upper layer, not to this layer".  This is an auto-derived-mode case: the user explicitly requested writable but got a different write destination, so it qualifies for info-level transparency per the log level conventions.
-
-Specifying `--in-memory` more than once is a startup error; `WithInMemory()` called more than once is an error at `NewSimulation`.
+**General rule (applies beyond `--in-memory`):** `:rw` on any `--overlay` that is not the final/topmost layer in the `dst=/` stack is accepted (no startup error); the `,rw` has no effect.  For example, `--overlay /a:rw --overlay /b` (where `/b` is the writable upper) accepts `:rw` on `/a` as redundant, logging at `info` level per the requirement below.  Log at `info` level whenever `:rw` is set on a non-topmost `--overlay`: "overlay `<path>`: `:rw` has no effect -- writes go to the upper layer, not to this layer".  This is an auto-derived-mode case: the user explicitly requested writable but got a different write destination, so it qualifies for info-level transparency per the log level conventions.  Specifying `--in-memory` more than once is a startup error; `Config.InMemory` set to true with more than one simulation having the same config is not an issue (it is a bool), but a single Simulation with multiple in-memory layers is not possible -- `NewSimulation` returns an error if `fromInMemory` was already set when processing the mount list.
 
 **`--in-memory` + explicit `--mount type=tmpfs,dst=/,overlay`:** `--in-memory` expands to exactly this canonical form and is "always topmost at dst=/."  If a user writes both, the `--in-memory` instance is the topmost layer regardless of declaration order; the explicit `--mount type=tmpfs,dst=/,overlay` becomes a lower overlay.  This is NOT a startup error (it is unusual but valid).
 
-**Distinction mechanism:** track a `fromInMemory bool` on each mount entry at construction time.  Only the entry built from the `--in-memory` shorthand (or `WithInMemory()` API call) gets `fromInMemory=true` and the position-independent-topmost semantics.  An explicit `--mount type=tmpfs,dst=/,overlay` never gets `fromInMemory=true` and is ordered by normal declaration order beneath the `--in-memory` entry.
+**Distinction mechanism:** track a `fromInMemory bool` on each mount entry at construction time.  Only the entry built from the `--in-memory` shorthand (or `Config.InMemory = true`) gets `fromInMemory=true` and the position-independent-topmost semantics.  An explicit `--mount type=tmpfs,dst=/,overlay` never gets `fromInMemory=true` and is ordered by normal declaration order beneath the `--in-memory` entry.
 
 **Multiple explicit tmpfs overlays with `--in-memory`:** `--in-memory` plus two or more explicit `--mount type=tmpfs,dst=/,overlay` flags is also valid -- all explicit forms stack as lowers beneath `--in-memory` in declaration order.  NOT a startup error.
 
-**Cobra implementation note:** cobra boolean flags are idempotent (setting `--in-memory` twice just sets the bool to `true` twice).  To detect duplication, use a **custom `Value` implementation** (NOT an integer flag -- an integer flag would display `--in-memory int` in help output, confusing users).  The custom `Value` type stores a bool internally and returns an error from `Set()` on the second call: `errors.New("WithInMemory called more than once...")`. This appears as `--in-memory` (no type shown) in `--help`, matching user expectations for a boolean-style flag that takes no argument.
+**Cobra implementation note:** cobra boolean flags are idempotent (setting `--in-memory` twice just sets the bool to `true` twice).  To detect duplication, use a **custom `Value` implementation** (NOT an integer flag -- an integer flag would display `--in-memory int` in help output, confusing users).  The custom `Value` type stores a bool internally and returns an error from `Set()` on the second call: `errors.New("--in-memory specified more than once...")`. This appears as `--in-memory` (no type shown) in `--help`, matching user expectations for a boolean-style flag that takes no argument.
 
 **`--tmpfs` shorthand:** `--tmpfs /path` = `--mount type=tmpfs,dst=/path` (replaces, no overlay).  To layer a writable tmpfs OVER existing content: `--tmpfs /path:overlay` or `--mount type=tmpfs,dst=/path,overlay`.  These are different: replace vs layer.
 
@@ -578,7 +570,7 @@ Format: UID:GID (numeric only, e.g. 0:0 or 1000:1000).  GID is required.  Invali
 
 **Supplementary groups:** always empty at simulation start (`sharedCreds.virtualGroups = []`) unless the OCI `config.json` `process.user.additionalGids` field is non-empty, in which case those GIDs are loaded into `virtualGroups` during OCI spec application.  No CLI flag for this yet (`--group-add` equivalent is future work).
 
-**Library API gap:** there is no `WithSupplementaryGroups(groups []uint32) SimulationOption` -- library users cannot set supplementary groups via the Go API.  The OCI runtime path (`config.json`) is the only current mechanism; a future `WithSupplementaryGroups` option will be added.
+**Library API:** `Config.SupplementaryGroups []uint32` is present; library callers and the OCI runtime path (`config.json` `process.user.additionalGids`) both populate it.  Wiring it into `sharedCreds.virtualGroups` at startup, and intercepting `getgroups`/`setgroups`, are Phase 2 work.
 
 Future: username form (`--user www-data`).  Resolution requires parsing `/etc/passwd` from the guest's VFS, which isn't available at flag-parse time.  Shell expansion is the idiomatic workaround: `--user "$(getent passwd www-data | cut -d: -f3,4)"`.  Also raises questions about supplementary groups and nsswitch/LDAP.  Both are future work.  Duplicate: startup error.
 
@@ -604,7 +596,7 @@ Default: delegates to the live host hostname (via the UTSNamespace delegation ch
 
 **If `--hostname myhost` is specified:** set `RootUTSNS.hostname = "myhost"` (non-empty).  The namespace is now "owned" -- `gethostname()` returns "myhost" without calling through to the real host, and the host's hostname changes no longer propagate.  If --hostname is specified, overrides the initial virtual UTS hostname.  Guest sethostname() updates the virtual UTS state for that namespace only.  Docker equivalent: `docker run --hostname`.
 
-**NIS domain name (`getdomainname`/`setdomainname`):** the UTS namespace stores a domainname alongside the hostname.  It is the NIS/YP domain name -- NOT the DNS search domain (that is `/etc/resolv.conf` `search`).  On modern systems it is almost always `""` or `"(none)"` and is unused.  Simulacra always initialises the virtual domainname to `"(none)"` regardless of the host value (inheriting the host's NIS domain into the guest would be surprising).  No `--domainname` CLI flag is provided since NIS is not relevant to most simulation workloads; library users may set it via `WithDomainname` if needed.  Duplicate: startup error.
+**NIS domain name (`getdomainname`/`setdomainname`):** the UTS namespace stores a domainname alongside the hostname.  It is the NIS/YP domain name -- NOT the DNS search domain (that is `/etc/resolv.conf` `search`).  On modern systems it is almost always `""` or `"(none)"` and is unused.  Simulacra always initialises the virtual domainname to `"(none)"` regardless of the host value (inheriting the host's NIS domain into the guest would be surprising).  No `--domainname` CLI flag is provided since NIS is not relevant to most simulation workloads; library users may set it via `Config.Domainname` if needed.  Duplicate: startup error.
 
 #### --kernel-version flag
 
@@ -755,7 +747,9 @@ Contradictory options (e.g., `:ro,rw`) are a startup error regardless of shortha
 
 #### --read-only flag
 
-VFS-configuration flag (accepted by both `simulacra run` and `simulacra fuse`).  Boolean.  Default: false.  When true: changes the default access mode for bind mounts AND plugin mounts from rw to ro.  Tmpfs mounts are NOT affected (always rw by default unless explicitly `:ro`).  Explicit `,rw` on a specific `--mount` overrides the `--read-only` default for that mount.  Compatible with `--in-memory` (bind lowers become ro, in-memory upper remains writable).  Using `--read-only` without any writable upper is valid -- all writes return EROFS (fully read-only simulation).  See also: the `--mount` spec for exact plugin mount behavior under `--read-only`.  API: WithReadOnly()
+VFS-configuration flag (accepted by both `simulacra run` and `simulacra fuse`).  Boolean.  Default: false.  When true: changes the default access mode for bind mounts AND plugin mounts from rw to ro.  Tmpfs mounts are NOT affected (always rw by default unless explicitly `:ro`).  Explicit `,rw` on a specific `--mount` overrides the `--read-only` default for that mount.  Compatible with `--in-memory` (bind lowers become ro, in-memory upper remains writable).  Using `--read-only` without any writable upper is valid -- all writes return EROFS (fully read-only simulation).  See also: the `--mount` spec for exact plugin mount behavior under `--read-only`.
+
+**`--read-only` is the genuinely non-trivial flag to replicate per-mount:** it changes the default access mode across all mount types simultaneously, with no per-mount equivalent -- there is no single `MountSpec` option that replicates the "change every mount's default" behavior.  By contrast, `--in-memory` is just a position-independent `--mount type=tmpfs,dst=/,overlay` placed last.  Library API: `Config.ReadOnly bool`.
 
 #### --cap-add / --cap-drop flags
 
@@ -817,7 +811,7 @@ Alias: `--nnp`.  Boolean.  Default: false.  When set, calls `prctl(PR_SET_NO_NEW
 
 --ulimit type=soft:hard (e.g. --ulimit nofile=1024:1024) Single-value form `--ulimit nofile=1024` (no colon) sets both soft and hard to the same value, matching Docker syntax.  Multiple --ulimit flags allowed; duplicate resource names are a startup error: `"duplicate --ulimit resource '<name>': specified more than once; use a single --ulimit <name>=soft:hard to set the value."`
 
-**Unlimited/infinity:** use `-1` to set RLIM_INFINITY, matching Docker CLI syntax: `--ulimit nofile=1024:-1` (soft=1024, hard=unlimited) or `--ulimit nofile=-1` (both unlimited).  The library API uses `math.MaxUint64` for RLIM_INFINITY internally; the CLI parser translates `-1` → `math.MaxUint64` before passing to `WithUlimit`.  Sets initial virtual resource limits (stored in sharedRlimits).
+**Unlimited/infinity:** use `-1` to set RLIM_INFINITY, matching Docker CLI syntax: `--ulimit nofile=1024:-1` (soft=1024, hard=unlimited) or `--ulimit nofile=-1` (both unlimited).  The library API uses `math.MaxUint64` for RLIM_INFINITY internally; the CLI parser translates `-1` → `math.MaxUint64` before adding to `Config.Ulimits`.  Sets initial virtual resource limits (stored in sharedRlimits).
 
 **`RLIMIT_RSS` (rss, value 5):** accepted by the CLI and stored in sharedRlimits (virtual tracking only).  The Linux kernel silently ignores `RLIMIT_RSS` (since 2.6.0 -- it is a no-op in modern kernels).  `getrlimit(RLIMIT_RSS)` returns the set value, but no memory enforcement is done by the kernel.  Operators using `--ulimit rss=N` for memory limits should use `--ulimit as=N` or cgroup-based memory limits instead.
 
@@ -864,7 +858,7 @@ Controls virtual clock behaviour: `paused` (no aliases -- the clock starts at a 
 
 Full semantics: see Time Virtualization section.  Run-specific flag.  Invalid values: startup error with clear message.
 
-**CLI implementation -- tracking explicit vs. default**: the CLI flag binding MUST use `cmd.Flags().Changed("time-mode")` to detect whether the operator explicitly supplied `--time-mode`.  Only when Changed is true should `timeModeExplicit=true` be passed to `NewSimulation`.  This is required for the absolute-timestamp → paused default logic: if Changed is false AND `--time @absolute` is given, NewSimulation applies the default (paused); if Changed is true, the explicit value wins.  Duplicate: startup error.
+**CLI implementation -- tracking explicit vs. default**: the CLI flag binding MUST use `cmd.Flags().Changed("time-mode")` to detect whether the operator explicitly supplied `--time-mode`.  Only when Changed is true should `Config.TimeMode` be set to the parsed value.  When Changed is false AND `--time @absolute` is given, NewSimulation applies the default (Config.TimeMode == 0 and absolute time → paused); when Changed is true, the explicit value wins.  Duplicate: startup error.
 
 #### --cgroup-mode flag
 
@@ -912,18 +906,18 @@ All other repeatable flags accumulate distinct entries (each occurrence adds a l
 - `--env-clear --env-unset FOO` → no-op (--env-clear already cleared everything)
 - `--env-unset FOO --env FOO` (bare) → FOO is re-added from supervisor's environment (bare `--env FOO` comes after `--env-unset FOO` in argv order and last-wins applies; the bare form passes through FOO from the supervisor's env at that point in processing)
 
-KEY must not contain `=`; a startup error if it does: `invalid --env-unset value '<value>': KEY must not contain '='; did you mean --env-unset KEY (without a value)?`.  Run-specific flag.  API: `WithEnvUnset(key string)`.
+KEY must not contain `=`; a startup error if it does: `invalid --env-unset value '<value>': KEY must not contain '='; did you mean --env-unset KEY (without a value)?`.  Run-specific flag.  Library API: `Config.Environ` (remove the key from the slice, or set an empty slice).
 
 #### --env-clear flag
 
-Start the guest from an empty environment instead of inheriting the supervisor's env.  The CLI default is to inherit (equivalent to calling `WithEnviron(os.Environ())`); `--env-clear` suppresses that inheritance.  Position-independent: the inherited baseline is established first (or not, if `--env-clear` is given), then all `--env`/`--env-unset` operations are applied in left-to-right argv order regardless of where `--env-clear` appears.  The evaluation model is:
+Start the guest from an empty environment instead of inheriting the supervisor's env.  The CLI default is to inherit (equivalent to setting `Config.Environ = os.Environ()`); `--env-clear` suppresses that inheritance.  Position-independent: the inherited baseline is established first (or not, if `--env-clear` is given), then all `--env`/`--env-unset` operations are applied in left-to-right argv order regardless of where `--env-clear` appears.  The evaluation model is:
 
 1. Start with the inherited environment (or empty, if `--env-clear` is set).
 2. Apply explicit `--env`/`--env-unset`/bare `--env KEY` operations in left-to-right argv order, using last-wins for the same key.
 
 This means `--env FOO=bar --env-unset FOO --env-clear` → the clear wipes the inherited env, then `--env FOO=bar` adds FOO, then `--env-unset FOO` removes it → result: `{}`.  And `--env-unset FOO --env-clear --env FOO=bar` → inherited env cleared, then left-to-right: `--env-unset FOO` is a no-op (FOO not in the empty starting env), `--env-clear` already applied (skip), `--env FOO=bar` adds FOO → result: `{FOO=bar}`.  The "position-independent" property means `--env-clear` applies to the inheritance step only; `--env-unset` and `--env` operations are still applied in argv order AFTER the inherited set is established.  `--env-unset FOO` after `--env-clear` is a no-op unless a later `--env FOO=bar` re-adds it first (in which case `--env-unset FOO` would need to come AFTER the `--env FOO=bar` to remove it).
 
-**Library API note:** `--env-clear` does NOT correspond to a library function.  In the library, the default is an empty environment (no inheritance).  The CLI layer calls `WithEnviron(os.Environ())` automatically unless `--env-clear` is set.  See `WithEnviron` in the API section.  Run-specific flag.
+**Library API note:** `--env-clear` does NOT correspond to a library Config field.  In the library, the default is an empty environment (no inheritance); set `Config.Environ = os.Environ()` to inherit.  The CLI layer sets `Config.Environ = os.Environ()` automatically unless `--env-clear` is set.  Run-specific flag.
 
 #### --workdir flag
 
@@ -1410,7 +1404,7 @@ Goroutine B_pid (NOT locked to any OS thread, one per guest thread):
 
 The dangerous deadlock is a stalled B_pid goroutine, not T_ptrace.  A stalled B_pid fills its buffered dispatchCh; T_ptrace then blocks on send, freezing ALL other guests.  The watchdog monitors per-B_pid liveness, not T_ptrace liveness.
 
-**Implementation:** each B_pid goroutine updates its own `atomic.Int64` timestamp after each event handled.  A background watchdog goroutine checks: if any active B_pid has a non-empty dispatchCh but has not processed an event in 1 second, call `syscall.Exit(2)` (NOT `os.Exit` -- `os.Exit` runs cleanup hooks that may themselves deadlock; `syscall.Exit` invokes `exit_group` unconditionally).  This kills all guests via PTRACE_O_EXITKILL.  Exit code 2 is reserved for this condition (see exit code table in §CLI and library UX conventions).
+**Implementation:** each B_pid goroutine updates its own `atomic.Int64` timestamp after each event handled.  A background watchdog goroutine checks: if any active B_pid has a non-empty dispatchCh but has not processed an event in 1 second, it wraps the stall in `simulation.ErrWatchdogStalled` and hands it to `Run` via a buffered `fatalCh`, then returns.  `Run` cancels its context and returns the wrapped error instead of `(exitCode, nil)`; T_ptrace's own `ctx.Done()` case then returns, and its locked OS thread terminating triggers `PTRACE_O_EXITKILL` for this Simulation's guests.  This is library code (`pkg/ptrace`) and deliberately never calls `os.Exit`/`syscall.Exit` -- doing so would kill the entire host process, including any unrelated Simulations running in the same process (see coding-standards-go.md's "avoid os.Exit anywhere except main").  Only `main.go` maps `simulation.ErrWatchdogStalled` to exit code 2 (see exit code table in §CLI and library UX conventions).
 
 ---
 
@@ -1433,109 +1427,19 @@ The binary checks `len(os.Args) > 1 && os.Args[1] == shimFlag` before any expens
 
 ### Phase 1 shim sequence (pure ptrace, MVP)
 
-For the MVP (Phase 1), the `--there-is-no-spoon` code path exists in the binary (Phase 0 skeleton) but is not actively used -- the binary checks `os.Args[1] == shimFlag` at startup and branches, but Phase 1 uses the pure ptrace path (no re-exec).  The shim path becomes live in Phase 2 when seccomp-unotify is added.  Pure ptrace setup:
+*Implemented in `pkg/ptrace/ptrace.go` -- `runTPtrace`/`runBPid`/`waitCollect`.  This section retains the design rationale; the pseudocode is superseded by the working code.*
 
-```text
-1. Supervisor: runtime.LockOSThread()
-   // **CRITICAL: NEVER call runtime.UnlockOSThread() from T_ptrace or any code it calls.**
-   // runtime.LockOSThread() is REFERENCE-COUNTED. Each matching UnlockOSThread() decrements
-   // the count; when count reaches 0, the OS thread binding is released. If any transitive
-   // import (e.g., CGo, net package init, some third-party library) calls runtime.UnlockOSThread()
-   // from within T_ptrace's call stack, the lock silently drops and subsequent ptrace() calls
-   // fail with ESRCH. Audit ALL transitive dependencies for runtime.UnlockOSThread() calls before
-   // using them from T_ptrace. The safest approach: T_ptrace calls ONLY primitives that never
-   // invoke UnlockOSThread (raw syscall package, sync primitives, channel ops).
-2. Supervisor: fork() the child process
-3. Child:      ptrace(PTRACE_TRACEME, 0, 0, 0)
-4. Child:      execve(guest_binary, args, environ)
-               → delivers SIGTRAP to parent
-5. Supervisor: wait4(child) → receives initial SIGTRAP
-6. Supervisor: ptrace(PTRACE_SETOPTIONS, child,
-                 PTRACE_O_EXITKILL     |  // guest dies if supervisor's TRACER THREAD exits.
-                                          // Essential: without it, orphaned guests hang forever
-                                          // with no one servicing their syscalls.
-                                          // (per-thread, not per-process: if T_ptrace's OS thread
-                                          // exits even if the supervisor process survives, all tracees
-                                          // get SIGKILL; T_ptrace goroutine must NEVER return -- only
-                                          // exit via process termination)
-                                          // **PANIC RECOVERY REQUIRED in T_ptrace:** any unrecovered
-                                          // panic in T_ptrace's goroutine terminates its OS thread,
-                                          // which fires PTRACE_O_EXITKILL on ALL tracees (SIGKILL to
-                                          // every guest process). T_ptrace MUST have an outermost
-                                          // defer-recover at the TOP of its goroutine (wrapping the
-                                          // entire dispatch loop), separate from SyscallHandler's
-                                          // per-handler recover (lines ~6964-6979). On recovery,
-                                          // log the panic at FATAL level and call syscall.Exit(1)
-                                          // (**NOT os.Exit**: os.Exit runs cleanup hooks that may deadlock
-                                          // if any lock is held when the panic fires). The supervisor cannot
-                                          // continue without T_ptrace; a clean shutdown is better than a silent crash:
-                                          //   func runTPtrace() {
-                                          //       defer func() {
-                                          //           if r := recover(); r != nil {
-                                          //               slog.Error("T_ptrace-panic", "panic", r)
-                                          //               syscall.Exit(1)  // NOT os.Exit -- os.Exit runs cleanup hooks that may deadlock
-                                          //           }
-                                          //       }()
-                                          //       runtime.LockOSThread()
-                                          //       for { select { ... } }
-                                          //   }
-                 PTRACE_O_TRACECLONE   |  // follow clone()
-                 PTRACE_O_TRACEFORK    |  // follow fork()  → generates PTRACE_EVENT_FORK
-                 PTRACE_O_TRACEEXEC    |  // follow execve() → generates PTRACE_EVENT_EXEC
-                 PTRACE_O_TRACEVFORK   |  // follow vfork() → generates PTRACE_EVENT_VFORK
-                 PTRACE_O_TRACEEXIT    |  // pre-exit stop → allows fd cleanup before death
-                 PTRACE_O_TRACEVFORKDONE| // VFORK_DONE event → parent unblocks after child exec
-                 PTRACE_O_TRACESYSGOOD)   // syscall stops OR with 0x80 in wstatus signal
-                                          // byte -- disambiguates syscall stop from real
-                                          // SIGTRAP signal delivery
-  // Phase 2+ adds PTRACE_O_TRACESECCOMP to SETOPTIONS. Required to handle SCMP_ACT_TRACE
-  // events from the guest's own seccomp filter.
-  // When simulacra IS the ptracer but PTRACE_O_TRACESECCOMP is NOT set: SCMP_ACT_TRACE results
-  // are silently treated as ALLOW (the syscall executes; no ENOSYS, no ptrace stop).
-  // ENOSYS is only returned when there is NO ptracer at all.
-  // With PTRACE_O_TRACESECCOMP set: TRACE actions generate PTRACE_EVENT_SECCOMP stops.
-  // Note: TRAP rules are rewritten to ALLOW per the rewrite table; PTRACE_O_TRACESECCOMP
-  // handles native guest TRACE rules on passthrough syscalls (where ALLOW is in our filter).
-  // **PTRACE_EVENT_SECCOMP handling:** when B_pid receives a PTRACE_EVENT_SECCOMP stop
-  // (wstatus >> 16 == PTRACE_EVENT_SECCOMP), the guest's SCMP_ACT_TRACE rule fired on a
-  // passthrough syscall. The supervisor should treat this as a passthrough with PTRACE_CONT
-  // (Phase 2) or PTRACE_SYSCALL (Phase 1) -- the guest's tracer logic has already handled the
-  // TRACE event conceptually; simulacra just lets the kernel execute the syscall. Retrieve the
-  // seccomp data via PTRACE_GETEVENTMSG if needed (returns the SCMP_ACT_TRACE message value).
-  // **CRITICAL: for Phase 1 (PTRACE_SYSCALL path), set `awaitingPassthroughExit = true` BEFORE
-  // calling PTRACE_SYSCALL.** Without this flag, the resulting syscall-exit stop (SIGTRAP|0x80)
-  // is misclassified as a new syscall-entry stop with wrong ORIG_RAX/RAX, corrupting dispatch
-  // for every passthrough syscall that had a SCMP_ACT_TRACE rule. This is the same requirement
-  // as every other PTRACE_SYSCALL passthrough path (sendto, recvmsg, rt_sigaction, etc.).
-  // Add alongside PTRACE_O_TRACEVFORKDONE when installing the seccomp filter in Phase 2.
+Phase 1 uses the pure ptrace path (no `--there-is-no-spoon` re-exec).  The shim path becomes live in Phase 2.  Key design decisions:
 
-  // At PTRACE_EVENT_FORK/CLONE/VFORK: the new child's host PID is NOT in the wstatus.
-  // To get it: B_parent sends a ptraceReq{op: PTRACE_GETEVENTMSG, pid: parentPid} to T_ptrace
-  // via ptraceReqCh, and T_ptrace executes ptrace(PTRACE_GETEVENTMSG, parentPid, 0, &childPid)
-  // and returns the value on resultCh. (Do NOT call ptrace() directly from B_parent goroutine.)
-  // Pre-create dispatchCh[childPid] BEFORE dispatching the fork event via the channel --
-  // the child's own stops may arrive before B_parent's handler allocates the channel.
-  //
-  // RACE CONDITION: for clone() resumed with PTRACE_SYSCALL (non-namespace), the child PID
-  // is not known until B_parent calls PTRACE_GETEVENTMSG at PTRACE_EVENT_CLONE. Between
-  // the PTRACE_SYSCALL resume and that event, the child may send its FIRST ptrace stop to
-  // goroutine A's wait4() loop. Since dispatchCh[childPid] doesn't exist yet, goroutine A
-  // MUST buffer stops for unknown PIDs in a `pendingStops sync.Map` (key=hostPID int,
-  // value=chan wstatus [buffered]; T_ptrace sends to this channel, B_parent receives and
-  // drains it). **Do NOT use *[]wstatus** -- the pointer-to-slice pattern has a race:
-  // T_ptrace's append to *slice and B_parent's read of *slice via LoadAndDelete can race
-  // on the slice header (even though sync.Map safely delivers the pointer). Use a
-  // buffered channel instead: T_ptrace sends via `ch <- stop`. **B_CHILD drains pendingStops,
-  // NOT B_parent** (see "pendingStops drain" note in the three-goroutine model).
-  // When B_parent pre-creates dispatchCh[childPid] after PTRACE_EVENT_CLONE, it MUST ALSO
-  // pre-create doneCh[childPid] (a separate chan struct{}) at the SAME TIME as dispatchCh.
-  // B_CHILD drains pendingStops via `pendingStops.LoadAndDelete(childPid)` (atomic remove-and-return,
-  // available since Go 1.15) -- NOT `Load` followed by `Delete`. After LoadAndDelete returns,
-  // goroutine A can no longer append to the removed slice; new stops get a fresh entry.
-  // Using separate Load+Delete races with A's append and may lose stops.
-7. Supervisor: ptrace(PTRACE_SYSEMU, child, 0, 0)
-8. Supervisor: event loop
-```
+- T_ptrace holds `runtime.LockOSThread()` for the entire process lifetime (`PTRACE_O_EXITKILL` is per-thread; if T_ptrace's OS thread exits, all tracees get `SIGKILL`).  Panic recovery wraps the recovered value in `simulation.ErrSupervisorCrashed` and hands it to `Run` via `fatalCh`, then lets `runTPtrace` return normally -- letting the locked OS thread die naturally (per `runtime.LockOSThread`'s documented behaviour) rather than calling `os.Exit`/`syscall.Exit`, which would kill the whole host process rather than just this Simulation's guests.
+
+- `PTRACE_SETOPTIONS` installs `PTRACE_O_EXITKILL | PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK | PTRACE_O_TRACEEXEC | PTRACE_O_TRACEVFORK | PTRACE_O_TRACEEXIT | PTRACE_O_TRACEVFORKDONE | PTRACE_O_TRACESYSGOOD`.  Phase 2 adds `PTRACE_O_TRACESECCOMP`.
+
+- **Phase 1 `PTRACE_SYSCALL` model:** the spec originally called for `PTRACE_SYSEMU` throughout.  On Linux 6.6, calling `PTRACE_SYSCALL` from a `PTRACE_SYSEMU`-stopped tracee does NOT execute the syscall (returns -ENOSYS).  `kernel/entry/common.c` reads `work = READ_ONCE(current_thread_info()->syscall_work)` once at function entry; clearing `SYSCALL_WORK_SYSCALL_EMU` during the ptrace stop has no effect on the cached `work` snapshot that drives the skip decision.  The ptrace(2) man page correctly documents this: the syscall "will not be executed if the restart was using PTRACE_SYSEMU, regardless of any change made to registers at this point or how the tracee is restarted after this stop."  Phase 1 therefore uses `PTRACE_SYSCALL` for all resumes.  Intercepted syscalls redirect `ORIG_RAX` to `SYS_GETPID` at the entry stop and rewrite `RAX` at the exit stop.  `AwaitingPassthroughExit` tracks entry vs. exit.
+
+- **`PTRACE_GETEVENTMSG` race:** at `PTRACE_EVENT_CLONE`, the child's first stop may arrive before B_parent creates its channels.  `pendingStops sync.Map` buffers pre-birth stops; B_child drains it (not B_parent) at the start of its loop via `LoadAndDelete`.
+
+Phase 2 notes: add `PTRACE_O_TRACESECCOMP`; at `PTRACE_EVENT_SECCOMP` stops resume with `PTRACE_CONT`.  The `AwaitingPassthroughExit` flag still applies on Phase 2 intermediate `PTRACE_SYSCALL` paths (sendto address restoration, bind/connect mangling, etc.).
 
 **Orphan reaping:** the supervisor is the real kernel parent of all guest processes (via ptrace).  When a guest process exits without reaping its children, those children become orphans at the virtual process model level.  At the real kernel level, the supervisor (as their kernel parent) receives `SIGCHLD` and reaps them via `wait4`.  The supervisor removes the orphaned processes from the virtual process table and synthesizes any required `SIGCHLD` to the virtual grandparent.  No user action is required -- the supervisor handles all orphan cleanup transparently, regardless of whether virtual PID 1 of the namespace has exited.  For short-lived commands like `simulacra run tar ...`, this means the supervisor correctly cleans up any subprocesses that tar spawned, with no tini/dumb-init required.
 
@@ -1772,7 +1676,7 @@ Test binaries without `TestMain` still work -- they get the ptrace fallback auto
 
 **Implicit fallback logging:** when the runtime selects Phase 1 because shim was not registered, it logs once at `info` level suggesting `MaybeShim()`.  This is not a warning -- the fallback is intentionally supported and fully correct, just slower.
 
-**Explicit ptrace opt-in:** `WithPtraceBackend()` (a `SimulationOption`) forces Phase 1 for the simulation regardless of shim registration.  Useful for debugging (every syscall stop is visible and inspectable), benchmarking Phase 1 vs Phase 2, regression-testing the ptrace path, or running on platforms that have ptrace but not seccomp-unotify (WSL1, LX zones, certain containerised CI environments).  When `WithPtraceBackend()` is set, the info-level fallback log is suppressed -- the choice was explicit.
+**Explicit ptrace opt-in:** `Config.PtraceBackend bool` forces Phase 1 for the simulation regardless of shim registration.  Useful for debugging (every syscall stop is visible and inspectable), benchmarking Phase 1 vs Phase 2, regression-testing the ptrace path, or running on platforms that have ptrace but not seccomp-unotify (WSL1, LX zones, certain containerised CI environments).  When set, the info-level fallback log is suppressed -- the choice was explicit.
 
 **Phase 2 `main.go` refactor:** the inline shimFlag check in `main.go` becomes a single `runtime.MaybeShim()` call, moving the logic into the library where embedders share it.
 
@@ -4468,45 +4372,12 @@ simulacra intercepts at the syscall level, catching both cases.  For vDSO interc
 // (kill() calls on stale virtual TIDs, getppid() returning non-existent parents).
 //
 // At the PTRACE_EVENT_EXEC stop (which fires AFTER execve completes, BEFORE the guest
-// runs any code in the new image), the auxv is on the guest's stack. The algorithm finds
-// AT_SYSINFO_EHDR by walking the stack directly (do NOT read /proc/PID/auxv -- it gives
-// values but no writable address, and its parsed output must NOT be used to index the
-// on-stack auxv because parseAuxv may skip/reorder entries). Zero the value in-place.
+// runs any code in the new image), the auxv is on the guest's stack. Walk the stack
+// directly (do NOT read /proc/PID/auxv -- writable address not available there) to find
+// AT_SYSINFO_EHDR (33) and zero its value field in-place via process_vm_writev.
 // With AT_SYSINFO_EHDR=0, glibc/musl fall back to the syscall path for clock_gettime,
 // gettimeofday, and time() -- all of which we then intercept.
-//
-// Pseudocode (Step 1 eliminated: /proc/PID/auxv not needed; stack walk finds + zeroes directly):
-//
-//   // Step 2: locate auxv on guest stack (RSP → argc → argv[] → NULL → envp[] → NULL → auxv)
-//   regs := ptrace(PTRACE_GETREGS, pid)
-//   rsp := regs.Rsp                       // points at argc (one word)
-//   argc := process_vm_readv(pid, rsp)    // read argc
-//   // Stack layout: argc | argv[0..argc-1] | NULL | envp[0..N] | NULL | auxv...
-//   // Step past argc(1) + argv+argv_NULL(argc+1) words = skip to envp[0]:
-//   envpStart := rsp + 8 + uint64(argc+1)*8
-//   // Scan for the NULL that terminates envp (there are TWO NULLs in stack: one after argv,
-//   // one after envp -- we already skipped the argv-NULL above, so we find the envp-NULL):
-//   auxvAddr := envpStart
-//   for {
-//       if readU64(pid, auxvAddr) == 0 { auxvAddr += 8; break }  // found envp NULL terminator
-//       auxvAddr += 8
-//   }
-//   // auxvAddr now points to the first auxv entry
-//
-//   // Step 3: scan raw stack memory from auxvAddr to find AT_SYSINFO_EHDR.
-//   // Do NOT use slice index from parsed auxv (parseAuxv may skip/reorder entries).
-//   // Scan 16-byte entries {type uint64, value uint64} in little-endian order:
-//   for addr := auxvAddr; ; addr += 16 {
-//       var entry [16]byte
-//       process_vm_readv(pid, addr, entry[:])
-//       typ := binary.LittleEndian.Uint64(entry[0:8])
-//       if typ == 0 { break }  // AT_NULL terminates the vector
-//       if typ == 33 {          // AT_SYSINFO_EHDR
-//           // Zero the value field (bytes 8-15 of this on-stack entry)
-//           process_vm_writev(pid, addr+8, []byte{0,0,0,0,0,0,0,0})
-//           break
-//       }
-//   }
+// See `pkg/ptrace.zeroAuxvSysinfoEhdr` for the implementation.
 ```
 
 **vDSO disablement (zeroing `AT_SYSINFO_EHDR`) is performed unconditionally at every `execve()`, regardless of `--time`/`--time-mode`.** This is required to support dynamic clock virtualization (see below).  The cost -- forcing `clock_gettime()` through the syscall path instead of the vDSO -- is real (~10-50µs per call vs. ~1-5ns), but it is the only way to guarantee that a clock virtualization activated mid-simulation is seen by all processes including those already running.  Workloads that call time functions at extreme frequency (millions/sec) will see a regression; this is an accepted tradeoff for correctness.
@@ -5729,7 +5600,7 @@ Standard BPF programs from libseccomp emit a compact form: one `BPF_JEQ` per sys
 
   **Important:** Mode 2 runtime behavior (clockOwned=true, advancing clock via monotonicAnchor) does NOT imply TimeModeRunning -- Mode 2 can also occur from TimeModePaused after a guest clock_settime(), in which case getrandom is STILL intercepted (TimeMode remains TimeModePaused).
 
-  **Do NOT intercept based solely on `--time` being specified**: Mode 2 (`--time +1h --time-mode running`) is not reproducible and getrandom passthrough is correct there.  Add to the interception set with a check for `sim.RootTimeNS.clockOwned && sim.TimeMode != TimeModeRunning`.  (`sim.TimeMode` is the `Simulation.TimeMode` field set by `WithTimeMode()`.  `sim.RootTimeNS.clockOwned` is true when the guest or operator has taken clock ownership.)
+  **Do NOT intercept based solely on `--time` being specified**: Mode 2 (`--time +1h --time-mode running`) is not reproducible and getrandom passthrough is correct there.  Add to the interception set with a check for `sim.RootTimeNS.clockOwned && sim.TimeMode != TimeModeRunning`.  (`sim.TimeMode` is the `Simulation.TimeMode` field set from `Config.TimeMode`).  `sim.RootTimeNS.clockOwned` is true when the guest or operator has taken clock ownership.)
 
 - **`prctl(PR_SET_NAME, name)` / `prctl(PR_GET_NAME, name)` (set/get thread comm):** intercept and store in `tracedThread.comm [16]byte` (NUL-terminated, max 15 chars + NUL -- use [16]byte not string to avoid per-event allocation; see tracedThread struct definition).  Used for `/proc/PID/comm` and `/proc/PID/status` Name: field.  Without interception, the real kernel updates the thread's comm which shows correctly in the host's `/proc/hostPID/comm`, but the virtual `/proc/PID/comm` must be served from the stored value.
 
@@ -5777,12 +5648,7 @@ Standard BPF programs from libseccomp emit a compact form: one `BPF_JEQ` per sys
 
 - Network: `socket`, `bind`, `connect`, `sendmsg`, `recvmsg`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `sendmmsg` (syscall 307 -- multi-message send; same address mangling and SCM_* rewriting as `sendmsg`, applied to each message header in the `mmsghdr` array; **return value: the COUNT of messages successfully sent, NOT total bytes**: `sendmmsg`'s return value differs from `sendmsg`; for Phase 1-4 passthrough the kernel provides the correct count via PTRACE_SYSCALL exit stop; for Phase 5+ supervisor-held sockets, call the real `sendmmsg(hostFD, mmsghdr, vlen, flags)` and write its return value (message count) to RAX), `recvmmsg` (syscall 299 -- multi-message recv; same SCM_CREDENTIALS/SCM_RIGHTS rewriting as `recvmsg`; glibc uses `recvmmsg` for DNS resolution, Go runtime for network I/O; **ADDITIONALLY: the abstract socket address (`msg_name`) in EACH element of the `mmsghdr` array must be unmangled**: loop over all `mmsghdr[0..vlen-1]` and unmangle each `msg_hdr.msg_name` that contains a mangled abstract socket path, exactly as `recvfrom`/ `recvmsg` unmangle `msg_name`.  Failure to loop will leave mangled peer addresses in multi-message receives, breaking D-Bus and DNS peer-address-based authentication.)  -- **`SO_PEERCRED` requires rewriting returned credentials** for **Phase 1 socket() -- use PTRACE_SYSCALL passthrough**: in Phase 1 (no USER_NOTIF), when the guest calls `socket()`, resume with PTRACE_SYSCALL to let the kernel create the real socket fd in the guest's kernel fd table.  At the exit stop, read RAX to get the new guestKernelFD, register it in the VirtualFD table as fdKindReal (VirtualFD == guestKernelFD).  Set `awaitingPassthroughExit=true` before PTRACE_SYSCALL; clear at exit stop.  This maintains the Phase 1 VirtualFD == guestKernelFD invariant for sockets.
 
-  **Phase 2-4 socket() USER_NOTIF response -- use NOTIF_ADDFD to assign a known fd number** (see §Networking -- Netlink server for the architecture; see §Security Model -- `SECCOMP_IOCTL_NOTIF_ADDFD` for ordering invariants, ENOENT cleanup, and race handling; below is the socket-handler-specific protocol)**:** `socket()` is in the interception set and hits USER_NOTIF in Phase 2.  Do NOT use `SECCOMP_USER_NOTIF_FLAG_CONTINUE` for socket() in Phase 2-4 -- FLAG_CONTINUE lets the kernel pick an arbitrary fd number that the supervisor cannot observe, making it impossible to register the fd in the VirtualFD table.  Instead, use `SECCOMP_IOCTL_NOTIF_ADDFD`:
-
-  1. Create the real socket in the SUPERVISOR's process: `unix.Socket(domain, type, proto)` → gives supervisor a hostFD.
-  2. Use `SECCOMP_IOCTL_NOTIF_ADDFD` with `SECCOMP_ADDFD_FLAG_SETFD` to inject that hostFD into the guest's kernel fd table at a supervisor-chosen fd number (allocated from the VirtualFD allocator).
-  3. Respond with `NOTIF_SEND(return=chosenFdNum, error=0)` -- on Linux 5.14+, combine steps 2 and 3 with `SECCOMP_ADDFD_FLAG_SEND`.  On 5.9-5.13, call ADDFD first, then NOTIF_SEND separately.
-  4. Register `VirtualFD = chosenFdNum` with `fdKindReal` in the VirtualFD table.
+  **Phase 2-4 socket() USER_NOTIF response -- use NOTIF_ADDFD to assign a known fd number** (see §Networking -- Netlink server for the architecture; see §Security Model -- `SECCOMP_IOCTL_NOTIF_ADDFD` for ordering invariants, ENOENT cleanup, and race handling; below is the socket-handler-specific protocol)**:** `socket()` is in the interception set and hits USER_NOTIF in Phase 2.  Do NOT use `SECCOMP_USER_NOTIF_FLAG_CONTINUE` for socket() in Phase 2-4 -- FLAG_CONTINUE lets the kernel pick an arbitrary fd number that the supervisor cannot observe, making it impossible to register the fd in the VirtualFD table.  Instead, use `SECCOMP_IOCTL_NOTIF_ADDFD`: (1) Create the real socket in the SUPERVISOR's process: `unix.Socket(domain, type, proto)` → gives supervisor a hostFD.  (2) Use `SECCOMP_IOCTL_NOTIF_ADDFD` with `SECCOMP_ADDFD_FLAG_SETFD` to inject that hostFD into the guest's kernel fd table at a supervisor-chosen fd number (allocated from the VirtualFD allocator).  (3) Respond with `NOTIF_SEND(return=chosenFdNum, error=0)` -- on Linux 5.14+, combine steps (2) and (3) with `SECCOMP_ADDFD_FLAG_SEND`.  On 5.9-5.13, call ADDFD first, then NOTIF_SEND separately.  (4) Register `VirtualFD = chosenFdNum` with `fdKindReal` in the VirtualFD table.
 
   **Phase 5+ note:** in Phase 5+, keep the supervisor's hostFD as the backing fd (don't close it after injection) -- the supervisor needs it for `epoll`, `send`, `recv`, etc. In Phase 2-4, close the supervisor's hostFD after injection (the guest's kernel-table copy is sufficient; supervisor doesn't need its own copy).  This two-step approach (create in supervisor + inject) gives the supervisor full control over the fd number AND maintains VirtualFD == guestKernelFD invariant for Phase 2-4.
 
@@ -6384,7 +6250,7 @@ The plugin system uses a unified registry.  Built-in implementations (overlay fi
 
 This principle applies specifically to the extension point interfaces -- `FilesystemPlugin`, `DevicePlugin`, and `SyscallPlugin`.  Core simulation infrastructure (`/proc`, `/sys`, and `/dev` virtualization, the cgroup tree, PID translation, and credential management) is integral to `Simulation` and not implemented through the plugin registry; these subsystems have deep shared state that makes plugin-style isolation impractical.
 
-**Built-in plugin configuration:** built-in plugins do not use the `--plugin name=path[...]` CLI flag (they have no external binary path).  Built-in plugins are configured via their own dedicated CLI flags (e.g., the overlay filesystem plugin is configured by `--overlay`, `--root`, etc.; the VXLAN plugin by `--network=vxlan:...`).  The `WithPlugin(name, path, config)` API is for EXTERNAL plugins only.  Built-in plugins are always active and accept configuration only via the flags or SimulationOptions specific to them.  No general-purpose built-in plugin config mechanism exists; each built-in defines its own configuration surface.
+**Built-in plugin configuration:** built-in plugins do not use the `--plugin name=path[...]` CLI flag (they have no external binary path).  Built-in plugins are configured via their own dedicated CLI flags (e.g., the overlay filesystem plugin is configured by `--overlay`, `--root`, etc.; the VXLAN plugin by `--network=vxlan:...`).  The `WithPlugin(name, path, config)` API is for EXTERNAL plugins only.  Built-in plugins are always active and accept configuration only via the flags or Config fields specific to them.  No general-purpose built-in plugin config mechanism exists; each built-in defines its own configuration surface.
 
 This means:
 
@@ -6795,10 +6661,11 @@ Tests that use the `runtime` package API to spin up a real supervisor, run real 
 
 ```go
 func TestEchoHello(t *testing.T) {
-    rt := runtime.New(
-        runtime.WithUser(0, 0),
-        runtime.WithOverlay(t.TempDir()),  // t.TempDir() cleans up automatically
-    )
+    rt := supervisor.New(simulation.Config{
+        VirtualUID: 0,
+        VirtualGID: 0,
+        Mounts:     []simulation.MountSpec{simulation.BindMount(t.TempDir(), "/").AsOverlay()},
+    })
     defer rt.Close()
     out, err := rt.Run(context.Background(), "echo", "hello")
     require.NoError(t, err)
@@ -6806,11 +6673,12 @@ func TestEchoHello(t *testing.T) {
 }
 
 func TestCgroupV1Detection(t *testing.T) {
-    rt := runtime.New(
-        runtime.WithCgroupMode(runtime.CgroupV1),
-        runtime.WithUser(0, 0),
-        runtime.WithOverlay(t.TempDir()),
-    )
+    rt := supervisor.New(simulation.Config{
+        CgroupMode: simulation.CgroupV1,
+        VirtualUID: 0,
+        VirtualGID: 0,
+        Mounts:     []simulation.MountSpec{simulation.BindMount(t.TempDir(), "/").AsOverlay()},
+    })
     defer rt.Close()
     // Run the exact detection sequence Moby performs, via the library
     out, err := rt.Run(context.Background(), "stat", "-f", "/sys/fs/cgroup")
@@ -7092,7 +6960,7 @@ All flags must have completion via cobra's `ValidArgsFunction` or `RegisterFlagC
 
 - **`--time`**: offer a static hint list to guide format: `@<unix-timestamp>` (e.g. `@1704067200`), `+1h30m` (duration offset), `2006-01-02T15:04:05Z` (RFC3339).  These are not completions per se but examples that appear in the completion menu with descriptions.  Use `cobra.ShellCompDirectiveNoFileComp` with a `ValidArgsFunction` returning the example tokens with short descriptions (e.g. `"@1234567890\tUnix timestamp"`, `"+1h\tDuration offset"`, `"2006-01-02T15:04:05Z\tRFC3339"`).  The user types the actual value; the examples guide format without pretending to enumerate valid values.
 
-- **Boolean flags** (`--read-only`, `--env-clear`): no value completion needed (cobra handles them transparently).  Note: `--env-clear` suppresses the implicit `WithEnviron(os.Environ())` call; it is not a "clear function" in the library sense.
+- **Boolean flags** (`--read-only`, `--env-clear`): no value completion needed (cobra handles them transparently).  Note: `--env-clear` suppresses the implicit `Config.Environ = os.Environ()` assignment; it is not a "clear function" in the library sense.
 
 - **`--in-memory`** (once-only flag, NOT a simple boolean): no value completion needed, but note that it must be registered as an integer counter or custom `Value` (not `BoolVar`) to enforce the "at most once" invariant -- see cobra implementation note in the `--in-memory` flag spec.  (cobra handles boolean flags transparently).
 
@@ -7266,6 +7134,28 @@ type PtraceEngine interface {
 // MemoryAccess abstracts cross-process memory operations.
 // Linux fast path: process_vm_readv/writev (one syscall, no /proc overhead).
 // Fallback: /proc/PID/mem (always available on any Linux-compatible platform).
+//
+// Implemented in Phase 1 (Linux only, pkg/ptrace/mem.go): readMem/writeMem
+// are concrete functions, not yet wired to this interface -- there is only
+// one platform to abstract over so far.  They probe once, lazily, whether
+// process_vm_readv actually works (some hardened/minimal kernel builds
+// omit CONFIG_CROSS_MEMORY_ATTACH even on Linux >= 4.8, returning ENOSYS
+// despite the syscall being unconditionally seccomp-allowed -- seccomp
+// policy and kernel implementation are different questions; Docker's SBX
+// agent-sandboxing product is a real deployment target that hits exactly
+// this), cache the result process-wide, and fall back to pread/pwrite on
+// /proc/<pid>/mem for the rest of the process lifetime.
+// `Config.MemAccessBackend` (`simulation.MemAccessAuto` / `MemAccessProcessVM`
+// / `MemAccessProcfs`) lets a caller force either path explicitly, for
+// debugging or for regression-testing the fallback on a host where the
+// fast path also works -- same pattern as `Config.PtraceBackend`.
+//
+// To extend to a real second platform (illumos LX zones, FreeBSD
+// linuxulator, WSL1): promote readMemProcessVM/writeMemProcessVM and
+// readMemProcfs/writeMemProcfs into the two arms of this interface, gated
+// by build tag per platform instead of by runtime probe -- those platforms
+// lack process_vm_readv/writev entirely, so there is nothing to probe; the
+// choice is static, not host-dependent like the Linux case.
 type MemoryAccess interface {
     Read(pid int, addr uintptr, buf []byte) error
     Write(pid int, addr uintptr, buf []byte) error
@@ -7575,18 +7465,17 @@ const (
     // value exists; the NewSimulation error prevents external misuse.
     CgroupVirtual                   // virtual-only; no real kernel enforcement; fallback when
                                     // supervisor cannot write host cgroup.subtree_control (EPERM).
-                                    // **NOT user-selectable via `--cgroup-mode` or `WithCgroupMode`.**
+                                    // **NOT user-selectable via `--cgroup-mode` or `Config.CgroupMode`.**
                                     // This is an internal runtime fallback only; the valid user-facing
-                                    // values for both the CLI flag and `WithCgroupMode` are V2, V1, Hybrid.
-                                    // **User-facing enforcement:** `WithCgroupMode(CgroupVirtual)`
+                                    // values for both the CLI flag and Config.CgroupMode are V2, V1, Hybrid.
+                                    // **User-facing enforcement:** `Config{CgroupMode: CgroupVirtual}`
                                     // compiles (the type permits it) but `NewSimulation` MUST return
-                                    // an error for USER-SUPPLIED values: "CgroupVirtual is not a valid
-                                    // user-selectable cgroup mode; valid values are CgroupV2, CgroupV1,
-                                    // CgroupHybrid". **INTERNAL use only:** the cgroup detection logic
-                                    // inside `NewSimulation` itself MAY set `sim.CgroupMode =
-                                    // CgroupVirtual` AFTER the user-option validation passes -- the
-                                    // validation only applies to the user-facing `WithCgroupMode()` call,
-                                    // not to the internal runtime fallback that sets the field directly.
+                                    // an error: "CgroupVirtual is not a valid user-selectable cgroup mode;
+                                    // valid values are CgroupV2, CgroupV1, CgroupHybrid".
+                                    // **INTERNAL use only:** the cgroup detection logic inside
+                                    // `NewSimulation` itself MAY set `sim.CgroupMode = CgroupVirtual`
+                                    // AFTER the user-option validation passes -- the validation only applies
+                                    // to the user-supplied Config.CgroupMode, not to the internal fallback.
                                     // **Presentation mode is determined by --cgroup-mode flag, NOT
                                     // hardcoded to v2.** If --cgroup-mode=v2 (or default), presents
                                     // CGROUP2_SUPER_MAGIC and v2 format. If --cgroup-mode=v1, presents
@@ -8315,12 +8204,11 @@ type Simulation struct {
                                    // The Mode 1→2 transition triggered by guest clock_settime sets
                                    // RootTimeNS.clockOwned=true but does NOT change TimeMode --
                                    // TimeMode is the operator's intent, clockOwned is runtime state.
-                                   // **Default-mode logic (applied in NewSimulation, not in WithTimeMode):**
-                                   // if timeModeExplicit==false AND a TimeSpec was provided via WithTime,
-                                   // NewSimulation sets TimeMode=TimeModePaused for absolute specs and
-                                   // TimeMode=TimeModeRunning for relative specs. If timeModeExplicit==true,
-                                   // the explicitly-set value wins regardless of TimeSpec type.
-    timeModeExplicit bool          // true when WithTimeMode was explicitly called; false = apply default
+                                   // **Default-mode logic (applied in NewSimulation):**
+                                   // if Config.TimeMode==0 (TimeModeRunning, the zero value) AND a TimeSpec
+                                   // was provided via Config.Time, NewSimulation sets TimeMode=TimeModePaused
+                                   // for absolute specs and TimeMode=TimeModeRunning for relative specs.
+                                   // If Config.TimeMode is set explicitly, the explicit value wins.
 
     // Cgroup
     CgroupRoot      *CgroupNode
@@ -8346,11 +8234,9 @@ type Simulation struct {
     VirtualGID    uint32
     KernelVer     KernelVersion
     UnameMachine  string          // machine field for uname(); resolved at NewSimulation time from
-                                  // host uname() if WithUnameMachine("") or not called. NOT per-UTS-
+                                  // host uname() if Config.UnameMachine == "" at NewSimulation time. NOT per-UTS-
                                   // namespace; all processes see the same value. Read-only after init.
-    Hostname      string          // config-time initial hostname (init only -- do NOT read after NewSimulation)
-    Domainname    string          // config-time initial NIS domainname (init only); defaults to "(none)"
-                                  // if WithDomainname was not called. Do NOT read after NewSimulation.
+    // Hostname and Domainname are consumed from Config at NewSimulation time to seed RootUTSNS; they are not stored on Simulation.
 
     // Plugin registry
     Plugins     *PluginRegistry
@@ -8392,7 +8278,9 @@ type Simulation struct {
 }
 ```
 
-**Constructor:** `NewSimulation(opts ...SimulationOption) (*Simulation, error)` uses functional options (see CLI/library UX conventions).  All nested types (`PIDNamespace`, `MountNamespace`, `NetworkNamespace`, `CgroupNode`, `Residual`, `PluginRegistry`) are initialized eagerly in `NewSimulation`.  No lazy initialization -- the Simulation is fully usable immediately after construction.
+**Constructor:** `NewSimulation(cfg Config) (*Simulation, error)` validates `cfg` fully and initializes all nested types (`PIDNamespace`, `MountNamespace`, `NetworkNamespace`, `CgroupNode`, `Residual`, `PluginRegistry`) eagerly.  No lazy initialization -- the Simulation is fully usable immediately after construction.
+
+**NewSimulation invariant:** `NewSimulation` is the validation step; `Runtime.Run` performs all irreversible resource acquisition.  Config consistency checks, host-path existence checks, and plugin type validation all happen in `NewSimulation`.  Ptrace setup, seccomp BPF installation, kernel object allocation, and guest process launch all happen in `Run`.  This split enables dry-run validation (`NewSimulation` only, discard result) without acquiring any resources.
 
 **Typed enums for policy flags:**
 
@@ -8423,17 +8311,18 @@ const (
 
 type UnknownSyscallPolicy int
 const (
-    UnknownSyscallEnosysLog      UnknownSyscallPolicy = iota  // log + ENOSYS (DEFAULT)
-    UnknownSyscallPassthroughLog                              // log + passthrough
+    UnknownSyscallPassthroughLog UnknownSyscallPolicy = iota  // log + passthrough (DEFAULT; zero value)
+    UnknownSyscallEnosysLog                                   // log + ENOSYS
     UnknownSyscallEnosys                                      // ENOSYS without logging
     UnknownSyscallPassthrough                                 // passthrough silently
 )
 
 type ResidualMode int
 const (
-    ResidualModeOn        ResidualMode = iota  // default for type=bind; follows mount writability
-    ResidualModeOff                      // suppress user-configured Residual (aliases: false, ignore)
-    ResidualModeRO                       // force read-only Residual regardless of mount mode
+    ResidualModeDefault   ResidualMode = iota  // apply type-appropriate default (zero value): bind→on, tmpfs→off
+    ResidualModeOn                             // enable Residual tracking, following mount writability
+    ResidualModeOff                            // suppress user-configured Residual (aliases: false, ignore)
+    ResidualModeRO                             // force read-only Residual regardless of mount mode
     // Future: ResidualModeRecursive and ResidualModeRORecursive will be added when
     // parent-directory Residual traversal is implemented.
 )
@@ -8444,101 +8333,72 @@ const (
 func ReadWrite() MountOpt
 ```
 
-**SimulationOption functions (every CLI flag has a corresponding option):**
+**Config fields (every CLI flag that affects simulation behaviour has a corresponding field):**
 
 ```go
-// MountOpt is a functional option for mount configuration.
-// Core options (typed, always available):
-func ReadOnly() MountOpt                    // ,ro -- applies to any type
-func Overlay() MountOpt                     // ,overlay -- any type; layer rather than replace
-func Residual(mode ResidualMode) MountOpt              // residual= -- bind only; startup error on tmpfs unless ResidualModeOff
-// Tmpfs-specific options (startup error if used on type=bind or plugin types):
-func TmpfsSize(bytes int64) MountOpt        // size= in bytes (0 = no limit)
-func TmpfsInodes(n int64) MountOpt          // nr_inodes= (0 = no limit)
-func TmpfsMode(mode fs.FileMode) MountOpt   // mode= initial permissions (e.g. 0o1777)
-func TmpfsUID(uid uint32) MountOpt          // uid= owner UID
-func TmpfsGID(gid uint32) MountOpt          // gid= owner GID
-func TmpfsNoAtime() MountOpt                // noatime
-func TmpfsRelatime() MountOpt               // relatime
-func TmpfsStrictatime() MountOpt            // strictatime
-func TmpfsNoExec() MountOpt                 // noexec
-func TmpfsNoSUID() MountOpt                 // nosuid
-func TmpfsNoDev() MountOpt                  // nodev
-func TmpfsOpt(key, value string) MountOpt   // pass-through for mpol=/huge= and future tmpfs options
-// Plugin-specific options (stringly-typed; validated at NewSimulation when the plugin is loaded):
-func PluginOpt(key, value string) MountOpt  // pass-through for plugin-defined mount options
+// Config holds all construction-time settings. The zero value produces a simulation with
+// sensible defaults. Pass to NewSimulation; use Runtime.Run to execute.
+type Config struct {
+    // --- Mount configuration ---
+    InMemory bool         // position-independent writable tmpfs as topmost dst=/ layer; singleton
+    ReadOnly bool         // true → mounts default to ro unless explicitly rw via MountSpec.ReadOnly
+    Mounts   []MountSpec  // ordered mount list; declaration order = overlay stack order per dst
 
-// MountSpec is a fully-specified mount. Construct via typed helpers, not struct literals.
-// type=bind: requires Src; type=tmpfs: Src must be empty.
-// type=<plugin-name>: keys/values validated at runtime by the plugin.
-type MountSpec struct { /* opaque */ }
-func BindMount(src, dst string, opts ...MountOpt) MountSpec
-func TmpfsMount(dst string, opts ...MountOpt) MountSpec
-func PluginMount(mountType, dst string, opts ...MountOpt) MountSpec
+    // --- MountSpec construction helpers ---
+    // func BindMount(src, dst string) MountSpec
+    // func TmpfsMount(dst string) MountSpec
+    // func (m MountSpec) AsOverlay() MountSpec
+    // func (m MountSpec) RO() MountSpec          -- sets ReadOnly = &true
+    // func (m MountSpec) RW() MountSpec          -- sets ReadOnly = &false
+    // func (c *Config) AddOverlay(path string)   -- shorthand for cfg.Mounts = append(cfg.Mounts, BindMount(path, "/").AsOverlay())
 
-// Mount configuration (mirrors CLI --mount and shorthands):
-func WithMount(m MountSpec) SimulationOption          // canonical
-func WithRoot(path string) SimulationOption    // equivalent to WithMount(BindMount(path, "/")).
-                                               // The non-overlay mount at dst=/ is always the
-                                               // base layer (position-independent per layer rules).
-                                               // This position-independence applies equally when
-                                               // called as WithMount(BindMount(path, "/")) -- both
-                                               // forms are treated identically by NewSimulation.
-                                               // `WithRoot` is the idiomatic form; both are valid.
-                                               // Calling WithRoot twice, or any combination of two
-                                               // non-overlay mounts at dst=/ (WithRoot + WithMount,
-                                               // or two WithMount calls) is a NewSimulation error:
-                                               // "duplicate base mount at '/': only one non-overlay
-                                               // mount is allowed per destination."
-                                               // To make the root read-only, use:
-                                               // WithMount(BindMount(path, "/", ReadOnly())).
-func WithOverlay(path string) SimulationOption // shorthand: WithMount(BindMount(path, "/", Overlay()))
-func WithInMemory() SimulationOption           // position-independent always-upper; once only;
-                                               // calling twice causes NewSimulation to return
-                                               // an error (not panic): errors.New("WithInMemory
-                                               // called more than once; the in-memory layer may
-                                               // only be specified once per simulation")
-func WithTmpfs(dst string) SimulationOption    // shorthand: WithMount(TmpfsMount(dst))
-// For mount options use functional options: WithMount(BindMount(path, "/", ReadOnly(), Overlay()))
-func WithReadOnly() SimulationOption                  // bind mounts default to ro; compatible with WithInMemory
+    // --- Identity ---
+    VirtualUID uint32     // --user UID
+    VirtualGID uint32     // --user GID
+    SupplementaryGroups []uint32   // supplementary GIDs; wiring into sharedCreds.virtualGroups is Phase 2
+    Hostname   string     // --hostname; "" inherits from host
+    Domainname string     // "" uses "(none)" (not the host NIS domain)
+    Environ    []string   // base environment (nil → empty; CLI sets os.Environ() unless --env-clear)
+    Workdir    string     // initial working directory; "" uses "/"
 
-// Identity:
-func WithUser(uid, gid uint32) SimulationOption
-// Library API gap: WithSupplementaryGroups does not exist -- library users cannot set
-// supplementary groups via the Go API. The OCI runtime path (config.json
-// process.user.additionalGids) is the only current mechanism. See the --user flag
-// definition for full context. This is documented future work.
-func WithHostname(hostname string) SimulationOption
-func WithDomainname(domainname string) SimulationOption
-func WithEnviron(env []string) SimulationOption       // set the environment baseline from a []string (e.g. os.Environ());
-                                                      // position-independent: always applied as the base before any WithEnv/WithEnvUnset;
-                                                      // calling it more than once is a NewSimulation error:
-                                                      // "WithEnviron called more than once; use WithEnv(key, val) to add or
-                                                      // override individual variables after setting the baseline."
-                                                      // CLI layer calls WithEnviron(os.Environ()) unless --env-clear is set.
-                                                      // **Budget note:** calling WithEnviron([]string{}) or WithEnviron(nil)
-                                                      // DOES consume the once-only budget. To get an empty environment without
-                                                      // consuming the budget, simply do NOT call WithEnviron -- the library
-                                                      // default is already an empty environment. Calling WithEnviron([]string{})
-                                                      // then WithEnviron(os.Environ()) is a NewSimulation error.
-                                                      // **Conditional env pattern:** to use envList if non-nil, else os.Environ():
-                                                      //   if envList != nil {
-                                                      //     opts = append(opts, WithEnviron(envList))
-                                                      //   } else {
-                                                      //     opts = append(opts, WithEnviron(os.Environ()))
-                                                      //   }
-                                                      // Do NOT call both -- exactly ONE call to WithEnviron per simulation.
-func WithEnv(key, val string) SimulationOption        // repeatable; last-wins on duplicate keys; layers over WithEnviron baseline
-func WithEnvUnset(key string) SimulationOption        // repeatable; no-op if key not present; layers over WithEnviron baseline
-func WithWorkdir(path string) SimulationOption        // calling more than once is a NewSimulation
-                                                      // error: "WithWorkdir called more than once;
-                                                      // specify working directory only once."
+    // --- Capabilities ---
+    CapAdd  []Capability  // --cap-add
+    CapDrop []Capability  // --cap-drop
+
+    // --- Ulimits ---
+    Ulimits []UlimitEntry // --ulimit; see UlimitEntry
+
+    // --- Timing ---
+    Time     string    // RFC3339 absolute or relative offset (+1h, -30m); "" = real wall clock
+    TimeMode TimeMode  // zero value = TimeModeRunning
+
+    // --- Runtime ---
+    CgroupMode      CgroupMode           // zero value = CgroupV2; CgroupVirtual → NewSimulation error
+    KernelVer       KernelVersion        // zero value → auto-detect from host
+    UnameMachine    string               // "" → auto-detect from host
+    UnknownSyscall  UnknownSyscallPolicy // zero value = UnknownSyscallPassthroughLog
+    AbstractSockets AbstractSocketPolicy // zero value = AbstractSocketIsolateLog
+    PIDHost         bool                 // --pid=host
+    Plugins         *PluginRegistry      // nil → no plugins
+
+    // TODO: ExtraOptions -- escape hatch for plugin-contributed construction-time options; no concrete use case yet
+}
+
+// UlimitEntry is one ulimit entry in Config.Ulimits.
+type UlimitEntry struct {
+    Resource UlimitResource
+    Soft     uint64  // use math.MaxUint64 for RLIM_INFINITY
+    Hard     uint64
+}
+```
+
+```go
 // Capability identifies a Linux capability using its kernel integer code.
 // Values are generated from linux/uapi/linux/capability.h. Code-generate via:
 //   go generate ./pkg/capability/  (produces capability_linux_amd64.go)
 // Sentinel: CapAll (-1) maps to the CLI "ALL" value.
 // Use ParseCapability for dynamic/config-file input; use the typed constants for
-// static callers. This follows the ParseTimeMode/ParseKernelVersion pattern.
+// static callers.
 type Capability int
 const (
     // Generated; values correspond to CAP_* in linux/capability.h (same as iota would give)
@@ -8554,10 +8414,11 @@ const (
 )
 // ParseCapability parses CLI/config strings ("net_admin", "CAP_NET_ADMIN", "ALL").
 // Case-insensitive; strips optional "CAP_" prefix. Returns CapAll for "ALL".
-// Exported so callers can validate capability names before calling WithCapAdd.
+// Exported so callers can validate capability names before setting Config.CapAdd/CapDrop.
 func ParseCapability(s string) (Capability, error)
-func WithCapAdd(caps ...Capability) SimulationOption
-func WithCapDrop(caps ...Capability) SimulationOption
+// Config.CapAdd []Capability  -- --cap-add; added to all four cap sets
+// Config.CapDrop []Capability -- --cap-drop; removed from all four cap sets
+
 // UlimitResource identifies a resource limit using kernel integer codes (RLIMIT_* constants).
 // Library users use the typed constants; the CLI layer calls ParseUlimitResource to convert
 // Docker-compatible string names ("nofile", "nproc", etc.) to the typed form.
@@ -8582,18 +8443,14 @@ const (
 )
 func (r UlimitResource) String() string  // returns Docker-compatible name or "unknown(N)"
 func ParseUlimitResource(s string) (UlimitResource, error)  // "nofile" → RLIMIT_NOFILE etc.
-func WithUlimit(resource UlimitResource, soft, hard uint64) SimulationOption // use math.MaxUint64 for RLIM_INFINITY
-// soft > hard: NewSimulation returns an error: "invalid ulimit for <resource>: soft limit
-// (<soft>) must not exceed hard limit (<hard>)."
+// Config.Ulimits []UlimitEntry -- --ulimit; use math.MaxUint64 for RLIM_INFINITY.
+// soft > hard: NewSimulation returns an error.
 // NOTE: RLIMIT_SIGPENDING (=11) and RLIMIT_MSGQUEUE (=12) are accepted and stored in
 // sharedRlimits but NOT enforced via real prlimit64 injection. Virtual tracking only.
 // See --ulimit flag spec for the reasoning.
 // RLIMIT_NICE (=13), RLIMIT_RTPRIO (=14), RLIMIT_RTTIME (=15): accepted, stored in
 // sharedRlimits, AND enforced via real prlimit64 injection (unlike SIGPENDING/MSGQUEUE which
-// are virtual-only). These are per-process limits safe to inject:
-// - RLIMIT_NICE: ceiling on setpriority(); requires CAP_SYS_NICE to set above default
-// - RLIMIT_RTPRIO: ceiling on real-time scheduling priority; requires CAP_SYS_NICE
-// - RLIMIT_RTTIME: max real-time CPU microseconds before SIGKILL; enforced by kernel scheduler
+// are virtual-only). These are per-process limits safe to inject.
 // Virtual enforcement: getrlimit returns the stored value; prlimit64(hostTGID, resource,
 // &new, &old) injects into the guest's kernel thread.
 
@@ -8623,77 +8480,54 @@ func (t TimeSpec) Truncated() bool         // true if the input had sub-nanoseco
 // truncation is not an error: the value is still usable and TimeSpec.Truncated() reports it.
 // The CLI binding layer emits a warning when Truncated() is true. Library callers inspect
 // Truncated() directly rather than re-parsing the input string.
-// ParseTime error format: errors returned by ParseTime are wrapped by the CLI binding layer
-// as "invalid --time value `<input>`: <ParseTime error>". ParseTime itself returns a bare
-// error (e.g., "unparseable date format: <reason>"); the CLI binding layer adds the prefix.
-// Library callers who call ParseTime directly receive the bare error without the CLI prefix.
 func ParseTime(s string) (TimeSpec, error)  // exported; validate before NewSimulation
-func WithTime(ts TimeSpec) SimulationOption
-func WithTimeMode(mode TimeMode) SimulationOption     // TimeMode: TimeModeRunning|TimeModePaused|TimeModeStopped
+// Config.Time string   -- --time VALUE (RFC3339 or relative); "" = real wall clock
+// Config.TimeMode TimeMode -- --time-mode; zero value = TimeModeRunning
 
 // Runtime configuration:
-func WithCgroupMode(mode CgroupMode) SimulationOption
-// WithCgroupWritable does not exist -- CgroupWritable is auto-detected from RuntimeCaps
-// (set by NewSimulation based on whether /sys/fs/cgroup is mounted read-write). There is no
-// user-configurable flag or SimulationOption for it: it reflects an environmental capability
-// (Docker's --security-opt writable-cgroups), not an operator preference.
+// Config.CgroupMode CgroupMode -- --cgroup-mode; zero value = CgroupV2; CgroupVirtual → error
+// CgroupWritable is auto-detected at NewSimulation time (whether /sys/fs/cgroup is rw).
+// There is no Config field for it: it reflects an environmental capability, not an operator preference.
 // ParseKernelVersion parses a "M.m[.p]" string (same rules as --kernel-version). Exported so
-// library callers can validate format before calling WithKernelVersion and get a clear error at
+// library callers can validate format before setting Config.KernelVer and get a clear error at
 // input-validation time rather than at NewSimulation time.
-// **Empty string special case:** ParseKernelVersion("") returns an error (empty string is not
-// a valid version format). Do NOT call ParseKernelVersion before WithKernelVersion("") --
-// the empty string is the "auto-detect host version" sentinel for WithKernelVersion only.
-// Pattern: if ver == "" { use WithKernelVersion("") directly } else { use ParseKernelVersion(ver) first }
+// **Empty string / zero value:** the zero value of KernelVersion causes NewSimulation to
+// auto-detect from the host kernel -- equivalent to not specifying --kernel-version.
+// Pattern: if ver == "" { leave Config.KernelVer at zero } else { parse and assign }
 func ParseKernelVersion(ver string) (KernelVersion, error)
-func WithKernelVersion(ver string) SimulationOption  // format: "M.m[.p]" (e.g., "5.15" or "5.15.0");
-                                                      // PATCH is optional (same as CLI --kernel-version).
-                                                      // Same validation rules as CLI: minimum 2.6,
-                                                      // rc suffixes rejected, M.m.p-only format.
-                                                      // NewSimulation returns error on invalid format,
-                                                      // version below 2.6, or rc suffix present.
-                                                      // Default when not called: auto-detect host
-                                                      // kernel version at NewSimulation time (same
-                                                      // as CLI default). WithKernelVersion("") is
-                                                      // treated as "not called" → auto-detect.
-func WithPlugin(name, path string, config map[string]string) SimulationOption
+// Config.KernelVer KernelVersion -- --kernel-version; format: "M.m[.p]" (e.g., "5.15" or "5.15.0");
+// PATCH is optional. Same validation rules as CLI: minimum 2.6, rc suffixes rejected.
+// NewSimulation returns error on invalid format, version below 2.6, or rc suffix present.
+// Config.Plugins *PluginRegistry -- --plugin; nil = no plugins.
 // Experimental: the plugin API is subject to breaking changes.
-// Duplicate plugin names: if WithPlugin is called twice with the same name, NewSimulation
-// returns an error (same as the CLI duplicate-name startup error rule).
-func WithPIDHost() SimulationOption                   // --pid host
-func WithUnameMachine(arch string) SimulationOption   // --uname-machine
-// **Empty string sentinel:** WithUnameMachine("") is equivalent to not calling this option
-// -- NewSimulation auto-detects from the host uname(). Unlike WithKernelVersion(""), this
-// sentinel is NOT documented with an explicit warning because it is the natural Go zero-value
-// default. Implementors: if arch == "", skip the WithUnameMachine flag and let auto-detect run.
-// WithEnvClear does not exist -- the library default is already an empty environment.
-// The CLI's --env-clear flag suppresses the automatic WithEnviron(os.Environ()) call; it
-// has no library equivalent because omitting WithEnviron() achieves the same effect.
+// Duplicate plugin names: NewSimulation returns an error.
+// Config.PIDHost bool -- --pid=host
+// Config.UnameMachine string -- --uname-machine; "" = auto-detect from host uname()
+// Config.Environ is the library default: empty (not os.Environ()). The CLI layer sets
+// Config.Environ = os.Environ() unless --env-clear is set. Library callers set it explicitly.
 // ParseAbstractSocketPolicy parses a CLI string (e.g. "isolate+log") to AbstractSocketPolicy.
-// Exported for library callers validating user input before calling WithAbstractSockets.
+// Exported for library callers validating user input before setting Config.AbstractSockets.
 func ParseAbstractSocketPolicy(s string) (AbstractSocketPolicy, error)
-func WithAbstractSockets(policy AbstractSocketPolicy) SimulationOption  // --abstract-sockets
+// Config.AbstractSockets AbstractSocketPolicy -- --abstract-sockets; zero value = AbstractSocketIsolateLog
 // ParseUnknownSyscallPolicy parses a CLI string (e.g. "enosys+log") to UnknownSyscallPolicy.
-// Exported for library callers validating user input before calling WithUnknownSyscall.
+// Exported for library callers validating user input before setting Config.UnknownSyscall.
 func ParseUnknownSyscallPolicy(s string) (UnknownSyscallPolicy, error)
-func WithUnknownSyscall(policy UnknownSyscallPolicy) SimulationOption   // --unknown-syscall
-// Note: WithRoot and WithOverlay do not accept a mode option. To express --root /foo:ro
-// or --overlay /foo:ro, use: WithMount(BindMount("/foo", "/", ReadOnly())) or
-// WithMount(BindMount("/foo", "/", ReadOnly(), Overlay())) respectively. This is an intentional
-// API design choice: the `:ro`/`:rw` suffix on the shorthand flags is expressible via the
-// MountOpt system (ReadOnly(), ReadWrite()), which fulfils the "every CLI flag → SimulationOption"
-// requirement. The shorthand helpers (WithRoot, WithOverlay) omit mode for brevity; the full
-// form is always available via WithMount.
+// Config.UnknownSyscall UnknownSyscallPolicy -- --unknown-syscall; zero value = UnknownSyscallPassthroughLog
+// Note: to express --root /foo:ro or --overlay /foo:ro in the library API, use:
+//   BindMount("/foo", "/").RO()           -- root read-only
+//   BindMount("/foo", "/").RO().AsOverlay() -- overlay read-only
+// The `:ro`/`:rw` suffix on the shorthand CLI flags maps to .RO()/.RW() on MountSpec.
 ```
 
-Every CLI flag that affects simulation behaviour MUST have a corresponding `SimulationOption`.  Flags that do not affect simulation behaviour (diagnostic/logging flags: `--log-level`, `--log-output`, `--color`) have no `SimulationOption` equivalent -- they are CLI-layer concerns.  A `MountSpec` with no corresponding `With*` shorthand would be a smell: if the pattern is common enough to warrant a CLI shorthand, it warrants a typed helper.
+Every CLI flag that affects simulation behaviour MUST have a corresponding `Config` field.  Flags that do not affect simulation behaviour (diagnostic/logging flags: `--log-level`, `--log-output`, `--color`) have no `Config` equivalent -- they are CLI-layer concerns.
 
-**Hostname/Domainname wiring in NewSimulation (REQUIRED):** After applying all options, copy config-time `sim.Hostname` and `sim.Domainname` into `sim.RootUTSNS.hostname` and `.domainname`, then NEVER read `sim.Hostname`/`sim.Domainname` again after NewSimulation returns.
+**Hostname/Domainname wiring in NewSimulation (REQUIRED):** Read `cfg.Hostname` and `cfg.Domainname` and copy them into `sim.RootUTSNS.hostname` and `.domainname`.
 
-**CRITICAL for Domainname:** if `sim.Domainname == ""` (i.e., `WithDomainname()` was never called), set `RootUTSNS.domainname = "(none)"` (NOT the empty string).  An empty string would delegate to the host's NIS domain via the delegation chain, leaking the host domain into the simulation -- exactly the behaviour the spec prohibits (line ~479).  The default domainname must be `"(none)"`, not `""` (delegation).  All subsequent hostname/domainname access must go through `process.utsNS.hostname` (live state).  NOT doing this wiring means `RootUTSNS.hostname` starts empty and every `gethostname()` returns "".
+**CRITICAL for Domainname:** if `cfg.Domainname == ""`, set `RootUTSNS.domainname = "(none)"` (NOT the empty string).  An empty string would delegate to the host's NIS domain via the delegation chain, leaking the host domain into the simulation -- exactly the behaviour the spec prohibits (line ~479).  The default domainname must be `"(none)"`, not `""` (delegation).  All subsequent hostname/domainname access must go through `process.utsNS.hostname` (live state).  NOT doing this wiring means `RootUTSNS.hostname` starts empty and every `gethostname()` returns "".
 
-**UnameMachine wiring in NewSimulation (REQUIRED):** After applying all options, if `sim.UnameMachine == ""` (WithUnameMachine not called, or called with ""), call the real `uname()` to read the host machine string and store it in `sim.UnameMachine`.  This must be done at NewSimulation time -- machine architecture is static for the lifetime of the supervisor.
+**UnameMachine wiring in NewSimulation (REQUIRED):** After applying Config, if `cfg.UnameMachine == ""` (not set or set to the empty string), call the real `uname()` to read the host machine string and store it in `sim.UnameMachine`.  This must be done at NewSimulation time -- machine architecture is static for the lifetime of the supervisor.
 
-**WithTime + WithTimeMode default in NewSimulation (REQUIRED):** The CLI applies a time-mode default that depends on the type of time value.  `NewSimulation` MUST apply the same logic: if `WithTime` was called with an absolute timestamp AND `WithTimeMode` was NOT explicitly provided, default `sim.TimeMode` to `TimeModePaused`.  If `WithTime` was called with a duration offset AND `WithTimeMode` was NOT explicitly provided, `sim.TimeMode` remains `TimeModeRunning` (the struct zero-value default).  If `WithTimeMode` WAS explicitly provided, its value takes precedence regardless of the time spec type.  This mirrors the CLI behavior at the `--time-mode` flag definition (absolute → paused default; duration → running default).
+**Config.Time + Config.TimeMode default in NewSimulation (REQUIRED):** The CLI applies a time-mode default that depends on the type of time value.  `NewSimulation` MUST apply the same logic: if `Config.Time` is an absolute timestamp AND `Config.TimeMode == 0` (not explicitly set), default `sim.TimeMode` to `TimeModePaused`.  If `Config.Time` is a duration offset AND `Config.TimeMode == 0`, `sim.TimeMode` remains `TimeModeRunning` (the zero-value default).  If `Config.TimeMode` is non-zero (explicitly set), it takes precedence regardless of the time spec type.  This mirrors the CLI behavior (absolute → paused default; duration → running default).
 
 **Lifecycle:** The supervisor process runs until the initial guest process (virtual PID 1) exits.  When virtual PID 1 exits, the supervisor sends `SIGKILL` to all remaining guest processes in all namespaces (matching Linux behavior: init death collapses the process tree), waits for them to exit, then propagates virtual PID 1's exit status (see §CLI/library UX conventions -- exit code table for the full mapping including supervisor-reserved codes 1, 2, 125-127):
 

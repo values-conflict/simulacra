@@ -36,23 +36,35 @@ Run `goimports` (not just `gofmt`) to keep imports sorted and grouped:
 
 ### Line length
 
-There is no enforced limit, but prefer to keep lines under ~100 characters.  Break long function signatures, not long import paths.  Never shorten a name to fit a line.
+There is no enforced limit.  Break long function signatures, not long import paths.  Never shorten a name to fit a line.
+
+**Comments are exempt from any line length concern.** Wrapping a comment adds noise to diffs (adding one word can reflow an entire block) and signals nothing about structure.  Write comments as one long line, or use explicit `// - item` bullets for genuinely separate thoughts.  Never wrap a single thought across multiple lines.  A secondary benefit: single-line comments are grep-friendly -- `grep TODO` returns the complete thought in one output line.
+
+**Exported godoc uses two spaces after sentence terminators** (`. ` → `. `, same for `!` and `?`).  This applies to godoc and documentation prose where sentences are required.  It does not apply to inline comments, which should be fragments and therefore never end with a sentence terminator.
 
 ### Comments
 
 Comments are for the *why*, not the *what*.  If the code already says what it does, the comment adds nothing.
 
 ```go
-// Bad: the code already says this
-// Increment i by 1
+// bad: the code already says this
+// increment i by 1
 i++
 
-// Good: explains a non-obvious constraint
-// Skip the first byte -- the framing protocol reserves it as a version tag.
+// good: explains a non-obvious constraint
+// skip the first byte -- the framing protocol reserves it as a version tag
 data = data[1:]
 ```
 
-Exported identifiers need doc comments (`// TypeName ...` or `// FuncName ...`).  Unexported identifiers only need comments when the logic is subtle.
+Exported identifiers need doc comments (`// TypeName ...` or `// FuncName ...`). Unexported identifiers only need comments when the logic is subtle.
+
+**Two distinct comment styles coexist in this codebase:**
+
+- **Exported godoc comments** (immediately preceding exported symbols) follow standard idiomatic Go conventions: sentence case, terminal period, formal register. These appear in `go doc` output and must be readable in that context.
+
+- **All other comments** -- inline comments inside function bodies, unexported symbol comments, struct field annotations -- follow [Tianon's personal prose style](https://github.com/values-conflict/tianonfmt). The key rule: **fragments, not sentences**. Inline comments almost never contain complete sentences, which is intentional -- sentences require capitals, periods, and wrapping pressure. If you find yourself writing a sentence in an inline comment, it is usually a sign the thought should be a fragment, a short bullet, or moved to a godoc comment.
+
+---
 
 ## Design Principles
 
@@ -282,6 +294,8 @@ This pattern has concrete payoffs:
 - **Separation of concerns**: flag names, env var names, and output formatting are UI decisions that belong in `main`, not buried in library code.
 
 Avoid `os.Exit` anywhere except `main`.  A library that calls `os.Exit` cannot be used in a larger program without killing the whole process.  Similarly, avoid writing to `os.Stdout` or `os.Stderr` from library code -- accept an `io.Writer` parameter if output is needed, or return the data and let the caller decide what to do with it.
+
+**Constructor validates, Run executes.** The constructor (`New`, `NewClient`, etc.) validates config fully -- field consistency, host-path existence, plugin registration.  The execution method (`Run`, `Start`, `ListenAndServe`) does the irreversible work: acquiring resources, spawning processes, opening sockets.  This split enables dry-run validation (call the constructor, discard the result) without side effects.  Never acquire real resources or perform I/O in a constructor.
 
 ### Embeddable CLIs
 
