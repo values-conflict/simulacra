@@ -21,11 +21,11 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: tianon/actions/checkout@750c4ffe181f9b28019517bc64fb2fcdeb1dd404 # HEAD
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: tianon/actions/checkout/composite@581498642ee39d41dc3a801d22b3f7f42a95acc7 # HEAD
+      - uses: tianon/actions/setup-go@581498642ee39d41dc3a801d22b3f7f42a95acc7 # HEAD
         with:
           go-version: stable
-          cache-dependency-path: '**/go.sum'
+          #cache-dependency-path: '**/go.sum'
 
       - run: gofmt -s -w .
       # Locally: git diff (--exit-code is CI-only; locally you just want to see the diff)
@@ -56,6 +56,10 @@ jobs:
         run: go -C .go-tools tool govulncheck ../...
 
   test:
+    permissions:
+      contents: read
+      code-quality: write # https://github.blog/changelog/2026-05-26-code-coverage-in-pull-requests-is-now-in-public-preview/ -> https://github.com/actions/upload-code-coverage
+      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -64,14 +68,14 @@ jobs:
     env:
       # Prevent Go from silently upgrading the toolchain when testing the go.mod floor.
       GOTOOLCHAIN: local
-      GOCOVERDIR: .coverage
+      GOCOVERDIR: ${{ github.workspace }}/.coverage
     steps:
-      - uses: tianon/actions/checkout@750c4ffe181f9b28019517bc64fb2fcdeb1dd404 # HEAD
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: tianon/actions/checkout/composite@581498642ee39d41dc3a801d22b3f7f42a95acc7 # HEAD
+      - uses: tianon/actions/setup-go@581498642ee39d41dc3a801d22b3f7f42a95acc7 # HEAD
         with:
           go-version: ${{ !endsWith(matrix.go, 'go.mod') && matrix.go || '' }}
           go-version-file: ${{ endsWith(matrix.go, 'go.mod') && matrix.go || '' }}
-          cache-dependency-path: '**/go.sum'
+          #cache-dependency-path: '**/go.sum'
 
       - run: go vet ./...
 
@@ -84,12 +88,28 @@ jobs:
         # this exercises load-bearing platform code that can vary by Go version.
         run: go test -tags posix_trap -coverpkg=./... -race -count=1 ./... -args -test.gocoverdir="$GOCOVERDIR"
 
+      - name: go tool covdata percent
+        run: go tool covdata percent -i "$GOCOVERDIR"
+        if: matrix.go != 'stable'
+
       - name: coverage.out
         run: go tool covdata textfmt -i "$GOCOVERDIR" -o coverage.out
         if: matrix.go == 'stable'
 
       - name: coverage.html
         run: go tool cover -html=coverage.out -o coverage.html
+        if: matrix.go == 'stable'
+
+      - name: cobertura.xml
+        run: go -C .go-tools tool gocover-cobertura -path .. < coverage.out > cobertura.xml
+        if: matrix.go == 'stable'
+
+      - name: upload cobertura.xml
+        uses: actions/upload-code-coverage@b51da2c3c1b23e04d2d6477cfc34350b1f5cd3e9 # v1
+        with:
+          file: cobertura.xml
+          language: Go
+          label: code-coverage/go
         if: matrix.go == 'stable'
 
       - name: upload coverage.out

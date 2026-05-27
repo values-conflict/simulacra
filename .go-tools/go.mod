@@ -3,6 +3,7 @@ module github.com/values-conflict/simulacra/.go-tools
 go 1.25.0
 
 tool (
+	github.com/boumenot/gocover-cobertura
 	github.com/google/go-licenses
 	golang.org/x/vuln/cmd/govulncheck
 	honnef.co/go/tools/cmd/staticcheck
@@ -10,6 +11,7 @@ tool (
 
 require (
 	github.com/BurntSushi/toml v1.4.1-0.20240526193622-a339e1f7089c // indirect
+	github.com/boumenot/gocover-cobertura v1.5.0 // indirect
 	github.com/emirpasic/gods v1.12.0 // indirect
 	github.com/go-logr/logr v1.2.0 // indirect
 	github.com/golang/groupcache v0.0.0-20210331224755-41bb18bfe9da // indirect
