@@ -53,10 +53,6 @@ jobs:
       - run: 'git diff --exit-code' # local: git diff (`--exit-code` is CI-only; locally you just want to see the diff)
 
   test:
-    permissions:
-      contents: read
-      code-quality: write # https://github.blog/changelog/2026-05-26-code-coverage-in-pull-requests-is-now-in-public-preview/ -> https://github.com/actions/upload-code-coverage
-      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -96,18 +92,6 @@ jobs:
       - name: coverage.html
         run: go tool cover -html=coverage.out -o coverage.html
         if: matrix.go == 'stable'
-
-      - name: cobertura.xml
-        run: go -C .go-tools tool gocover-cobertura -path .. < coverage.out > cobertura.xml
-        if: matrix.go == 'stable'
-
-      - name: upload cobertura.xml
-        uses: actions/upload-code-coverage@b51da2c3c1b23e04d2d6477cfc34350b1f5cd3e9 # v1
-        with:
-          file: cobertura.xml
-          language: Go
-          label: code-coverage/go
-        if: matrix.go == 'stable' && github.repository_owner == 'values-conflict'
 
       - name: upload coverage.out
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
