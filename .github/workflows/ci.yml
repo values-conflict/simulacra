@@ -107,7 +107,7 @@ jobs:
           file: cobertura.xml
           language: Go
           label: code-coverage/go
-        if: matrix.go == 'stable'
+        if: matrix.go == 'stable' && github.repository_owner == 'values-conflict'
 
       - name: upload coverage.out
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
