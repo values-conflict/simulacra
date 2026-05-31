@@ -2,28 +2,21 @@
 
 ## Reporting Vulnerabilities
 
-Use GitHub's [private vulnerability reporting](https://github.com/values-conflict/simulacra/security/advisories/new)
-to report security issues confidentially. We aim to acknowledge reports within 72 hours.
+Use GitHub's [private vulnerability reporting](https://github.com/values-conflict/simulacra/security/advisories/new) to report security issues confidentially.  We aim to acknowledge reports within 72 hours.
 
 For reports that are clearly out of scope (see below), a public GitHub issue is fine.
 
 ## Security Model
 
-simulacra is a **compatibility and capability-expansion tool** that also provides meaningful
-isolation guarantees — but those guarantees are not uniform across all dimensions.
+simulacra is a **compatibility and capability-expansion tool** that also provides meaningful isolation guarantees — but those guarantees are not uniform across all dimensions.
 
 ### The isolation invariant
 
-simulacra will not modify any kernel resource that is shared outside the supervised process
-tree. The outer container's UTS namespace, network namespace, cgroup hierarchy, kernel keyrings,
-and system-wide kernel state are never written on behalf of a guest, regardless of what syscalls
-the guest makes.
+simulacra will not modify any kernel resource that is shared outside the supervised process tree.  The outer container's UTS namespace, network namespace, cgroup hierarchy, kernel keyrings, and system-wide kernel state are never written on behalf of a guest, regardless of what syscalls the guest makes.
 
 ### Kernel-enforced vs supervisor-enforced isolation
 
-Some isolation is structurally enforced by the kernel. Some is enforced by the supervisor's own
-implementation. The distinction matters: kernel-enforced isolation holds even in the presence of
-supervisor bugs; supervisor-enforced isolation depends on correct implementation.
+Some isolation is structurally enforced by the kernel.  Some is enforced by the supervisor's own implementation.  The distinction matters: kernel-enforced isolation holds even in the presence of supervisor bugs; supervisor-enforced isolation depends on correct implementation.
 
 | Dimension | Default Docker | With `--cap-add SYS_ADMIN` |
 |---|---|---|
@@ -37,50 +30,32 @@ supervisor bugs; supervisor-enforced isolation depends on correct implementation
 | Keyring isolation | Supervisor-enforced (ENOSYS; virtual keyring planned) | Supervisor-enforced |
 | Credential (fakeroot) | Supervisor-enforced | Supervisor-enforced¹ |
 
-¹ In bare-host deployment with `CLONE_NEWUSER` available, credential isolation can be made
-kernel-enforced via a real user namespace. Docker blocks `CLONE_NEWUSER` via seccomp; this
-upgrade path applies to bare-host mode only and is tracked as future work.
+¹ In bare-host deployment with `CLONE_NEWUSER` available, credential isolation can be made kernel-enforced via a real user namespace.  Docker blocks `CLONE_NEWUSER` via seccomp; this upgrade path applies to bare-host mode only and is tracked as future work.
 
-The filesystem row covers **write containment only**: `openat2(RESOLVE_IN_ROOT)` is
-kernel-enforced, but overlay merging semantics (whiteouts, COW, upper/lower path resolution)
-remain supervisor-enforced at all deployment levels.
+The filesystem row covers **write containment only**: `openat2(RESOLVE_IN_ROOT)` is kernel-enforced, but overlay merging semantics (whiteouts, COW, upper/lower path resolution) remain supervisor-enforced at all deployment levels.
 
-For kernel-enforced dimensions, isolation holds even under supervisor bugs. For
-supervisor-enforced dimensions, isolation depends on correct implementation.
+For kernel-enforced dimensions, isolation holds even under supervisor bugs.  For supervisor-enforced dimensions, isolation depends on correct implementation.
 
-For kernel-enforced dimensions, isolation is a structural property that holds even under
-supervisor bugs. For supervisor-enforced dimensions, isolation is a correctness property of
-the implementation.
+For kernel-enforced dimensions, isolation is a structural property that holds even under supervisor bugs.  For supervisor-enforced dimensions, isolation is a correctness property of the implementation.
 
 ### Unknown syscall handling
 
-By default, simulacra returns `ENOSYS` for syscalls not in its interception set or explicit
-allow list, and logs them (`--unknown-syscall=enosys+log`). Unknown syscalls fail visibly
-rather than silently reaching the real kernel.
+By default, simulacra returns `ENOSYS` for syscalls not in its interception set or explicit allow list, and logs them (`--unknown-syscall=enosys+log`).  Unknown syscalls fail visibly rather than silently reaching the real kernel.
 
-`--unknown-syscall=passthrough+log` allows unrecognized syscalls to pass through to the real
-kernel. This mode exists for compatibility exploration; it is not appropriate when isolation
-matters.
+`--unknown-syscall=passthrough+log` allows unrecognized syscalls to pass through to the real kernel.  This mode exists for compatibility exploration; it is not appropriate when isolation matters.
 
 ### Supervisor hardening
 
 simulacra limits the blast radius of supervisor bugs by:
 
-- Dropping all capabilities not needed for ongoing operation after setup (retaining only
-  `CAP_MKNOD` and `CAP_CHOWN`; `CAP_NET_RAW` and `CAP_NET_ADMIN` additionally retained when
-  virtual networking is active; `CAP_SYS_PTRACE` is not required — `ptrace`/`process_vm_readv` are allowed
-  unconditionally by Docker's seccomp on kernel ≥ 4.8, and `PTRACE_TRACEME` needs no capability
-  from the parent — see deployment modes below for the minimal-capability form)
-- Confining all filesystem operations derived from guest-provided paths to the simulation's
-  upper layer using `openat2(RESOLVE_IN_ROOT)` — enforced by the kernel, not just by code
+- Dropping all capabilities not needed for ongoing operation after setup (retaining only `CAP_MKNOD` and `CAP_CHOWN`; `CAP_NET_RAW` and `CAP_NET_ADMIN` additionally retained when virtual networking is active; `CAP_SYS_PTRACE` is not required — `ptrace`/`process_vm_readv` are allowed unconditionally by Docker's seccomp on kernel ≥ 4.8, and `PTRACE_TRACEME` needs no capability from the parent — see deployment modes below for the minimal-capability form)
+- Confining all filesystem operations derived from guest-provided paths to the simulation's upper layer using `openat2(RESOLVE_IN_ROOT)` — enforced by the kernel, not just by code
 
-These mitigations do not eliminate the supervisor-bug risk inherent to userspace kernel
-emulation, but they structurally constrain what a compromised supervisor can do.
+These mitigations do not eliminate the supervisor-bug risk inherent to userspace kernel emulation, but they structurally constrain what a compromised supervisor can do.
 
 ### Deployment modes
 
-`--privileged` is **never recommended**. The following three forms cover the main deployment
-scenarios, from simplest to most hardened.
+`--privileged` is **never recommended**.  The following three forms cover the main deployment scenarios, from simplest to most hardened.
 
 **Standard** (the form shown in README — easy to get started):
 
@@ -106,16 +81,11 @@ docker run \
     /simulacra run --user 0:0 -- dockerd
 ```
 
-`CAP_SYS_PTRACE` is not required: `ptrace`, `process_vm_readv`, and `process_vm_writev` have
-an unconditional `SCMP_ACT_ALLOW` rule in Docker's default seccomp profile for kernel ≥ 4.8
-(simulacra's minimum), and simulacra uses `PTRACE_TRACEME` (the child opts in) rather than
-`PTRACE_ATTACH`, which requires no capability from the parent.
+`CAP_SYS_PTRACE` is not required: `ptrace`, `process_vm_readv`, and `process_vm_writev` have an unconditional `SCMP_ACT_ALLOW` rule in Docker's default seccomp profile for kernel ≥ 4.8 (simulacra's minimum), and simulacra uses `PTRACE_TRACEME` (the child opts in) rather than `PTRACE_ATTACH`, which requires no capability from the parent.
 
-`CAP_MKNOD` and `CAP_CHOWN` are required for full fakeroot support (device node creation and
-file ownership changes inside the simulation). Workloads that do neither may omit them.
+`CAP_MKNOD` and `CAP_CHOWN` are required for full fakeroot support (device node creation and file ownership changes inside the simulation).  Workloads that do neither may omit them.
 
-This form runs the outer container as root (no `--user`); `--cap-drop ALL` drops everything
-else, and the listed caps are effective because the process UID is 0.
+This form runs the outer container as root (no `--user`); `--cap-drop ALL` drops everything else, and the listed caps are effective because the process UID is 0.
 
 **Maximal simulation lockdown** (strongest isolation for the simulation):
 
@@ -129,75 +99,37 @@ docker run \
     /simulacra run --user 0:0 -- dockerd
 ```
 
-With `--cap-add SYS_ADMIN`, Docker's built-in capability-gated seccomp rules allow all
-namespace creation syscalls — PID, UTS, IPC, network, and mount namespace isolation all become
-kernel-enforced. The simulacra seccomp profile additionally enables full Phase 2 interception
-(replacing Docker's ERRNO rules for `mount`, `unshare`, and hostname syscalls with
-`SECCOMP_RET_USER_NOTIF`) and restricts syscalls guests do not legitimately need. Use
-`simulacra operator seccomp-profile` to inspect or extract the profile.
+With `--cap-add SYS_ADMIN`, Docker's built-in capability-gated seccomp rules allow all namespace creation syscalls — PID, UTS, IPC, network, and mount namespace isolation all become kernel-enforced.  The simulacra seccomp profile additionally enables full Phase 2 interception (replacing Docker's ERRNO rules for `mount`, `unshare`, and hostname syscalls with `SECCOMP_RET_USER_NOTIF`) and restricts syscalls guests do not legitimately need.  Use `simulacra operator seccomp-profile` to inspect or extract the profile.
 
-`--cap-add NET_RAW` enables `AF_PACKET` raw socket access for simulacra's virtual networking
-layer. `CAP_NET_RAW` is in Docker's default capability set; this flag makes the requirement
-explicit. Without it, virtual networking falls back to the socket-proxy backend (TCP/UDP only,
-no ICMP or guest raw socket external reach).
+`--cap-add NET_RAW` enables `AF_PACKET` raw socket access for simulacra's virtual networking layer.  `CAP_NET_RAW` is in Docker's default capability set; this flag makes the requirement explicit.  Without it, virtual networking falls back to the socket-proxy backend (TCP/UDP only, no ICMP or guest raw socket external reach).
 
-Note: `--cap-add SYS_ADMIN` causes Docker to compile a more permissive BPF filter at
-container startup — the capability-gated ALLOW rules are included in the compiled program.
-This is a startup-time effect. Once running, simulacra cannot widen its own seccomp filter;
-seccomp filters are sealed and can only be made more restrictive. The custom profile works
-the same way: it replaces Docker's default filter at startup, not at runtime.
+Note: `--cap-add SYS_ADMIN` causes Docker to compile a more permissive BPF filter at container startup — the capability-gated ALLOW rules are included in the compiled program.  This is a startup-time effect.  Once running, simulacra cannot widen its own seccomp filter; seccomp filters are sealed and can only be made more restrictive.  The custom profile works the same way: it replaces Docker's default filter at startup, not at runtime.
 
-This is also the recommended form for **nested simulation** (simulacra running inside
-simulacra): when the inner simulacra uses real kernel namespaces, the outer supervisor can
-classify namespace-creating syscalls as `SCMP_ACT_ALLOW` rather than intercepting and
-emulating them, reducing overhead from ~10–50µs per syscall to near-zero BPF filter cost at
-each nesting level.
+This is also the recommended form for **nested simulation** (simulacra running inside simulacra): when the inner simulacra uses real kernel namespaces, the outer supervisor can classify namespace-creating syscalls as `SCMP_ACT_ALLOW` rather than intercepting and emulating them, reducing overhead from ~10–50µs per syscall to near-zero BPF filter cost at each nesting level.
 
 **`--security-opt seccomp=unconfined` (auto-hardened):**
 
-If you must disable Docker's seccomp entirely, simulacra detects the absence of an outer
-filter at startup (`prctl(PR_GET_SECCOMP) == 0`) and self-applies `contrib/seccomp.json`
-automatically. No operator action required — the effect is the same as the Recommended form
-above. Note: this is not a recommended deployment posture (prefer the Recommended form
-instead); it is a safety net for environments where `seccomp=unconfined` is required for
-other reasons.
+If you must disable Docker's seccomp entirely, simulacra detects the absence of an outer filter at startup (`prctl(PR_GET_SECCOMP) == 0`) and self-applies `contrib/seccomp.json` automatically.  No operator action required — the effect is the same as the Recommended form above.  Note: this is not a recommended deployment posture (prefer the Recommended form instead); it is a safety net for environments where `seccomp=unconfined` is required for other reasons.
 
 **Bare host (simulacra as a better chroot):**
 
-Running simulacra directly on the host — not inside a Docker container — positions it as a
-replacement for `chroot`: filesystem confinement plus syscall interception, virtual namespaces,
-and fakeroot, without requiring a privileged daemon or `CAP_SYS_CHROOT`. `PTRACE_TRACEME` needs
-no capability, so simulacra can run as an unprivileged user. With root or `CAP_SYS_ADMIN`
-available, all isolation dimensions become kernel-enforced and there are no outer seccomp
-constraints to work around. Auto-application of the seccomp profile also applies here
-(bare-host has no outer filter by definition).
+Running simulacra directly on the host — not inside a Docker container — positions it as a replacement for `chroot`: filesystem confinement plus syscall interception, virtual namespaces, and fakeroot, without requiring a privileged daemon or `CAP_SYS_CHROOT`.  `PTRACE_TRACEME` needs no capability, so simulacra can run as an unprivileged user.  With root or `CAP_SYS_ADMIN` available, all isolation dimensions become kernel-enforced and there are no outer seccomp constraints to work around.  Auto-application of the seccomp profile also applies here (bare-host has no outer filter by definition).
 
 ## Known Gaps and Limitations
 
-See [DESIGN.md § Security Model](DESIGN.md#security-model) for the complete gap analysis,
-including severity ratings and implementation status for each known isolation gap.
+See [DESIGN.md § Security Model](DESIGN.md#security-model) for the complete gap analysis, including severity ratings and implementation status for each known isolation gap.
 
 The two most important gaps to understand before deploying:
 
-- **`--unknown-syscall=passthrough+log`** causes unrecognized syscalls — including kernel
-  keyring operations — to execute on the real kernel unmediated. The default (`enosys+log`)
-  prevents this; passthrough mode is an explicit opt-in.
-- **Supervisor bugs break isolation.** simulacra is not designed to contain adversarial code
-  in the way that hardware virtualization can. A guest that exploits a supervisor bug can
-  potentially break all isolation guarantees.
+- **`--unknown-syscall=passthrough+log`** causes unrecognized syscalls — including kernel keyring operations — to execute on the real kernel unmediated.  The default (`enosys+log`) prevents this; passthrough mode is an explicit opt-in.
+- **Supervisor bugs break isolation.** simulacra is not designed to contain adversarial code in the way that hardware virtualization can.  A guest that exploits a supervisor bug can potentially break all isolation guarantees.
 
 ## What simulacra Does Not Provide
 
-- **Containment against adversarial guests that exploit supervisor bugs.** The supervisor has
-  full read/write access to guest process memory and is a large trusted computing base.
-- **Protection when the outer container has `CAP_SYS_PTRACE`.** A process that can ptrace the
-  supervisor can break all isolation.
-- **Resource exhaustion limits.** simulacra virtualizes `setrlimit`/`getrlimit`/`prlimit64`
-  so guests see correct virtual limits, but does not prevent guests from exhausting HOST
-  resources (fork bombs, unbounded memory). Use host-level cgroups or ulimits for containment.
+- **Containment against adversarial guests that exploit supervisor bugs.** The supervisor has full read/write access to guest process memory and is a large trusted computing base.
+- **Protection when the outer container has `CAP_SYS_PTRACE`.** A process that can ptrace the supervisor can break all isolation.
+- **Resource exhaustion limits.** simulacra virtualizes `setrlimit`/`getrlimit`/`prlimit64` so guests see correct virtual limits, but does not prevent guests from exhausting HOST resources (fork bombs, unbounded memory).  Use host-level cgroups or ulimits for containment.
 
 ## Plugins
 
-The plugin API is explicitly experimental. The security model for plugins — including trust
-boundaries, isolation guarantees, and capability grants — is not yet defined. Vulnerability
-reports about plugin isolation are welcome but may be deferred while the interface stabilizes.
+The plugin API is explicitly experimental.  The security model for plugins — including trust boundaries, isolation guarantees, and capability grants — is not yet defined.  Vulnerability reports about plugin isolation are welcome but may be deferred while the interface stabilizes.
