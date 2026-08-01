@@ -147,22 +147,26 @@ type UTSNamespace struct {
 
 Contrast with `VirtualTimeNS.clockOwned bool`: a clock CAN legitimately be owned AND have a zero-value epoch (Unix time 0 is a real, specific timestamp), so the bool is load-bearing there.  When in doubt: ask "is the zero-value of this field a valid, meaningful owned state?"  If yes, add the bool.  If no, let the value speak for itself.
 
-### Functional options and godoc discoverability
+### Config structs over functional options
 
-When building a set of related option generators, prefer **methods on the configuration type** (fluent builder) over free package-level functions.  Methods appear together in godoc under their type, and users discover them naturally via `.` autocomplete without needing to know naming conventions.
+For a closed, finite, spec-driven option space (e.g. Linux kernel ABI, OCI runtime spec), prefer a **plain `Config` struct** over functional options.  A `Config` struct puts all fields in one place in godoc, eliminates closure-per-field allocation overhead, and avoids the hidden-invariant problem where some options set unexported tracking fields (`timeModeExplicit`, `requestedCgroupMode`) that field-direct mutation silently bypasses.
+
+Functional options (`func WithX(v T) Option`) are appropriate when the option space is truly open-ended and grows over time across independent contributors.  When the set of options is known and bounded, a `Config` struct is simpler, more readable, and easier to reason about.
 
 ```go
-// Good: methods on MountSpec — godoc groups them under the type, autocomplete works
-func BindMount(src, dst string) MountSpec  { ... }
-func (m MountSpec) ReadOnly() MountSpec    { ... }
-func (m MountSpec) Overlay() MountSpec     { ... }
+// Good: all fields visible at a glance, zero allocations
+sim, err := NewSimulation(Config{
+    VirtualUID:   0,
+    VirtualGID:   0,
+    CgroupMode:   CgroupV2,
+    Mounts:       []MountSpec{BindMount("/data", "/").AsOverlay()},
+})
 
-WithMount(BindMount("/a", "/").ReadOnly().Overlay())
-
-// Fallback (consistent prefix) when a fluent builder is architecturally awkward —
-// e.g. simple named constants, not method chains:
-const UlimitNoFile UlimitResource = 7     // FooOptBar* prefix groups in godoc
+// Functional options — only when the option space is genuinely open-ended and multiple independent packages must contribute options to a type they don't own.
+// Example: a base logger package + independent middleware packages each providing With*.
 ```
+
+**Fluent builders on the config type are fine.** Methods on the configuration type (e.g. `MountSpec.ReadOnly()`, `MountSpec.AsOverlay()`) group naturally in godoc and work well with `.` autocomplete.  These are not the same as free-standing `With*` functional options — they mutate and return the same struct value.
 
 Avoid sub-packages for option types — they hurt discoverability (callers must know the package name to find anything) and make interface satisfaction across packages painful.  Use a consistent naming prefix (`FooOptBar`) as the fallback when methods on a type are genuinely awkward.  Bare package-level functions in a large package are the worst option: they scatter alphabetically with unrelated functions and cannot be discovered by browsing.
 
@@ -196,27 +200,20 @@ func (s *Store) Lookup(key string) (*Record, error)
 
 The same logic applies to functions that produce output: `func Render(w io.Writer, data any) error` composes with files, buffers, and HTTP writers without allocating an intermediate string.
 
-### Functional options for constructors
+### Constructors accept a Config struct
 
-When a constructor has more than ~3 optional parameters, prefer functional options over a config struct *only if* the options are truly independent and open-ended.  For a fixed, known set of config fields, a `Config` struct is simpler and more readable.
+When a constructor has more than ~3 optional parameters, pass a `Config` struct.  This is the default choice.  Functional options are only appropriate when the option space is genuinely open-ended and multiple independent packages must contribute options to a type they don't own.
 
 ```go
-// Config struct — good for finite, known configuration
 type Config struct {
     Timeout    time.Duration
     MaxRetries int
     BaseURL    string
 }
 func New(cfg Config) *Client { ... }
-
-// Functional options — good when callers come from different packages
-// and the option space grows over time
-type Option func(*client)
-func WithTimeout(d time.Duration) Option { return func(c *client) { c.timeout = d } }
-func New(opts ...Option) *Client { ... }
 ```
 
-Do not mix the two in the same constructor.
+Do not mix functional options and config structs in the same constructor.
 
 ### Error handling
 
