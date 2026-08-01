@@ -11,7 +11,7 @@ import (
 	"os"
 )
 
-// shimFlag is the internal argv[1] that activates shim mode — the Matrix (1999)
+// shimFlag is the internal argv[1] that activates shim mode -- the Matrix (1999)
 // reference: none of the kernel interfaces the guest sees are real.
 // This check must precede any CLI framework init; cobra treats unknown flags as
 // errors and would exit 2 before the branch fires.
@@ -38,7 +38,7 @@ func runCLI() {
 // Phase 1 (per §The Shim) but is never reached until Phase 2 switches from pure
 // ptrace to seccomp-unotify and activates the re-exec path.
 //
-// Coverage: Tier 3 only — requires a compiled binary and a real exec chain.
+// Coverage: Tier 3 only -- requires a compiled binary and a real exec chain.
 // Intentionally excluded from Tier 1/2 coverage.
 func shimMain() {
 	fmt.Fprintf(os.Stderr, "simulacra: shim path reached unexpectedly\n")

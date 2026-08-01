@@ -8,7 +8,7 @@ For reports that are clearly out of scope (see below), a public GitHub issue is 
 
 ## Security Model
 
-simulacra is a **compatibility and capability-expansion tool** that also provides meaningful isolation guarantees — but those guarantees are not uniform across all dimensions.
+simulacra is a **compatibility and capability-expansion tool** that also provides meaningful isolation guarantees -- but those guarantees are not uniform across all dimensions.
 
 ### The isolation invariant
 
@@ -48,8 +48,8 @@ By default, simulacra returns `ENOSYS` for syscalls not in its interception set 
 
 simulacra limits the blast radius of supervisor bugs by:
 
-- Dropping all capabilities not needed for ongoing operation after setup (retaining only `CAP_MKNOD` and `CAP_CHOWN`; `CAP_NET_RAW` and `CAP_NET_ADMIN` additionally retained when virtual networking is active; `CAP_SYS_PTRACE` is not required — `ptrace`/`process_vm_readv` are allowed unconditionally by Docker's seccomp on kernel ≥ 4.8, and `PTRACE_TRACEME` needs no capability from the parent — see deployment modes below for the minimal-capability form)
-- Confining all filesystem operations derived from guest-provided paths to the simulation's upper layer using `openat2(RESOLVE_IN_ROOT)` — enforced by the kernel, not just by code
+- Dropping all capabilities not needed for ongoing operation after setup (retaining only `CAP_MKNOD` and `CAP_CHOWN`; `CAP_NET_RAW` and `CAP_NET_ADMIN` additionally retained when virtual networking is active; `CAP_SYS_PTRACE` is not required -- `ptrace`/`process_vm_readv` are allowed unconditionally by Docker's seccomp on kernel ≥ 4.8, and `PTRACE_TRACEME` needs no capability from the parent -- see deployment modes below for the minimal-capability form)
+- Confining all filesystem operations derived from guest-provided paths to the simulation's upper layer using `openat2(RESOLVE_IN_ROOT)` -- enforced by the kernel, not just by code
 
 These mitigations do not eliminate the supervisor-bug risk inherent to userspace kernel emulation, but they structurally constrain what a compromised supervisor can do.
 
@@ -59,7 +59,7 @@ These are hard correctness and security requirements for syscall handler code.  
 
 #### Copy-once for guest memory
 
-All reads from guest process memory (`process_vm_readv` or equivalent) MUST happen exactly once per syscall dispatch, at entry, before any handling logic runs.  Work only from the resulting Go struct or byte slice — never re-read from guest memory after the initial copy.
+All reads from guest process memory (`process_vm_readv` or equivalent) MUST happen exactly once per syscall dispatch, at entry, before any handling logic runs.  Work only from the resulting Go struct or byte slice -- never re-read from guest memory after the initial copy.
 
 **Why:** the guest runs concurrently with the supervisor.  Memory that is read and validated may be modified by the guest before it is acted on.  This is the classic double-fetch / TOCTOU pattern and it is exploitable.
 
@@ -69,7 +69,7 @@ All reads from guest process memory (`process_vm_readv` or equivalent) MUST happ
 
 Any supervisor file open where the path is derived from a guest-provided argument MUST be routed through the VFS overlay pipeline.  Direct host `open`/`openat` calls using guest-derived path strings are forbidden.
 
-The VFS layer enforces this structurally via `os.Root` / `openat2(RESOLVE_IN_ROOT)`.  If a handler appears to need a host file open that bypasses the overlay, reconsider the design — do not add a direct open with a comment.
+The VFS layer enforces this structurally via `os.Root` / `openat2(RESOLVE_IN_ROOT)`.  If a handler appears to need a host file open that bypasses the overlay, reconsider the design -- do not add a direct open with a comment.
 
 Exceptions require an `// ISOLATION:` comment explaining which invariant was checked and why the bypass is safe.
 
@@ -77,7 +77,7 @@ Exceptions require an `// ISOLATION:` comment explaining which invariant was che
 
 `--privileged` is **never recommended**.  The following three forms cover the main deployment scenarios, from simplest to most hardened.
 
-**Standard** (the form shown in README — easy to get started):
+**Standard** (the form shown in README -- easy to get started):
 
 ```shell
 docker run \
@@ -119,21 +119,21 @@ docker run \
     /simulacra run --user 0:0 -- dockerd
 ```
 
-With `--cap-add SYS_ADMIN`, Docker's built-in capability-gated seccomp rules allow all namespace creation syscalls — PID, UTS, IPC, network, and mount namespace isolation all become kernel-enforced.  The simulacra seccomp profile additionally enables full Phase 2 interception (replacing Docker's ERRNO rules for `mount`, `unshare`, and hostname syscalls with `SECCOMP_RET_USER_NOTIF`) and restricts syscalls guests do not legitimately need.  Use `simulacra operator seccomp-profile` to inspect or extract the profile.
+With `--cap-add SYS_ADMIN`, Docker's built-in capability-gated seccomp rules allow all namespace creation syscalls -- PID, UTS, IPC, network, and mount namespace isolation all become kernel-enforced.  The simulacra seccomp profile additionally enables full Phase 2 interception (replacing Docker's ERRNO rules for `mount`, `unshare`, and hostname syscalls with `SECCOMP_RET_USER_NOTIF`) and restricts syscalls guests do not legitimately need.  Use `simulacra operator seccomp-profile` to inspect or extract the profile.
 
 `--cap-add NET_RAW` enables `AF_PACKET` raw socket access for simulacra's virtual networking layer.  `CAP_NET_RAW` is in Docker's default capability set; this flag makes the requirement explicit.  Without it, virtual networking falls back to the socket-proxy backend (TCP/UDP only, no ICMP or guest raw socket external reach).
 
-Note: `--cap-add SYS_ADMIN` causes Docker to compile a more permissive BPF filter at container startup — the capability-gated ALLOW rules are included in the compiled program.  This is a startup-time effect.  Once running, simulacra cannot widen its own seccomp filter; seccomp filters are sealed and can only be made more restrictive.  The custom profile works the same way: it replaces Docker's default filter at startup, not at runtime.
+Note: `--cap-add SYS_ADMIN` causes Docker to compile a more permissive BPF filter at container startup -- the capability-gated ALLOW rules are included in the compiled program.  This is a startup-time effect.  Once running, simulacra cannot widen its own seccomp filter; seccomp filters are sealed and can only be made more restrictive.  The custom profile works the same way: it replaces Docker's default filter at startup, not at runtime.
 
 This is also the recommended form for **nested simulation** (simulacra running inside simulacra): when the inner simulacra uses real kernel namespaces, the outer supervisor can classify namespace-creating syscalls as `SCMP_ACT_ALLOW` rather than intercepting and emulating them, reducing overhead from ~10–50µs per syscall to near-zero BPF filter cost at each nesting level.
 
 **`--security-opt seccomp=unconfined` (auto-hardened):**
 
-If you must disable Docker's seccomp entirely, simulacra detects the absence of an outer filter at startup (`prctl(PR_GET_SECCOMP) == 0`) and self-applies `contrib/seccomp.json` automatically.  No operator action required — the effect is the same as the Recommended form above.  Note: this is not a recommended deployment posture (prefer the Recommended form instead); it is a safety net for environments where `seccomp=unconfined` is required for other reasons.
+If you must disable Docker's seccomp entirely, simulacra detects the absence of an outer filter at startup (`prctl(PR_GET_SECCOMP) == 0`) and self-applies `contrib/seccomp.json` automatically.  No operator action required -- the effect is the same as the Recommended form above.  Note: this is not a recommended deployment posture (prefer the Recommended form instead); it is a safety net for environments where `seccomp=unconfined` is required for other reasons.
 
 **Bare host (simulacra as a better chroot):**
 
-Running simulacra directly on the host — not inside a Docker container — positions it as a replacement for `chroot`: filesystem confinement plus syscall interception, virtual namespaces, and fakeroot, without requiring a privileged daemon or `CAP_SYS_CHROOT`.  `PTRACE_TRACEME` needs no capability, so simulacra can run as an unprivileged user.  With root or `CAP_SYS_ADMIN` available, all isolation dimensions become kernel-enforced and there are no outer seccomp constraints to work around.  Auto-application of the seccomp profile also applies here (bare-host has no outer filter by definition).
+Running simulacra directly on the host -- not inside a Docker container -- positions it as a replacement for `chroot`: filesystem confinement plus syscall interception, virtual namespaces, and fakeroot, without requiring a privileged daemon or `CAP_SYS_CHROOT`.  `PTRACE_TRACEME` needs no capability, so simulacra can run as an unprivileged user.  With root or `CAP_SYS_ADMIN` available, all isolation dimensions become kernel-enforced and there are no outer seccomp constraints to work around.  Auto-application of the seccomp profile also applies here (bare-host has no outer filter by definition).
 
 ## Known Gaps and Limitations
 
@@ -141,7 +141,7 @@ See [DESIGN.md § Security Model](DESIGN.md#security-model) for the complete gap
 
 The two most important gaps to understand before deploying:
 
-- **`--unknown-syscall=passthrough+log`** causes unrecognized syscalls — including kernel keyring operations — to execute on the real kernel unmediated.  The default (`enosys+log`) prevents this; passthrough mode is an explicit opt-in.
+- **`--unknown-syscall=passthrough+log`** causes unrecognized syscalls -- including kernel keyring operations -- to execute on the real kernel unmediated.  The default (`enosys+log`) prevents this; passthrough mode is an explicit opt-in.
 - **Supervisor bugs break isolation.** simulacra is not designed to contain adversarial code in the way that hardware virtualization can.  A guest that exploits a supervisor bug can potentially break all isolation guarantees.
 
 ## What simulacra Does Not Provide
@@ -152,4 +152,4 @@ The two most important gaps to understand before deploying:
 
 ## Plugins
 
-The plugin API is explicitly experimental.  The security model for plugins — including trust boundaries, isolation guarantees, and capability grants — is not yet defined.  Vulnerability reports about plugin isolation are welcome but may be deferred while the interface stabilizes.
+The plugin API is explicitly experimental.  The security model for plugins -- including trust boundaries, isolation guarantees, and capability grants -- is not yet defined.  Vulnerability reports about plugin isolation are welcome but may be deferred while the interface stabilizes.
