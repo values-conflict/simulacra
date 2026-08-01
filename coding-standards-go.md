@@ -2,6 +2,8 @@
 
 This document covers code style, design philosophy, testing, and idiomatic patterns for Go projects.  It is intended for human contributors and LLM assistants alike.  Where LLMs tend to default to patterns from other languages (Java, TypeScript, Python), those patterns are called out explicitly.
 
+This document is intentionally project-generic so it can be reused across Go projects.  Keep examples and terminology generic — domain-specific concepts belong in project-specific docs, not here.
+
 ---
 
 ## Philosophy
@@ -70,7 +72,7 @@ type UserStore interface {
     GetUser(id int) (*User, error)
     SaveUser(u *User) error
 }
-type postgresUserStore struct { ... }
+type sqliteUserStore struct { ... }
 
 // Good: start with the concrete type
 type UserStore struct { db *sql.DB }
@@ -99,10 +101,10 @@ func NewClient(cfg Config) *Client
 Every type that claims to implement an interface gets a compile-time assertion adjacent to the type definition:
 
 ```go
-var _ simulacra.FilesystemPlugin = (*Ext4Plugin)(nil) // in ext4_plugin.go, top of file
+var _ Store = (*SQLiteStore)(nil)
 ```
 
-Fails to compile if `*Ext4Plugin` stops implementing `FilesystemPlugin`.  No test infrastructure required; this is the Go standard for this pattern.
+Fails to compile if `*SQLiteStore` stops implementing `Store`.  No test infrastructure required; this is the Go standard for this pattern.
 
 ### Small, focused packages
 
@@ -130,43 +132,45 @@ type Cache struct {
 
 Zero-value usefulness: design structs so that `var x T` is valid and sensible.  `sync.Mutex`, `bytes.Buffer`, and `sync.WaitGroup` all work at zero value.  Reach for this where it makes initialization simpler.
 
-**Zero-value as ownership sentinel.** Add a separate `fooSet bool` field alongside a value *only* when the zero-value of the field is a legitimately owned state.  When the zero-value is unambiguously "not set" — empty string, nil pointer, zero for a counter that cannot meaningfully be zero — the value itself carries the ownership state and the bool is redundant noise.
+**Zero-value as "explicitly set" sentinel.** Add a separate `fooSet bool` field alongside a value *only* when the zero-value of the field is a legitimately set value.  When the zero-value unambiguously means "not set" — empty string, nil pointer, zero for a counter that cannot meaningfully be zero — the value itself carries that information and the bool is redundant noise.
 
 ```go
 // Bad: bool is redundant because "" is never a valid hostname
-type UTSNamespace struct {
+type Config struct {
     hostname    string
     hostnameSet bool  // unnecessary — "" already means "not set"
 }
 
-// Good: "" delegates to parent; any non-empty value is owned
-type UTSNamespace struct {
-    hostname string  // "" = delegate to parent/host; non-empty = owned
+// Good: "" means "use default"; any non-empty value is explicitly set
+type Config struct {
+    hostname string  // "" = use default; non-empty = explicitly set
 }
 ```
 
-Contrast with `VirtualTimeNS.clockOwned bool`: a clock CAN legitimately be owned AND have a zero-value epoch (Unix time 0 is a real, specific timestamp), so the bool is load-bearing there.  When in doubt: ask "is the zero-value of this field a valid, meaningful owned state?"  If yes, add the bool.  If no, let the value speak for itself.
+When the zero-value is a valid set value (e.g. `Timeout` of `0` meaning "no timeout"), you have two options:
+
+- **`*T` (pointer)** — `nil` means unset.  One field, self-documenting, no sync risk.  Costs a nil check and an indirection on every access.  Prefer for config structs constructed once and read many times.
+- **`T` + `fooSet bool`** — direct value access, no nil checks, no allocation.  Costs a second field that can drift out of sync.  Prefer on hot paths, frequently copied structs, or where the struct must be comparable.
 
 ### Config structs over functional options
 
-For a closed, finite, spec-driven option space (e.g. Linux kernel ABI, OCI runtime spec), prefer a **plain `Config` struct** over functional options.  A `Config` struct puts all fields in one place in godoc, eliminates closure-per-field allocation overhead, and avoids the hidden-invariant problem where some options set unexported tracking fields (`timeModeExplicit`, `requestedCgroupMode`) that field-direct mutation silently bypasses.
+For a closed, finite, spec-driven option space, prefer a **plain `Config` struct** over functional options.  A `Config` struct puts all fields in one place in godoc, eliminates closure-per-field allocation overhead, and avoids the hidden-invariant problem where some options set unexported tracking fields that field-direct mutation silently bypasses.
 
 Functional options (`func WithX(v T) Option`) are appropriate when the option space is truly open-ended and grows over time across independent contributors.  When the set of options is known and bounded, a `Config` struct is simpler, more readable, and easier to reason about.
 
 ```go
 // Good: all fields visible at a glance, zero allocations
-sim, err := NewSimulation(Config{
-    VirtualUID:   0,
-    VirtualGID:   0,
-    CgroupMode:   CgroupV2,
-    Mounts:       []MountSpec{BindMount("/data", "/").AsOverlay()},
+client, err := NewClient(Config{
+    Timeout:    30 * time.Second,
+    MaxRetries: 3,
+    BaseURL:    "https://api.example.com",
 })
 
 // Functional options — only when the option space is genuinely open-ended and multiple independent packages must contribute options to a type they don't own.
 // Example: a base logger package + independent middleware packages each providing With*.
 ```
 
-**Fluent builders on the config type are fine.** Methods on the configuration type (e.g. `MountSpec.ReadOnly()`, `MountSpec.AsOverlay()`) group naturally in godoc and work well with `.` autocomplete.  These are not the same as free-standing `With*` functional options — they mutate and return the same struct value.
+**Fluent builders on the config type are discouraged but acceptable if they earn their weight.**  Methods on the configuration type (e.g. `Spec.ReadOnly()`, `Spec.AsOverlay()`) group naturally in godoc and work well with `.` autocomplete.  These are not the same as free-standing `With*` functional options — they mutate and return the same struct value.
 
 Avoid sub-packages for option types — they hurt discoverability (callers must know the package name to find anything) and make interface satisfaction across packages painful.  Use a consistent naming prefix (`FooOptBar`) as the fallback when methods on a type are genuinely awkward.  Bare package-level functions in a large package are the worst option: they scatter alphabetically with unrelated functions and cannot be discovered by browsing.
 
@@ -285,7 +289,7 @@ The payoff is that commands become testable as units: construct the struct, call
 
 Output should flow through an `io.Writer` field on the command struct, not directly to `os.Stdout`.  This is the seam that makes testing and embedding work: in production, pass `os.Stdout`; in tests, pass a `bytes.Buffer`.
 
-**CLI framework conventions must not leak.** Design every CLI decision — subcommand organization, naming, flag placement, error messages — from the user's perspective, not the framework's.  If a user or operator can tell which CLI library was used by looking at the command tree or help output, the UX has failed.  Users should never need to know or care that simulacra uses Cobra.
+**CLI framework conventions must not leak.** Design every CLI decision — subcommand organization, naming, flag placement, error messages — from the user's perspective, not the framework's.  If a user or operator can tell which CLI library was used by looking at the command tree or help output, the UX has failed.  For example, users should never need to know or care which CLI framework (Cobra, etc) this project uses.
 
 ### Concurrency
 
@@ -569,37 +573,15 @@ Package-level doc comments go in a file named `doc.go` (if the package is large)
 
 ---
 
-## Security Invariants
-
-These are hard correctness and security requirements for syscall handler code, not style preferences.  Violating them introduces TOCTOU vulnerabilities.
-
-### Copy-once for guest memory
-
-All reads from guest process memory (`process_vm_readv` or equivalent) MUST happen exactly once per syscall dispatch, at entry, before any handling logic runs.  Work only from the resulting Go struct or byte slice — never re-read from guest memory after the initial copy.
-
-**Why:** the guest runs concurrently with the supervisor.  Memory that is read and validated may be modified by the guest before it is acted on.  This is the classic double-fetch / TOCTOU pattern and it is exploitable.
-
-**API implication:** the syscall dispatcher must pass pre-copied argument structs to handlers, not raw guest addresses.  A handler receiving a `SyscallArgs` struct cannot accidentally re-read guest memory because the interface provides no way to do so.  Additional memory reads within a handler (e.g. reading an `iovec` array pointed to by a register argument) must go through a single-use `GuestMemReader` that returns a copy and cannot be called again for the same dispatch.
-
-### All guest-derived paths must route through the overlay
-
-Any supervisor file open where the path is derived from a guest-provided argument MUST be routed through the VFS overlay pipeline.  Direct host `open`/`openat` calls using guest-derived path strings are forbidden.
-
-The VFS layer enforces this structurally via `os.Root` / `openat2(RESOLVE_IN_ROOT)`.  If a handler appears to need a host file open that bypasses the overlay, reconsider the design — do not add a direct open with a comment.
-
-Exceptions require an `// ISOLATION:` comment explaining which invariant was checked and why the bypass is safe.
-
----
-
 ## Notes for LLM Assistants
 
 When generating or editing Go code in this project:
 
 - **Do not add interfaces speculatively.** If there is one concrete type, define a concrete type.  Extract an interface only when a second implementation exists or a test double is needed.
-- **Do not add `// TODO:` comments** for things the current task does not require.  Leave the code clean.
+- **Do not add `// TODO` comments** for things the current task does not require.  Leave the code clean.
 - **Do not add logging to library code.** Libraries accept a `logger` if they must, or they return errors.  Printing to stderr from a library is almost always wrong.
 - **Do not add `context.Background()` as a default.** If a function takes a context, require it from the caller.  Do not paper over the gap with `context.Background()` or `context.TODO()` inside library code.
-- **Match the existing style** in the file you are editing.  If the file uses `errors.New`, do not introduce `fmt.Errorf`.  If the file has no doc comments, do not add them to lines you are changing unless asked.
+- **Match the existing style** in the file you are editing.  If the file uses `errors.New`, do not introduce `fmt.Errorf`.
 - **Return the real type, not an interface**, unless the function is part of an existing API that already returns an interface.
 - **Do not add error wrapping that strips information.** `fmt.Errorf("error: %v", err)` without `%w` loses the original error type.  Use `%w` unless you intentionally want to hide the underlying error.
 - **Prefer `t.Fatal` over `t.Error` + `return`** in tests when continuing after a failure would cause a nil dereference or meaningless subsequent failures.
