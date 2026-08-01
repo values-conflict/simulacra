@@ -18,7 +18,7 @@ type VirtualPID int32
 type VirtualFD int
 
 // KernelVersion represents a Linux kernel version for virtual kernel feature gating.
-// Used exclusively for the virtual kernel presented to guests — not for host
+// Used exclusively for the virtual kernel presented to guests -- not for host
 // capability detection.
 type KernelVersion struct{ Major, Minor, Patch int }
 
@@ -164,14 +164,14 @@ func (g *GapLogger) RemoveProcess(_ VirtualPID) {}
 // tracedThread holds per-guest-thread ptrace state for a B_pid goroutine.
 type tracedThread struct{}
 
-// Simulation holds the complete virtual kernel state for one guest environment —
+// Simulation holds the complete virtual kernel state for one guest environment --
 // a reference to the Matrix (1999): "there is no spoon." None of the kernel
 // interfaces visible to guest processes are real; they are all served here.
 //
 // In single-invocation mode this is an in-process pointer. Daemon mode (future)
 // backs it via a socket, enabling docker exec against a persistent supervisor.
 type Simulation struct {
-	// Identity — used for abstract socket mangling and cgroup naming.
+	// Identity -- used for abstract socket mangling and cgroup naming.
 	ID string
 
 	// RootUTSNS is the root UTS namespace for this Simulation.

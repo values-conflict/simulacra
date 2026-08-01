@@ -2,13 +2,13 @@
 
 This document covers code style, design philosophy, testing, and idiomatic patterns for Go projects.  It is intended for human contributors and LLM assistants alike.  Where LLMs tend to default to patterns from other languages (Java, TypeScript, Python), those patterns are called out explicitly.
 
-This document is intentionally project-generic so it can be reused across Go projects.  Keep examples and terminology generic — domain-specific concepts belong in project-specific docs, not here.
+This document is intentionally project-generic so it can be reused across Go projects.  Keep examples and terminology generic -- domain-specific concepts belong in project-specific docs, not here.
 
 ---
 
 ## Philosophy
 
-Go is opinionated by design.  Fighting the language costs more than it saves.  When something feels awkward in Go — wrapping every return in a result type, adding a base class, injecting a logger into every struct — that friction is usually a signal to reconsider the approach, not to push through.
+Go is opinionated by design.  Fighting the language costs more than it saves.  When something feels awkward in Go -- wrapping every return in a result type, adding a base class, injecting a logger into every struct -- that friction is usually a signal to reconsider the approach, not to push through.
 
 **Simple over clever.** Code is read far more than it is written.  A boring solution that a newcomer can read in 30 seconds beats a sophisticated one that requires context to understand.
 
@@ -20,7 +20,7 @@ Go is opinionated by design.  Fighting the language costs more than it saves.  W
 
 ### Formatting
 
-All Go code is formatted with `gofmt` (or `goimports`).  There is no style debate about indentation, brace placement, or line length.  If a tool can decide it, let the tool decide it — do not reconfigure it.
+All Go code is formatted with `gofmt` (or `goimports`).  There is no style debate about indentation, brace placement, or line length.  If a tool can decide it, let the tool decide it -- do not reconfigure it.
 
 Run `goimports` (not just `gofmt`) to keep imports sorted and grouped:
 
@@ -30,10 +30,10 @@ Run `goimports` (not just `gofmt`) to keep imports sorted and grouped:
 
 ### Naming
 
-- **Packages**: lowercase, single word when possible (`store`, `httputil`, `auth`).  Avoid `util`, `common`, `helpers`, `misc` — these are symptom packages that collect things with no real relationship.
+- **Packages**: lowercase, single word when possible (`store`, `httputil`, `auth`).  Avoid `util`, `common`, `helpers`, `misc` -- these are symptom packages that collect things with no real relationship.
 - **Functions and methods**: `MixedCase` for exported, `mixedCase` for unexported.  Acronyms are all-caps: `HTTPClient`, `parseURL`, `userID`.
-- **Interfaces**: name by behavior, not by noun.  `Reader`, `Stringer`, `Handler` — not `IReader`, `ReaderInterface`, `AbstractHandler`.
-- **Error variables**: `ErrNotFound`, `ErrTimeout` — prefix with `Err`.
+- **Interfaces**: name by behavior, not by noun.  `Reader`, `Stringer`, `Handler` -- not `IReader`, `ReaderInterface`, `AbstractHandler`.
+- **Error variables**: `ErrNotFound`, `ErrTimeout` -- prefix with `Err`.
 - **Boolean variables**: name as assertions: `isReady`, `hasMore`, `ok`.
 - **Receiver names**: short, consistent, derived from the type name.  `c` for `Client`, `s` for `Server`.  Never `self` or `this`.
 - **Loop variables**: short is fine in tight scopes (`i`, `v`, `k`).  Longer names only when the variable escapes or the scope is large.
@@ -52,7 +52,7 @@ Comments are for the *why*, not the *what*.  If the code already says what it do
 i++
 
 // Good: explains a non-obvious constraint
-// Skip the first byte — the framing protocol reserves it as a version tag.
+// Skip the first byte -- the framing protocol reserves it as a version tag.
 data = data[1:]
 ```
 
@@ -114,12 +114,12 @@ Package-level `init()` functions are almost always the wrong choice.  They run o
 
 ### Struct design
 
-Embed only when the embedded type's full API *belongs* on the outer type.  Embedding for code reuse (to avoid writing delegation methods) leads to leaky abstractions — callers get methods they didn't expect, and the inner type's API becomes part of the outer type's contract.
+Embed only when the embedded type's full API *belongs* on the outer type.  Embedding for code reuse (to avoid writing delegation methods) leads to leaky abstractions -- callers get methods they didn't expect, and the inner type's API becomes part of the outer type's contract.
 
 ```go
 // Bad: embedding sync.Mutex to avoid writing Lock()/Unlock() wrappers
 type Cache struct {
-    sync.Mutex   // now callers can Lock() a Cache directly — unintended
+    sync.Mutex   // now callers can Lock() a Cache directly -- unintended
     data map[string]string
 }
 
@@ -132,13 +132,13 @@ type Cache struct {
 
 Zero-value usefulness: design structs so that `var x T` is valid and sensible.  `sync.Mutex`, `bytes.Buffer`, and `sync.WaitGroup` all work at zero value.  Reach for this where it makes initialization simpler.
 
-**Zero-value as "explicitly set" sentinel.** Add a separate `fooSet bool` field alongside a value *only* when the zero-value of the field is a legitimately set value.  When the zero-value unambiguously means "not set" — empty string, nil pointer, zero for a counter that cannot meaningfully be zero — the value itself carries that information and the bool is redundant noise.
+**Zero-value as "explicitly set" sentinel.** Add a separate `fooSet bool` field alongside a value *only* when the zero-value of the field is a legitimately set value.  When the zero-value unambiguously means "not set" -- empty string, nil pointer, zero for a counter that cannot meaningfully be zero -- the value itself carries that information and the bool is redundant noise.
 
 ```go
 // Bad: bool is redundant because "" is never a valid hostname
 type Config struct {
     hostname    string
-    hostnameSet bool  // unnecessary — "" already means "not set"
+    hostnameSet bool  // unnecessary -- "" already means "not set"
 }
 
 // Good: "" means "use default"; any non-empty value is explicitly set
@@ -149,8 +149,8 @@ type Config struct {
 
 When the zero-value is a valid set value (e.g. `Timeout` of `0` meaning "no timeout"), you have two options:
 
-- **`*T` (pointer)** — `nil` means unset.  One field, self-documenting, no sync risk.  Costs a nil check and an indirection on every access.  Prefer for config structs constructed once and read many times.
-- **`T` + `fooSet bool`** — direct value access, no nil checks, no allocation.  Costs a second field that can drift out of sync.  Prefer on hot paths, frequently copied structs, or where the struct must be comparable.
+- **`*T` (pointer)** -- `nil` means unset.  One field, self-documenting, no sync risk.  Costs a nil check and an indirection on every access.  Prefer for config structs constructed once and read many times.
+- **`T` + `fooSet bool`** -- direct value access, no nil checks, no allocation.  Costs a second field that can drift out of sync.  Prefer on hot paths, frequently copied structs, or where the struct must be comparable.
 
 ### Config structs over functional options
 
@@ -166,13 +166,13 @@ client, err := NewClient(Config{
     BaseURL:    "https://api.example.com",
 })
 
-// Functional options — only when the option space is genuinely open-ended and multiple independent packages must contribute options to a type they don't own.
+// Functional options -- only when the option space is genuinely open-ended and multiple independent packages must contribute options to a type they don't own.
 // Example: a base logger package + independent middleware packages each providing With*.
 ```
 
-**Fluent builders on the config type are discouraged but acceptable if they earn their weight.**  Methods on the configuration type (e.g. `Spec.ReadOnly()`, `Spec.AsOverlay()`) group naturally in godoc and work well with `.` autocomplete.  These are not the same as free-standing `With*` functional options — they mutate and return the same struct value.
+**Fluent builders on the config type are discouraged but acceptable if they earn their weight.**  Methods on the configuration type (e.g. `Spec.ReadOnly()`, `Spec.AsOverlay()`) group naturally in godoc and work well with `.` autocomplete.  These are not the same as free-standing `With*` functional options -- they mutate and return the same struct value.
 
-Avoid sub-packages for option types — they hurt discoverability (callers must know the package name to find anything) and make interface satisfaction across packages painful.  Use a consistent naming prefix (`FooOptBar`) as the fallback when methods on a type are genuinely awkward.  Bare package-level functions in a large package are the worst option: they scatter alphabetically with unrelated functions and cannot be discovered by browsing.
+Avoid sub-packages for option types -- they hurt discoverability (callers must know the package name to find anything) and make interface satisfaction across packages painful.  Use a consistent naming prefix (`FooOptBar`) as the fallback when methods on a type are genuinely awkward.  Bare package-level functions in a large package are the worst option: they scatter alphabetically with unrelated functions and cannot be discovered by browsing.
 
 ### `string` vs `io.Reader`, `[]byte` vs `io.Writer`
 
@@ -180,9 +180,9 @@ Choose parameter types based on how the data will actually arrive and how large 
 
 **Input:**
 
-- `string` — identity, names, keys, short config values.  Always fully materialized in memory; copying is cheap; comparison with `==` works.
-- `[]byte` — raw bytes that the caller already has in memory, often when working with encoding/decoding at a low level.
-- `io.Reader` — content of unknown or potentially large size: files, network responses, stdin.  Lets the caller stream without buffering the whole thing.
+- `string` -- identity, names, keys, short config values.  Always fully materialized in memory; copying is cheap; comparison with `==` works.
+- `[]byte` -- raw bytes that the caller already has in memory, often when working with encoding/decoding at a low level.
+- `io.Reader` -- content of unknown or potentially large size: files, network responses, stdin.  Lets the caller stream without buffering the whole thing.
 
 **Output:**
 
@@ -221,7 +221,7 @@ Do not mix functional options and config structs in the same constructor.
 
 ### Error handling
 
-Return errors.  **Do not panic in library code** — not even for programmer errors.  A panic in an exported function forces callers to use `recover`, which is fragile and untestable.  A panic in a goroutine owned by a library terminates the whole process; callers cannot recover across goroutine boundaries.  Always return a descriptive error instead.
+Return errors.  **Do not panic in library code** -- not even for programmer errors.  A panic in an exported function forces callers to use `recover`, which is fragile and untestable.  A panic in a goroutine owned by a library terminates the whole process; callers cannot recover across goroutine boundaries.  Always return a descriptive error instead.
 
 The only acceptable use of `panic` is in unexported package-level init expressions (`var _ = mustCompile(...)`, `init()`) where there is genuinely no caller to receive an error and the failure indicates a deployment misconfiguration that should halt the process at startup.
 
@@ -261,7 +261,7 @@ When writing a CLI tool or any runnable program, put all meaningful logic in an 
 ```
 myapp/
   cmd/myapp/main.go   // flag parsing, os.Exit, wires everything together
-  internal/app/       // all real logic — importable, testable
+  internal/app/       // all real logic -- importable, testable
 ```
 
 `main` should do almost nothing that requires testing.  If you find yourself wanting to test logic that lives in `main.go`, move it into the library.
@@ -273,23 +273,23 @@ This pattern has concrete payoffs:
 - **Error handling**: libraries return errors; `main` decides whether to log and continue or print and `os.Exit(1)`.  The policy lives in one place.
 - **Separation of concerns**: flag names, env var names, and output formatting are UI decisions that belong in `main`, not buried in library code.
 
-Avoid `os.Exit` anywhere except `main`.  A library that calls `os.Exit` cannot be used in a larger program without killing the whole process.  Similarly, avoid writing to `os.Stdout` or `os.Stderr` from library code — accept an `io.Writer` parameter if output is needed, or return the data and let the caller decide what to do with it.
+Avoid `os.Exit` anywhere except `main`.  A library that calls `os.Exit` cannot be used in a larger program without killing the whole process.  Similarly, avoid writing to `os.Stdout` or `os.Stderr` from library code -- accept an `io.Writer` parameter if output is needed, or return the data and let the caller decide what to do with it.
 
 ### Embeddable CLIs
 
 A CLI built on the library-first pattern can go one step further: make the command structure itself composable and embeddable.  Instead of a monolithic `main` that owns all subcommands, define each command as a plain struct with a `Run(ctx context.Context, args []string) error` method (or similar).  The top-level `main` wires them together; another program can import and reuse individual commands without re-implementing the logic.
 
 ```go
-// cmd/myapp/main.go — wires and runs
-// internal/cmd/serve.go — ServeCommand struct, exported Run method
-// internal/cmd/migrate.go — MigrateCommand struct, exported Run method
+// cmd/myapp/main.go -- wires and runs
+// internal/cmd/serve.go -- ServeCommand struct, exported Run method
+// internal/cmd/migrate.go -- MigrateCommand struct, exported Run method
 ```
 
-The payoff is that commands become testable as units: construct the struct, call `Run`, assert on the result — no subprocess, no captured output, no temporary binaries.  It also makes it straightforward to embed your tool's functionality into a larger host binary (e.g. a debug or admin server that bundles several sub-tools).
+The payoff is that commands become testable as units: construct the struct, call `Run`, assert on the result -- no subprocess, no captured output, no temporary binaries.  It also makes it straightforward to embed your tool's functionality into a larger host binary (e.g. a debug or admin server that bundles several sub-tools).
 
 Output should flow through an `io.Writer` field on the command struct, not directly to `os.Stdout`.  This is the seam that makes testing and embedding work: in production, pass `os.Stdout`; in tests, pass a `bytes.Buffer`.
 
-**CLI framework conventions must not leak.** Design every CLI decision — subcommand organization, naming, flag placement, error messages — from the user's perspective, not the framework's.  If a user or operator can tell which CLI library was used by looking at the command tree or help output, the UX has failed.  For example, users should never need to know or care which CLI framework (Cobra, etc) this project uses.
+**CLI framework conventions must not leak.** Design every CLI decision -- subcommand organization, naming, flag placement, error messages -- from the user's perspective, not the framework's.  If a user or operator can tell which CLI library was used by looking at the command tree or help output, the UX has failed.  For example, users should never need to know or care which CLI framework (Cobra, etc) this project uses.
 
 ### Concurrency
 
@@ -429,11 +429,11 @@ func GetThing() *Thing {
 
 ### String building
 
-Use `strings.Builder` for building strings in a loop.  Do not concatenate with `+` in a loop — each `+` allocates a new string.  `fmt.Sprintf` is fine for one-off formatting but is slower than direct writes to a `Builder` or a `bytes.Buffer`.
+Use `strings.Builder` for building strings in a loop.  Do not concatenate with `+` in a loop -- each `+` allocates a new string.  `fmt.Sprintf` is fine for one-off formatting but is slower than direct writes to a `Builder` or a `bytes.Buffer`.
 
 ### Slices and maps
 
-Initialize slices with `make([]T, 0, n)` when the length is known ahead of time — this avoids repeated reallocations.  Initialize maps similarly with `make(map[K]V, n)`.
+Initialize slices with `make([]T, 0, n)` when the length is known ahead of time -- this avoids repeated reallocations.  Initialize maps similarly with `make(map[K]V, n)`.
 
 A nil slice and an empty slice are different in a `== nil` check but identical for `len`, `cap`, `range`, and `append`.  Return nil (not `[]T{}`) when there are no results, unless the caller marshals to JSON (where nil becomes `null` and `[]T{}` becomes `[]`).
 
@@ -508,7 +508,7 @@ Do not vendor dependencies unless the build environment requires it (air-gapped 
 
 ### Prefer the standard toolchain
 
-The Go toolchain is a build system.  `go build`, `go test`, `go vet`, and `go generate` handle the overwhelming majority of what a Makefile would do — and they do it without an extra tool in the dependency chain.
+The Go toolchain is a build system.  `go build`, `go test`, `go vet`, and `go generate` handle the overwhelming majority of what a Makefile would do -- and they do it without an extra tool in the dependency chain.
 
 Before reaching for a Makefile, check whether the toolchain already covers the need:
 
@@ -525,13 +525,13 @@ Before reaching for a Makefile, check whether the toolchain already covers the n
 | Format code (CI check) | `gofmt -s -w . && git diff --exit-code` |
 | Cross-compile | `GOOS=linux GOARCH=amd64 go build ./...` |
 
-A Makefile that wraps these commands one-for-one provides no value — it is just extra syntax to learn and maintain, and it hides what is actually running.
+A Makefile that wraps these commands one-for-one provides no value -- it is just extra syntax to learn and maintain, and it hides what is actually running.
 
 ### Do not use Makefiles
 
 Make is a build system for C. It understands file timestamps and C compilation units.  It does not understand Go modules, import graphs, or the Go toolchain's built-in dependency tracking.  Using Make for a Go project means maintaining a parallel, inferior build system on top of one that already works.
 
-When the need is "run a sequence of commands", the right tools are a shell script or a small Go program under `cmd/`.  Both are readable by anyone on the project without knowledge of Make's syntax, tab-sensitivity rules, or implicit variable semantics.  A `cmd/release/main.go` that builds, signs, and uploads is explicit Go code — it can be tested, it has proper error handling, and it does not require Make to be installed.
+When the need is "run a sequence of commands", the right tools are a shell script or a small Go program under `cmd/`.  Both are readable by anyone on the project without knowledge of Make's syntax, tab-sensitivity rules, or implicit variable semantics.  A `cmd/release/main.go` that builds, signs, and uploads is explicit Go code -- it can be tested, it has proper error handling, and it does not require Make to be installed.
 
 ### go generate
 
