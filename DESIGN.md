@@ -80,11 +80,15 @@ Consistent terminology throughout this document and the codebase:
 
 Running privileged workloads -- old Docker versions, full systemd, OS installers, Android userspaces, FUSE implementations -- inside a stock unprivileged Docker container is effectively impossible today.  Existing approaches all require host cooperation:
 
-- **User namespaces** (`CLONE_NEWUSER`): blocked by Docker's default seccomp profile.
-- **rootlesskit / slirp4netns**: require user namespaces; networking is slow and limited.
-- **gVisor (ptrace sandbox)**: requires `CAP_SYS_PTRACE` for `PTRACE_ATTACH`; its networking requires TUN/TAP.  simulacra uses the same `PTRACE_SYSEMU` mechanism but starts guest processes under ptrace from birth (`PTRACE_TRACEME`), which requires no special capability in Docker 23.0+ where ptrace is unconditionally allowed on kernel ≥ 4.8.
-- **Kata Containers**: requires KVM or bare-metal hardware access.
-- **Docker-in-Docker (`--privileged`)**: requires `--privileged`, which is a security disaster.
+- **User namespaces** (`CLONE_NEWUSER`): blocked by Docker's default seccomp profile (see §Constraints: Vanilla docker run).
+
+- **rootlesskit / slirp4netns**: requires `CLONE_NEWUSER` plus setuid-root `newuidmap`/`newgidmap` to write `/proc/[pid]/uid_map`/`gid_map` -- both fail under `--security-opt no-new-privileges` (`newuidmap: Could not set caps`), the exact flag simulacra's own reference invocation uses.  slirp4netns's userspace TCP/IP stack is also well below line rate at default MTU (~1 Gbps at MTU 1500).  Nested Docker-in-Docker fails under it even with `--privileged` on the inner container: plain `docker:dind` nested inside a rootless dockerd fails with `mount: permission denied` unprivileged, and with `--privileged` fails differently (`mount sysfs ... operation not permitted`), because the outer rootless daemon's own user namespace has no real host-level privilege to escalate into.
+
+- **gVisor (`runsc`)**: replaces the container runtime rather than nesting inside one; its sandbox self-chroots via `mount()`/`pivot_root()` and creates namespaces via `clone(CLONE_NEWUSER|CLONE_NEWNS)`, all blocked by Docker's default seccomp profile without `CAP_SYS_ADMIN` (`pivot_root` unconditionally).
+
+- **Kata Containers**: runs each pod in a lightweight VM (QEMU, Cloud Hypervisor, or Firecracker); requires `/dev/kvm` access and CPU virtualization extensions (`vmx`/`svm`), which in turn requires bare metal or nested virtualization already enabled on the host -- not something a container can grant itself, and not in Docker's default device allowlist regardless.
+
+- **Docker-in-Docker (`--privileged`)**: grants every capability, disables the seccomp filter (moby's `WithSeccomp` skips setting a profile entirely when privileged), sets AppArmor to unconfined, mounts every host device, and makes cgroups writable -- moby/moby `daemon/oci_linux.go`/`seccomp_linux.go`.  A full disablement of every LSM/seccomp/capability boundary Docker provides.
 
 simulacra's goal: make this work correctly, with no special outer privileges, no host kernel cooperation, no `--privileged`:
 
@@ -136,7 +140,7 @@ Note: `clone3` is special -- it returns `ENOSYS` (errno 38) unconditionally (Mob
 
 **Extended Phase 2 impact:** This affects not just bpf()/io_uring/pivot_root, but ALL syscalls in the interception set that the outer Docker seccomp also blocks with ERRNO: `mount`, `umount`, `umount2`, `unshare` (ALL flags -- Moby blocks the entire unshare syscall regardless of namespace flag), `fanotify_init`, `sethostname`, `setdomainname`, `init_module`, `finit_module`.  In Phase 2 with vanilla `docker run`, these syscalls would get ERRNO from the outer seccomp before reaching USER_NOTIF -- defeating UTS virtualization, virtual mount tables, fanotify, and module loading.
 
-**Resolution:** For Phase 2 to fully support these features, one of: (a) retain PTRACE_SYSEMU for the subset of interception-set syscalls that also have outer ERRNO rules (hybrid mode -- adds complexity), (b) require `--security-opt seccomp=unconfined` in the docker run command for full Phase 2 feature set, or (c) document the degraded feature set (UTS virtualization, mount ops, modules) as Phase 2 limitations in vanilla `docker run` (same limitation as other seccomp-unotify implementations like rootlesskit).  With PTRACE_SYSEMU, we can intercept and emulate `bpf()` and `io_uring_setup()` even in vanilla `docker run`.  This is the same underlying mechanism as gVisor's ptrace sandbox mode (see Problem Statement for the distinction between PTRACE_TRACEME and PTRACE_ATTACH).
+**Resolution:** For Phase 2 to fully support these features, one of: (a) retain PTRACE_SYSEMU for the subset of interception-set syscalls that also have outer ERRNO rules (hybrid mode -- adds complexity), (b) require `--security-opt seccomp=unconfined` in the docker run command for full Phase 2 feature set, or (c) document the degraded feature set (UTS virtualization, mount ops, modules) as Phase 2 limitations in vanilla `docker run` (same limitation as other seccomp-unotify implementations like rootlesskit).  With PTRACE_SYSEMU, we can intercept and emulate `bpf()` and `io_uring_setup()` even in vanilla `docker run`.  This is the same underlying mechanism as gVisor's ptrace sandbox mode (see §Problem Statement for why gVisor's sandbox model can't be nested unprivileged the way simulacra is).
 
 ### Default capabilities
 
