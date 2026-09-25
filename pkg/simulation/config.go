@@ -1,0 +1,115 @@
+package simulation
+
+// Config holds all construction-time settings for a [Simulation].  Pass to [NewSimulation]; the zero value produces a simulation with sensible defaults.
+type Config struct {
+	// InMemory adds a position-independent writable tmpfs as the topmost dst=/ overlay layer.  At most one InMemory layer is permitted per simulation; [NewSimulation] returns an error if it is set more than once.
+	InMemory bool
+
+	// ReadOnly sets the default mount access mode.  When true, mounts without an explicit [MountSpec.ReadOnly] value are read-only.  The zero value (false) makes mounts writable by default.
+	ReadOnly bool
+
+	// Mounts is the ordered list of filesystem mounts applied at simulation start.  Declaration order is the overlay stack order within each destination: earlier entries are lower layers.  Use [BindMount] and [TmpfsMount] to construct entries, and [Config.AddOverlay] for the common case of layering a host path over the root.
+	Mounts []MountSpec
+
+	// VirtualUID and VirtualGID are the virtual UID and GID presented to guest processes.  The zero value (0/0) presents as root.
+	VirtualUID uint32
+	VirtualGID uint32
+
+	// SupplementaryGroups is the list of supplementary GIDs presented to guest processes.  The zero value is an empty list (no supplementary groups).  Full implementation in Phase 2.
+	SupplementaryGroups []uint32
+
+	// CgroupMode sets the cgroup hierarchy presented to guests.  The zero value is [CgroupV2].  [CgroupVirtual] is not user-selectable and causes [NewSimulation] to return an error.
+	CgroupMode CgroupMode
+
+	// KernelVer is the virtual kernel version returned by uname.  The zero value causes [NewSimulation] to auto-detect from the host kernel.
+	KernelVer KernelVersion
+
+	// Hostname and Domainname are the initial values seeded into the root UTS namespace at [NewSimulation] time.  Empty string inherits from the host for Hostname and defaults to "(none)" for Domainname (not the host NIS domain).
+	Hostname   string
+	Domainname string
+
+	// UnameMachine is the machine field in uname responses.  An empty string causes [NewSimulation] to auto-detect from the host uname.
+	UnameMachine string
+
+	// UnknownSyscall sets the policy for syscalls without an explicit handler.  The zero value is [UnknownSyscallPassthroughLog].
+	UnknownSyscall UnknownSyscallPolicy
+
+	// PIDHost configures host-passthrough PID namespace (--pid=host).  When true, virtual PID allocation is skipped and RootPIDNS is nil.
+	PIDHost bool
+
+	// Environ is the base guest process environment.  The zero value (nil) produces an empty environment -- the guest does not inherit the supervisor's environment.  The CLI layer sets Environ = os.Environ() unless --env-clear is given.
+	Environ []string
+
+	// AbstractSockets sets the policy for abstract Unix socket names.  The zero value is [AbstractSocketIsolateLog].  Full implementation in Phase 3.
+	AbstractSockets AbstractSocketPolicy
+
+	// Time sets the virtual CLOCK_REALTIME epoch as an RFC3339 absolute time or a relative offset (eg "+1h", "-30m").  An empty string uses the real wall clock.  Full implementation in Phase 3.
+	Time string
+
+	// TimeMode sets the time virtualisation mode.  The zero value is [TimeModeRunning].
+	TimeMode TimeMode
+
+	// Plugins is the plugin registry for the simulation.  Nil means no plugins are registered.
+	Plugins *PluginRegistry
+
+	// MemAccessBackend selects how the supervisor reads/writes guest process memory.  The zero value is [MemAccessAuto].
+	MemAccessBackend MemAccessBackend
+
+	// TODO: ExtraOptions -- escape hatch for plugin-contributed construction-time options; no concrete use case yet
+}
+
+// AddOverlay appends a bind-mount overlay of the host path at dst=/ to c.Mounts, equivalent to the --overlay CLI flag.
+func (c *Config) AddOverlay(path string) {
+	c.Mounts = append(c.Mounts, BindMount(path, "/").AsOverlay())
+}
+
+// MountSpec is a user-facing filesystem mount specification.  Use [BindMount] or [TmpfsMount] to construct a MountSpec and the fluent methods [MountSpec.AsOverlay], [MountSpec.RO], and [MountSpec.RW] to set options.  Full VFS enforcement in Phase 2.
+type MountSpec struct {
+	// Type is the mount type: "bind", "tmpfs", or a registered plugin name.
+	Type string
+
+	// Source is the host path for bind mounts and overlay lower layers.  Empty for tmpfs.
+	Source string
+
+	// Destination is the virtual path in the guest filesystem.
+	Destination string
+
+	// ReadOnly, when non-nil, overrides the [Config.ReadOnly] default for this mount.  Nil defers to Config.ReadOnly; &true enforces read-only; &false enforces read-write regardless of Config.ReadOnly.
+	ReadOnly *bool
+
+	// Overlay, when true, layers this mount on top of what already exists at Destination.  When false, this mount replaces the VFS subtree at Destination entirely.
+	Overlay bool
+
+	// Residual controls per-mount Residual inode metadata tracking.  The zero value [ResidualModeDefault] applies the type-appropriate default (bind→on, tmpfs→off).  Full implementation in Phase 2.
+	Residual ResidualMode
+
+	// NoSUID, NoExec, NoDev, NoAtime, NoDirAtime, and Relatime are the standard Linux mount flags.  All default to false (permissive).  Enforced in Phase 2.
+	NoSUID     bool
+	NoExec     bool
+	NoDev      bool
+	NoAtime    bool
+	NoDirAtime bool
+	Relatime   bool
+
+	// Extra holds plugin-specific options not consumed by the supervisor.  Bare flags from --mount (eg ",foo") map to {"foo": ""}; key=value options map to {"key": "value"}.  Ignored for type=bind and type=tmpfs.
+	Extra map[string]string
+}
+
+// BindMount returns a [MountSpec] for a bind mount from host path src to guest path dst.
+func BindMount(src, dst string) MountSpec {
+	return MountSpec{Type: "bind", Source: src, Destination: dst}
+}
+
+// TmpfsMount returns a [MountSpec] for a tmpfs at the guest path dst.
+func TmpfsMount(dst string) MountSpec {
+	return MountSpec{Type: "tmpfs", Destination: dst}
+}
+
+// AsOverlay returns a copy of m with Overlay set to true.
+func (m MountSpec) AsOverlay() MountSpec { m.Overlay = true; return m }
+
+// RO returns a copy of m with ReadOnly set to &true, overriding the [Config.ReadOnly] default for this mount.
+func (m MountSpec) RO() MountSpec { v := true; m.ReadOnly = &v; return m }
+
+// RW returns a copy of m with ReadOnly set to &false, overriding the [Config.ReadOnly] default for this mount.
+func (m MountSpec) RW() MountSpec { v := false; m.ReadOnly = &v; return m }
