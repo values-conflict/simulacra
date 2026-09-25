@@ -45,9 +45,11 @@ jobs:
 
       - name: go mod tidy
         run: |
+          goVer="$(awk '$1 == "go" { print $2 }' go.mod)" # save (+ restore) Go version -- see "Workspace synchronization." in DESIGN.md
           go mod tidy
           go -C .go-tools mod tidy
           go -C .go-tools work sync
+          go mod edit -go="$goVer" go.mod
 
       - name: go generate
         run: go generate ./...

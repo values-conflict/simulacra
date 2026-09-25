@@ -183,7 +183,7 @@ go -C .go-tools tool go-licenses report ../... > licenses.csv
 
 Run `go-licenses report` as a `go generate` target (`main.go`) to keep `licenses.csv` current.  If a dependency has an unknown or restricted license, it must be replaced before merging.
 
-**Go version: 1.25 minimum.** Declare `go 1.25` in `go.mod`.  The floor is driven by `os.Root` write methods (Symlink, Link, Rename, Chmod, Chown, Lchown, Chtimes, MkdirAll, RemoveAll, Readlink), which require Go 1.25. `os.Root` (type only) requires 1.24; `log/slog` requires 1.21. Use 1.25 as the single floor to get the complete DirBackend API.
+**Go version: 1.25 minimum.**  Declare at least `go 1.25` in `go.mod`.  The floor is driven by `os.Root` write methods (Symlink, Link, Rename, Chmod, Chown, Lchown, Chtimes, MkdirAll, RemoveAll, Readlink), which require Go 1.25. `os.Root` (type only) requires 1.24; `log/slog` requires 1.21. Use 1.25 as the single floor to get the complete DirBackend API.
 
 **Go version support matrix.** CI tests on three versions via `actions/setup-go` aliases:
 
@@ -194,6 +194,8 @@ Run `go-licenses report` as a `go generate` target (`main.go`) to keep `licenses
 The floor is only raised when a required feature demands it.  `GOTOOLCHAIN: local` is set on all matrix jobs to prevent Go from silently upgrading past the tested version.  Lint and static analysis run on `stable` only; vet and tests run on all three matrix entries.
 
 **Dependency versioning policy.** Library deps: use the minimum version that satisfies correctness and avoids known vulnerabilities -- do not bump gratuitously.  Tool deps (in `.go-tools/`): use `@latest` on initial add; bump aggressively when `govulncheck` reports fixable issues, as long as the tool still works.  Because tool deps are isolated in `.go-tools/`, their version choices never constrain library consumers.
+
+**Workspace synchronization.**  The `.go-tools/` directory contains a `go.work` file to facilitate running tools against the library.  Because these tools require newer Go versions, running `go work sync` within this workspace will force the library's `go.mod` to upgrade to 1.26+ to satisfy the workspace's minimum requirements.  This breaks the project's compatibility floor.  Avoid running `go work sync`; if you do, you must manually revert the `go` directive in the root `go.mod` back to 1.25 before committing.
 
 **No CGo.** The entire implementation must be pure Go.  CGo complicates cross-compilation, increases binary size, introduces C toolchain dependencies, and makes the build environment significantly harder to reason about in container contexts.  gVisor netstack, WireGuard (`golang.zx2c4.com/wireguard`), and all other dependencies are pure Go.  Any dependency that requires CGo must be rejected or replaced.  This is a hard constraint, not a preference.
 
