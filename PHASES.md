@@ -14,34 +14,11 @@ See [DESIGN.md](DESIGN.md) for the architecture and design rationale.  See [Test
 
 ---
 
-### Phase 1: Basic ptrace interception
+### ~~Phase 1: Basic ptrace interception~~
 
-**Goal:** `simulacra run echo hello` works.
+`pkg/ptrace`: three-goroutine `PTRACE_SYSCALL` supervisor (T_ptrace/waitCollect/B_pid); startup invariants (umask, `RLIMIT_NOFILE`); virtual PID table + VirtualFD table (inherited 0/1/2); `prctl(pdeathsig)`, `SIGCHLD` synthesis, `clone` namespace rejection; cobra CLI; `posix_trap` ucontext64 skeleton.
 
-**Implementation** -- see DESIGN.md for full specification:
-
-- Startup: umask(0), raise RLIMIT_NOFILE -- see §Supervisor startup invariants
-- Phase 1 direct exec: `exec.Command(guestBinary).SysProcAttr.Ptrace=true`.  `cmd.Start()` MUST be called from T_ptrace.  No `--there-is-no-spoon` shim (Phase 2+).
-- `prctl(PR_SET_PDEATHSIG)` / `prctl(PR_GET_PDEATHSIG)`: intercept from Phase 1 (not Phase 3); store in `Process.pdeathsig` to prevent non-deterministic signal delivery.
-- Event loop: see §ptrace threading constraint (three-goroutine model, dispatchCh/pendingStops, bootstrap stops, ERESTART handling, wait4 routing)
-- VirtualFD table, Virtual PID table, process lifecycle: see §Virtual Process Model
-
-**Phase 1 constraints (differ from Phase 2+):**
-
-- **x86-64 only.** `syscall.PtraceRegs` is x86-64-specific.  Other architectures via `PtraceEngine` interface (see §Platform portability layer).
-- **PTRACE_SYSEMU throughout** -- for bootstrap resume and normal syscall interception.  Phase 2 switches to PTRACE_CONT + seccomp-unotify.
-- **No capget()/capset() interception.** Capabilities pass through in Phase 1.
-- **No fakeroot, no VFS, no network virtualization.** Unimplemented syscalls pass through per `--unknown-syscall` policy.
-
-**Namespace handling (Phase 1):** `clone()` with namespace flags returns ENOSYS at syscall entry; CLONE_NEWUSER returns EINVAL (permanent, all phases).  See namespace creation graduation table in §Virtual Process Model.
-
-**Platform abstraction (posix_trap):**
-
-- `pkg/trap/posix` binary-rewrite + SIGILL trap frontend, `posix_trap` build tag on Linux.
-- See §Non-Linux frontend in DESIGN.md for the full implementation spec (ucontext64 struct, register offsets, SA_SIGINFO requirement).
-- CI: `go test -tags posix_trap ./...` alongside normal `go test ./...`.
-
-**Deliverables at Phase 1 exit:** basic process lifecycle (fork/exec/exit/signal delivery), virtual PID table (single namespace, x86-64), VirtualFD table with inherited 0/1/2, passthrough for unimplemented syscalls, `simulacra run echo hello` passes.
+**Deviation from spec:** `PTRACE_SYSEMU` for bootstrap then `PTRACE_SYSCALL` for passthrough fails on Linux 6.6 (`PTRACE_SYSCALL` from a `PTRACE_SYSEMU` stop does not execute the syscall; see `kernel/entry/common.c`).  Phase 1 uses `PTRACE_SYSCALL` throughout; intercepted syscalls redirect `ORIG_RAX` to `SYS_GETPID` at entry and rewrite `RAX` at exit.  Phase 2 switches to seccomp-unotify.
 
 ---
 
@@ -57,6 +34,7 @@ Implementation -- see DESIGN.md for full specification:
 - Residual (inode metadata, whiteouts, atomic writes): §Virtual Filesystem → The Residual
 - COW atomicity/concurrency, virtual inode number stability: §Virtual Filesystem → Overlay filesystem
 - fakeroot (virtual UID/GID, VFS permission checking, chmod/chown/mknod): §fakeroot and Permission Virtualization
+- `Config.SupplementaryGroups` wiring into `sharedCreds.virtualGroups`; `getgroups`/`setgroups` interception: §fakeroot and Permission Virtualization
 - Abstract Unix socket isolation: §Security Model
 - `--there-is-no-spoon` shim, seccomp-unotify fast path: §The Shim
 - `SECCOMP_ADDFD_FLAG_SEND` version gate (5.14+ required; fall back to two-step ADDFD+NOTIF_SEND on 5.9–5.13): §Security Model
