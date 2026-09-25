@@ -35,7 +35,6 @@ out, err := rt.Run(ctx, "dockerd")
 
 - Linux kernel 5.9+
 - Docker 23.0+ (unconditional `ptrace` allow in the default seccomp profile)
-- Go 1.25+ to build
 
 ---
 
