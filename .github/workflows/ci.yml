@@ -18,6 +18,20 @@ permissions:
 
 jobs:
 
+  govulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: tianon/actions/checkout/composite@581498642ee39d41dc3a801d22b3f7f42a95acc7 # HEAD
+      - uses: tianon/actions/setup-go@581498642ee39d41dc3a801d22b3f7f42a95acc7 # HEAD
+        with:
+          go-version-file: .go-tools/go.mod
+          #cache-dependency-path: '**/go.sum'
+
+      - name: govulncheck
+        # Informational only until Phase 2; never blocks the build.
+        continue-on-error: true
+        run: go -C .go-tools tool govulncheck ../...
+
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -43,11 +57,6 @@ jobs:
 
       - name: staticcheck
         run: go -C .go-tools tool staticcheck ../...
-
-      - name: govulncheck
-        # Informational only until Phase 2; never blocks the build.
-        continue-on-error: true
-        run: go -C .go-tools tool govulncheck ../...
 
       # make sure fmt, tidy, generate, etc didn't leave any uncommitted changes behind
       - run: 'git diff --exit-code' # local: git diff (`--exit-code` is CI-only; locally you just want to see the diff)
