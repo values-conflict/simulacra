@@ -859,7 +859,17 @@ func TestPrlimit64SetOtherVpidNoQuery(t *testing.T) {
 	// same-UID PID 2 can have ITS real limit silently changed instead of
 	// the intended child's.  Assert that does not happen, in addition to
 	// the guest itself observing success.
-	before := readMaxOpenFilesLine(t, 2)
+	//
+	// Some sandboxes run with no real PID 2 at all (only PID 1 alive); when
+	// that's the case there is no unrelated process for a leaked raw PID to
+	// clobber, so the cross-check is unobservable -- run the guest (the
+	// vpid->hostPID translation check) and skip the host-side comparison.
+	_, statErr := os.Stat("/proc/2/limits")
+	guarded := statErr == nil
+	before := ""
+	if guarded {
+		before = readMaxOpenFilesLine(t, 2)
+	}
 
 	rt := newRT()
 	defer rt.Close()
@@ -871,9 +881,11 @@ func TestPrlimit64SetOtherVpidNoQuery(t *testing.T) {
 		t.Fatalf("guest exited %d (prlimit64 set-only on another vpid did not translate to the real hostPID)", result.ExitCode)
 	}
 
-	after := readMaxOpenFilesLine(t, 2)
-	if before != after {
-		t.Fatalf("real PID 2's limits changed (%q -> %q): the virtual PID likely leaked into the real prlimit64 syscall and clobbered an unrelated process", before, after)
+	if guarded {
+		after := readMaxOpenFilesLine(t, 2)
+		if before != after {
+			t.Fatalf("real PID 2's limits changed (%q -> %q): the virtual PID likely leaked into the real prlimit64 syscall and clobbered an unrelated process", before, after)
+		}
 	}
 }
 
