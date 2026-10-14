@@ -43,7 +43,7 @@ type Config struct {
 	// AbstractSockets sets the policy for abstract Unix socket names.  The zero value is [AbstractSocketIsolateLog].  Full implementation in Phase 3.
 	AbstractSockets AbstractSocketPolicy
 
-	// Time sets the virtual CLOCK_REALTIME epoch as an RFC3339 absolute time or a relative offset (eg "+1h", "-30m").  An empty string uses the real wall clock.  Full implementation in Phase 3.
+	// Time sets the virtual CLOCK_REALTIME epoch as an RFC3339 absolute time or a relative offset (eg "+1h", "-30m").  An empty string uses the real wall clock.  Full implementation in Phase 4.
 	Time string
 
 	// TimeMode sets the time virtualisation mode.  The zero value is [TimeModeRunning].

@@ -32,12 +32,12 @@ func captureRlimits() {
 // What it does:
 //   - Sets umask(0) and raises RLIMIT_NOFILE for the supervisor process.
 //   - If _SIMULACRA_FUNC is set (re-exec'd test worker), dispatches to the registered function and calls os.Exit -- never returns in that case.
-//   - Phase 2 will add the --there-is-no-spoon shim check here as well.
+//   - Phase 3 will add the --there-is-no-spoon shim check here as well.
 //
 // If Bootstrap() is not called (e.g. forgotten in TestMain, or embedding):
 //   - Umask and rlimit capture still happen in runSim immediately before the first guest fork (failsafe).  Umask is always correct.  Rlimit values are captured at fork time rather than process start; they may already include a raise by other code -- degraded (guest sees higher RLIMIT_NOFILE than intended) but not broken (no zeros, no panics).
 //   - _SIMULACRA_FUNC goes unchecked: RunRegisteredFunc silently re-execs the binary but nothing dispatches, the guest binary init runs normally, and the test hangs waiting for an exit code that never arrives.
-//   - Phase 2+: Bootstrap() activates the seccomp-unotify fast path.  Forgetting it means every guest syscall pays the full PTRACE_SYSCALL round-trip -- a significant and silent performance regression.
+//   - Phase 3+: Bootstrap() activates the seccomp-unotify fast path.  Forgetting it means every guest syscall pays the full PTRACE_SYSCALL round-trip -- a significant and silent performance regression.
 func Bootstrap() {
 	startupOnce.Do(doStartup)
 	maybeDispatchFunc()
