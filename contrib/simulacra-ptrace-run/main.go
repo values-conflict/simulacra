@@ -4,11 +4,11 @@
 //
 //   - No rlimit pre-raise capture: guests see the host's current RLIMIT_NOFILE rather than the pre-supervisor-raise baseline.  Programs that size connection pools or fd tables from getrlimit() may misconfigure.
 //
-//   - No seccomp-unotify fast path (Phase 2+): every guest syscall pays the full PTRACE_SYSCALL round-trip cost.  This is a silent performance regression of roughly 2-5× at high syscall rates.
+//   - No seccomp-unotify fast path (Phase 3+): every guest syscall pays the full PTRACE_SYSCALL round-trip cost.  This is a silent performance regression of roughly 2-5× at high syscall rates.
 //
 //   - No RegisterFunc dispatch: _SIMULACRA_FUNC is ignored, so RunRegisteredFunc-based tests cannot be run from this binary.
 //
-//   - No --there-is-no-spoon shim setup (Phase 2+): the seccomp-unotify re-exec path is never activated.
+//   - No --there-is-no-spoon shim setup (Phase 3+): the seccomp-unotify re-exec path is never activated.
 //
 // If you are writing a real tool that embeds simulacra, call supervisor.Bootstrap() first.  This binary is the "here be dragons" sign, not the recommended path.
 //

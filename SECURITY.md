@@ -119,7 +119,7 @@ docker run \
     /simulacra run --user 0:0 -- dockerd
 ```
 
-With `--cap-add SYS_ADMIN`, Docker's built-in capability-gated seccomp rules allow all namespace creation syscalls -- PID, UTS, IPC, network, and mount namespace isolation all become kernel-enforced.  The simulacra seccomp profile additionally enables full Phase 2 interception (replacing Docker's ERRNO rules for `mount`, `unshare`, and hostname syscalls with `SECCOMP_RET_USER_NOTIF`) and restricts syscalls guests do not legitimately need.  Use `simulacra operator seccomp-profile` to inspect or extract the profile.
+With `--cap-add SYS_ADMIN`, Docker's built-in capability-gated seccomp rules allow all namespace creation syscalls -- PID, UTS, IPC, network, and mount namespace isolation all become kernel-enforced.  The simulacra seccomp profile additionally enables full Phase 3 interception (replacing Docker's ERRNO rules for `mount`, `unshare`, and hostname syscalls with `SECCOMP_RET_USER_NOTIF`) and restricts syscalls guests do not legitimately need.  Use `simulacra operator seccomp-profile` to inspect or extract the profile.
 
 `--cap-add NET_RAW` enables `AF_PACKET` raw socket access for simulacra's virtual networking layer.  `CAP_NET_RAW` is in Docker's default capability set; this flag makes the requirement explicit.  Without it, virtual networking falls back to the socket-proxy backend (TCP/UDP only, no ICMP or guest raw socket external reach).
 
