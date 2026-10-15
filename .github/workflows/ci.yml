@@ -67,19 +67,41 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        go: ['go.mod', 'oldstable', 'stable']
+        go:
+          - go.mod
+          - oldstable
+          - stable
+          # `docker-*` legs run the same steps inside a `docker run` container
+          # at the named confinement level (SECURITY.md Deployment modes);
+          # scripts/ci-shell-docker-run.sh maps the value to the docker flags.
+          - docker-default
+          - docker-standard
+          - docker-max-lockdown
     runs-on: ubuntu-latest
     env:
       # Prevent Go from silently upgrading the toolchain when testing the go.mod floor.
       GOTOOLCHAIN: local
       GOCOVERDIR: ${{ github.workspace }}/.coverage
+    defaults:
+      run:
+        # For the `docker-*` legs the runner's "shell" is
+        # scripts/ci-shell-docker-run.sh, which re-executes each step inside a
+        # `docker run` container at the confinement level named by matrix.go
+        # (matrix.go is passed as the first argument) -- so one matrix value
+        # switches the whole environment and not a single step is duplicated.
+        shell: ${{ startsWith(matrix.go, 'docker-') && format('{0}/scripts/ci-shell-docker-run.sh {1} {2}', github.workspace, matrix.go, '{0}') || 'bash -Eeuo pipefail -x {0}' }}
     steps:
       - uses: tianon/actions/checkout/composite@581498642ee39d41dc3a801d22b3f7f42a95acc7 # HEAD
       - uses: tianon/actions/setup-go@581498642ee39d41dc3a801d22b3f7f42a95acc7 # HEAD
+        # the docker-* legs' toolchain is the golang image in scripts/ci-shell-docker-run.sh
+        if: ${{ !startsWith(matrix.go, 'docker-') }}
         with:
           go-version: ${{ !endsWith(matrix.go, 'go.mod') && matrix.go || '' }}
           go-version-file: ${{ endsWith(matrix.go, 'go.mod') && matrix.go || '' }}
           #cache-dependency-path: '**/go.sum'
+      - name: docker pull / go version
+        run: go version
+        if: startsWith(matrix.go, 'docker-')
 
       - run: go vet ./...
 
@@ -88,7 +110,7 @@ jobs:
         run: go test -coverpkg=./... -race -count=1 ./... -args -test.gocoverdir="$GOCOVERDIR"
 
       - name: go test -tags posix_trap
-        # TODO: revisit whether all three matrix entries are necessary once tests grow;
+        # TODO: revisit whether all six matrix entries are necessary once tests grow;
         # this exercises load-bearing platform code that can vary by Go version.
         run: go test -tags posix_trap -coverpkg=./... -race -count=1 ./... -args -test.gocoverdir="$GOCOVERDIR"
 
@@ -99,44 +121,38 @@ jobs:
       # that are obviously correct and obviously catch a real regression.
       - name: simulacra run
         # Built with -cover so the binary contributes to the coverage merge.
-        # Only runs on stable to avoid redundant binary builds across the matrix.
         run: |
-          go build -cover -covermode=atomic -o simulacra .
-          pid="$(./simulacra run sh -c 'echo $$' 2>/dev/null)"
+          go build -cover -covermode=atomic -o /tmp/simulacra .
+          pid="$(/tmp/simulacra run sh -c 'echo $$' 2>/dev/null)"
           [ "$pid" = 1 ]
-        if: matrix.go == 'stable'
 
       - name: simulacra-ptrace-run
         # Regression guard: supervisor library must work without Bootstrap().
-        # Built with -cover so coverage merges with the rest of the stable run.
+        # Built with -cover so coverage merges with the rest of the run.
         run: |
-          go build -cover -covermode=atomic -o simulacra-ptrace-run ./contrib/simulacra-ptrace-run/
-          pid="$(./simulacra-ptrace-run sh -c 'echo $$' 2>/dev/null)"
+          go build -cover -covermode=atomic -o /tmp/simulacra-ptrace-run ./contrib/simulacra-ptrace-run/
+          pid="$(/tmp/simulacra-ptrace-run sh -c 'echo $$' 2>/dev/null)"
           [ "$pid" = 1 ]
-        if: matrix.go == 'stable'
 
       - name: go tool covdata percent
         run: go tool covdata percent -i "$GOCOVERDIR"
-        if: matrix.go != 'stable'
 
-      - name: coverage.out
-        run: go tool covdata textfmt -i "$GOCOVERDIR" -o coverage.out
-        if: matrix.go == 'stable'
+      - name: coverage-${{ matrix.go }}.out
+        run: go tool covdata textfmt -i "$GOCOVERDIR" -o "$GOCOVERDIR/coverage-${{ matrix.go }}.out"
 
-      - name: coverage.html
-        run: go tool cover -html=coverage.out -o coverage.html
-        if: matrix.go == 'stable'
+      - name: coverage-${{ matrix.go }}.html
+        run: go tool cover -html="$GOCOVERDIR/coverage-${{ matrix.go }}.out" -o "$GOCOVERDIR/coverage-${{ matrix.go }}.html"
 
-      - name: upload coverage.out
+      - name: upload coverage-${{ matrix.go }}.out
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          path: coverage.out
+          path: ${{ env.GOCOVERDIR }}/coverage-${{ matrix.go }}.out
           archive: false
-        if: matrix.go == 'stable'
+          include-hidden-files: true
 
-      - name: upload coverage.html
+      - name: upload coverage-${{ matrix.go }}.html
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          path: coverage.html
+          path: ${{ env.GOCOVERDIR }}/coverage-${{ matrix.go }}.html
           archive: false
-        if: matrix.go == 'stable'
+          include-hidden-files: true
