@@ -92,10 +92,11 @@ docker run \
 
 ```shell
 docker run \
+    --user 1000:1000 \
+    --security-opt no-new-privileges \
     --cap-drop ALL \
     --cap-add MKNOD \
     --cap-add CHOWN \
-    --security-opt no-new-privileges \
     --mount type=bind,src="$PWD/simulacra",dst=/simulacra,ro \
     docker:dind \
     /simulacra run --user 0:0 -- dockerd

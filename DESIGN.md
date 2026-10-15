@@ -6534,12 +6534,14 @@ See Side Quests / Future Work -- Android and GPU support.
 
 - The module path is `github.com/values-conflict/simulacra` -- native integration, no extra explicit infrastructure management.
 - `ubuntu-latest` runners provide a real Linux kernel with `PTRACE_SYSEMU` and `seccomp-unotify`, which are required for meaningful testing from Phase 1 onward.
-- A future runner matrix testing different Docker confinement levels (default Moby seccomp profile, unconfined, `simulacra operator seccomp-profile`) is more valuable than an OS version matrix for this project, since the goal is emulation fidelity, not cross-distro portability.  Reconsider when Phase 3 has observable behaviour.
+- A runner matrix testing different Docker confinement levels (default Moby seccomp profile, unconfined, `simulacra operator seccomp-profile`) is more valuable than an OS version matrix for this project, since the goal is emulation fidelity, not cross-distro portability.  The `docker-*` legs of the `test` matrix below implement this incrementally; the unconfined and `simulacra operator seccomp-profile` levels land when Phase 3 has observable behaviour.
 
-Workflow: `.github/workflows/ci.yml`.  Two jobs:
+Workflow: `.github/workflows/ci.yml`.  Three jobs:
 
 - `lint` (stable only): fmt → tidy → staticcheck → licenses → vuln (informational)
-- `test` (matrix: `go.mod`, `oldstable`, `stable`): vet → test → test (posix_trap, merged into same coverage profile) → coverage artifacts (stable only)
+- `test` (matrix: `go.mod`, `oldstable`, `stable`, plus `docker-*` confinement levels): vet → test → test (posix_trap) → smoke → per-leg coverage artifacts (`coverage-<leg>.out`/`.html`, uploaded for every leg)
+
+The `docker-*` matrix legs run the identical steps inside a `docker run` container at the confinement level named by the value -- the deployment modes in SECURITY.md (the default Moby capabilities+seccomp baseline, "Standard", "Maximal Docker lockdown") -- to catch tests that implicitly assume a GHA-host-shaped environment (e.g. no real PID 2, no capabilities, no-new-privileges, non-root).  They are implemented purely via a job-level `defaults.run.shell` that, for those legs, is `scripts/ci-shell-docker-run.sh <matrix.go value>`: the script maps the value to the corresponding `docker run` flags (exploding on unknown values) and re-executes each step inside that container: the workspace is bind-mounted read-only at the same path (with a separate rw mount for the coverage directory), and the runner's per-step temp script is bind-mounted read-only at its own path.  One matrix value therefore switches the entire environment without duplicating or lumping any step: every step's output stays individually named and scannable, and the `docker-*` legs' coverage artifacts are produced the same way as stable's.  If a confinement level ever exercises different codepaths (e.g. the MemAccess `/proc/PID/mem` fallback), its profiles are already collectable and mergeable with stable's via `go tool covdata merge`.  Future legs: the "Maximal simulation lockdown" form (needs `simulacra operator seccomp-profile`, Phase 3) and `docker-unconfined`.
 
 Tool dependencies (`staticcheck`, `go-licenses`, `govulncheck`) live in `.go-tools/` (a separate sub-module) so their transitive deps never appear in the library's module graph.  Invoked via `go -C .go-tools tool X ../...`. See §Tool dependencies.
 
