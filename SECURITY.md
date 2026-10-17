@@ -130,7 +130,7 @@ This is also the recommended form for **nested simulation** (simulacra running i
 
 **`--security-opt seccomp=unconfined` (auto-hardened):**
 
-If you must disable Docker's seccomp entirely, simulacra detects the absence of an outer filter at startup (`prctl(PR_GET_SECCOMP) == 0`) and self-applies `contrib/seccomp.json` automatically.  No operator action required -- the effect is the same as the Recommended form above.  Note: this is not a recommended deployment posture (prefer the Recommended form instead); it is a safety net for environments where `seccomp=unconfined` is required for other reasons.
+If you must disable Docker's seccomp entirely, simulacra detects the absence of an outer filter at startup (`prctl(PR_GET_SECCOMP) == 0`) and self-applies its embedded seccomp profile (source: `pkg/seccomp/seccomp.json`) automatically.  No operator action required -- the effect is the same as the Recommended form above.  Note: this is not a recommended deployment posture (prefer the Recommended form instead); it is a safety net for environments where `seccomp=unconfined` is required for other reasons.
 
 **Bare host (simulacra as a better chroot):**
 
