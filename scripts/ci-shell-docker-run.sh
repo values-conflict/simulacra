@@ -19,7 +19,7 @@ set -Eeuo pipefail
 #                        --security-opt no-new-privileges
 #
 #   docker-max-lockdown  SECURITY.md "Maximal Docker lockdown": --cap-drop
-#                        ALL --cap-add MKNOD --cap-add CHOWN plus standard
+#                        ALL (no capabilities re-added) plus standard
 #
 # Future levels (not yet runnable in CI): "Maximal simulation lockdown"
 # needs `simulacra operator seccomp-profile` (Phase 3); `docker-unconfined`
@@ -63,17 +63,12 @@ case "$mode" in
 			--user "$uid:$gid"
 			--security-opt no-new-privileges
 			--tmpfs "/go:mode=1777,uid=$uid,gid=$gid,exec"
-
-			#--env GOCACHE=/tmp/gocache
-			#--env GOMODCACHE=/tmp/gomodcache
-			#--env GOPATH=/tmp/gopath
 			--env HOME=/tmp
 		)
 		if [ "$mode" = 'docker-max-lockdown' ]; then
 			args+=(
-				--cap-drop ALL
-				--cap-add MKNOD
-				--cap-add CHOWN
+				--read-only
+				--cap-drop ALL # no capabilities re-added: fakeroot does not require any effective capability (ownership goes to the Residual, mknod never creates a real device node -- see DESIGN.md "fakeroot and Permission Virtualization"), so --cap-drop ALL leaves the bounding set empty and nothing can ever be gained
 			)
 		fi
 		;;

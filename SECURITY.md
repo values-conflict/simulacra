@@ -48,7 +48,7 @@ By default, simulacra returns `ENOSYS` for syscalls not in its interception set 
 
 simulacra limits the blast radius of supervisor bugs by:
 
-- Dropping all capabilities not needed for ongoing operation after setup (retaining only `CAP_MKNOD` and `CAP_CHOWN`; `CAP_NET_RAW` and `CAP_NET_ADMIN` additionally retained when virtual networking is active; `CAP_SYS_PTRACE` is not required -- `ptrace`/`process_vm_readv` are allowed unconditionally by Docker's seccomp on kernel ≥ 4.8, and `PTRACE_TRACEME` needs no capability from the parent -- see deployment modes below for the minimal-capability form)
+- Dropping capabilities after setup that have no ongoing role.  The retention set is limited to `CAP_MKNOD` and `CAP_CHOWN`, and both are *opportunistic, not required*: when available (a root deployment), the supervisor prefers the real-kernel path -- a real device node in the overlay upper on `mknod()`, a real `lchown()` on guest ownership changes -- which shrinks Residual bookkeeping; when absent, virtual fallbacks (regular file + Residual entry; Residual-recorded ownership) preserve identical guest-visible behavior, which is why the non-root deployment form below retains nothing at all.  `CAP_NET_RAW` and `CAP_NET_ADMIN` are additionally retained only while virtual networking is active (native `AF_PACKET`/TUN instead of the socket-proxy tier).  `CAP_SYS_PTRACE` is not required -- `ptrace`/`process_vm_readv` are allowed unconditionally by Docker's seccomp on kernel ≥ 4.8, and `PTRACE_TRACEME` needs no capability from the parent (see deployment modes below for the minimal-capability form)
 - Confining all filesystem operations derived from guest-provided paths to the simulation's upper layer using `openat2(RESOLVE_IN_ROOT)` -- enforced by the kernel, not just by code
 
 These mitigations do not eliminate the supervisor-bug risk inherent to userspace kernel emulation, but they structurally constrain what a compromised supervisor can do.
@@ -88,25 +88,25 @@ docker run \
     /simulacra run --user 0:0 -- dockerd
 ```
 
-**Maximal Docker lockdown** (fewest host capabilities):
+**Maximal Docker lockdown** (non-root, no capabilities, read-only):
 
 ```shell
 docker run \
     --user 1000:1000 \
-    --security-opt no-new-privileges \
     --cap-drop ALL \
-    --cap-add MKNOD \
-    --cap-add CHOWN \
+    --security-opt no-new-privileges \
+    --read-only \
+    --tmpfs /tmp \
     --mount type=bind,src="$PWD/simulacra",dst=/simulacra,ro \
     docker:dind \
-    /simulacra run --user 0:0 -- dockerd
+    /simulacra run --user 0:0 --overlay /tmp/simulacra -- dockerd
 ```
 
 `CAP_SYS_PTRACE` is not required: `ptrace`, `process_vm_readv`, and `process_vm_writev` have an unconditional `SCMP_ACT_ALLOW` rule in Docker's default seccomp profile for kernel ≥ 4.8 (simulacra's minimum), and simulacra uses `PTRACE_TRACEME` (the child opts in) rather than `PTRACE_ATTACH`, which requires no capability from the parent.
 
-`CAP_MKNOD` and `CAP_CHOWN` are required for full fakeroot support (device node creation and file ownership changes inside the simulation).  Workloads that do neither may omit them.
+No capabilities are required: fakeroot needs no effective capability -- file ownership is recorded in the Residual rather than via real `chown()`, and guest `mknod()` creates no real device node (a regular file plus a Residual entry), so this form runs the outer container non-root.  `--cap-drop ALL` then empties the bounding set, so no capability can ever be gained by any process in the container (e.g. via a setuid or file-capability binary); combined with `--user` and `--security-opt no-new-privileges`, nothing privileged remains available to the supervisor or its tooling.  (Both statements have root-deployment counterparts: when the supervisor runs as root, it attempts a real `lchown()` when it has an *effective* CAP_CHOWN, and a real `mknod()` in the upper when it has CAP_MKNOD -- each an accuracy/fidelity optimization that shrinks Residual bookkeeping, never a correctness requirement; the virtual fallbacks above are what make the non-root form fully functional -- see DESIGN.md "fakeroot and Permission Virtualization" and "Native capability detection and fallback" (the `RuntimeCaps` struct).)
 
-This form runs the outer container as root (no `--user`); `--cap-drop ALL` drops everything else, and the listed caps are effective because the process UID is 0.
+`--read-only` + `--tmpfs /tmp` + `--overlay /tmp/simulacra`: the sealed container filesystem and the writable overlay layer are the *same* mechanism from two sides.  The simulation's implicit base passes the container's real `/` through as a read-only lower (the guest sees the full image -- dockerd, its libraries, `/etc`), and `--overlay /tmp/simulacra` supplies the writable upper, so every guest write COWs into `/tmp/simulacra` and nothing ever touches the container filesystem.  `/tmp/simulacra` needs no `mkdir`: a topmost writable overlay whose `src` does not exist is auto-created by the supervisor at setup (full path, mode 0700 -- see DESIGN.md "Topmost-overlay src auto-creation"), which is what makes the form a clean one-liner under a fresh `/tmp` tmpfs.  The upper lives on the `/tmp` tmpfs, so nothing persists: to persist simulation state across runs, bind-mount a host directory (e.g. `--mount type=bind,src=$PWD/simstate,dst=/simstate`) and point `--overlay` at it instead.  (`--in-memory` is the fully-volatile alternative -- no disk at all -- at the cost of the on-disk upper's inspectability.)  None of the forms limit resource exhaustion (pids, memory, cpu) -- use `--pids-limit` / `--memory` / `--cpus` or host-level cgroups for that (see "What simulacra Does Not Provide").  Moby's default seccomp profile already applies to this form; a stricter custom profile is possible but fragile (the supervisor requires `ptrace`, `process_vm_*`, and the full Go runtime syscall set), so none of the documented forms ship one.
 
 **Maximal simulation lockdown** (strongest isolation for the simulation):
 
@@ -114,7 +114,7 @@ This form runs the outer container as root (no `--user`); `--cap-drop ALL` drops
 docker run \
     --cap-add SYS_ADMIN \
     --cap-add NET_RAW \
-    --security-opt seccomp=<(simulacra operator seccomp-profile) \
+    --security-opt seccomp=<(./simulacra operator seccomp-profile) \
     --mount type=bind,src="$PWD/simulacra",dst=/simulacra,ro \
     docker:dind \
     /simulacra run --user 0:0 -- dockerd
