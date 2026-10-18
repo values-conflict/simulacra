@@ -40,10 +40,10 @@ type Config struct {
 	// Environ is the base guest process environment.  The zero value (nil) produces an empty environment -- the guest does not inherit the supervisor's environment.  The CLI layer sets Environ = os.Environ() unless --env-clear is given.
 	Environ []string
 
-	// AbstractSockets sets the policy for abstract Unix socket names.  The zero value is [AbstractSocketIsolateLog].  Full implementation in Phase 3.
+	// AbstractSockets sets the policy for abstract Unix socket names.  The zero value is [AbstractSocketIsolateLog].  Full implementation in Phase 8.
 	AbstractSockets AbstractSocketPolicy
 
-	// Time sets the virtual CLOCK_REALTIME epoch as an RFC3339 absolute time or a relative offset (eg "+1h", "-30m").  An empty string uses the real wall clock.  Full implementation in Phase 4.
+	// Time sets the virtual CLOCK_REALTIME epoch as an RFC3339 absolute time or a relative offset (eg "+1h", "-30m").  An empty string uses the real wall clock.  Full implementation in Phase 6.
 	Time string
 
 	// TimeMode sets the time virtualisation mode.  The zero value is [TimeModeRunning].
@@ -63,7 +63,7 @@ func (c *Config) AddOverlay(path string) {
 	c.Mounts = append(c.Mounts, BindMount(path, "/").AsOverlay())
 }
 
-// MountSpec is a user-facing filesystem mount specification.  Use [BindMount] or [TmpfsMount] to construct a MountSpec and the fluent methods [MountSpec.AsOverlay], [MountSpec.RO], and [MountSpec.RW] to set options.  Full VFS enforcement in Phase 2.
+// MountSpec is a user-facing filesystem mount specification.  Use [BindMount] or [TmpfsMount] to construct a MountSpec and the fluent methods [MountSpec.AsOverlay], [MountSpec.RO], and [MountSpec.RW] to set options.  Full VFS enforcement in Phase 2-4.
 type MountSpec struct {
 	// Type is the mount type: "bind", "tmpfs", or a registered plugin name.
 	Type string
@@ -80,10 +80,10 @@ type MountSpec struct {
 	// Overlay, when true, layers this mount on top of what already exists at Destination.  When false, this mount replaces the VFS subtree at Destination entirely.
 	Overlay bool
 
-	// Residual controls per-mount Residual inode metadata tracking.  The zero value [ResidualModeDefault] applies the type-appropriate default (bind→on, tmpfs→off).  Full implementation in Phase 2.
+	// Residual controls per-mount Residual inode metadata tracking.  The zero value [ResidualModeDefault] applies the type-appropriate default (bind→on, tmpfs→off).  Full implementation in Phase 2-4.
 	Residual ResidualMode
 
-	// NoSUID, NoExec, NoDev, NoAtime, NoDirAtime, and Relatime are the standard Linux mount flags.  All default to false (permissive).  Enforced in Phase 2.
+	// NoSUID, NoExec, NoDev, NoAtime, NoDirAtime, and Relatime are the standard Linux mount flags.  All default to false (permissive).  Enforced in Phase 2-4.
 	NoSUID     bool
 	NoExec     bool
 	NoDev      bool

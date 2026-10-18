@@ -6,97 +6,155 @@ Post-implementation it serves as architectural history: why this sequencing, wha
 
 See [DESIGN.md](DESIGN.md) for the architecture and design rationale.  See [Testing Strategy](DESIGN.md#testing-strategy) for the test tier model used across phases.
 
----
+## Splitting phases
+
+Phases are occasionally re-divided.  The bar that decides when: **every phase must end in a state that is fully testable and provably correct** -- for guest-facing phases that means a Tier 2 guest-observable demonstration (the `simulacra run ...` command that proves the phase's goal), plus the unit-coverage targets for that phase's packages.  A phase that can only be proven by its internals is acceptable (Phase 0 set that precedent) only when its surface is precisely specced and exhaustively unit-testable.
+
+When a phase grows too large, split it along these lines, in priority order:
+
+1. **Independent testable arcs.**  The strongest seam: two sets of work that each have their own guest-observable end state and would be independently useful if one were delayed.  Example: a phase bundling a read-only file interface with a writable one splits cleanly -- proving the guest sees *supervisor-recorded* metadata (a pre-seeded ownership overlay that the unintercepted kernel would not report) needs none of the machinery that proves the guest's own writes land in the upper layer, and each demo proves its half end-to-end.  Note the example is mechanism-bearing: a demo command that the unintercepted pass-through would also answer correctly (a bare `ls /`) proves nothing, and a phase whose goal is only such a command is not provably correct even if it passes.
+2. **New risk islands.**  Mechanisms that fail in new ways earn their own phase even when small: the first supervisor-held-fd data-I/O path (Phase 3) and the first switch of frontend (Phase 1, ptrace) are each isolated so a regression in the new mechanism cannot be blamed on the surrounding work.
+3. **Not-yet-consumed work.**  A unit that no earlier phase's demo consumes (abstract-socket isolation had no unotify dependency; ADDFD version gating is a security-model matter) should not ride along with whatever phase it happens to be listed under.  Attach it to the first phase that actually consumes it.
+
+Practical rules learned while splitting:
+
+- **100% coverage targets scope to the implemented surface of that phase, package by package.**  A "100% on `pkg/vfs`" bar is unfinishable while later phases still owe the package layer types (guest `mount()`, mqueue, FUSE) -- it silently forces the phase to swallow later surface, which is exactly the failure mode that makes phases too big.  Write the target as "100% on the implemented surface" and list which layer types arrive with which phase.
+- **Renumbering requires a repo-wide reference audit, not just an edit of this file.**  Grep for `Phase [0-9]` across `--include='*.go' --include='*.md' --include='*.sh' --include='*.yml' --include='*.yaml' --include='*.csv'` (code comments, test comments, CI workflow comments, and `contrib/` included) and renumber every reference in place.  Historical numbering must not survive in any prose: no "this document predates the split" mapping notes, no old→new lookup tables -- a reference a reader cannot resolve is a bug.  References whose meaning is ambiguous (a number that pointed at two different things) are resolved against the phase that actually consumes the work; if that cannot be determined, delete the phase pointer rather than leaving a wrong one.
+- **Every phase entry keeps its own Goal + Test coverage targets block.**  That block is the phase's proof standard; when splitting, assign each target to exactly one successor phase (a target that spans both halves, like "Tier 2: `id`", gets re-asserted in the later phase and noted as such).
+- **Deferred-work notes travel with their consuming phase.**  "Key notes" (e.g. the `CLONE_CHILD_SETTID`/`CLONE_PARENT_SETTID` requirement) must be re-attached to whichever phase actually lands the work they constrain, not left dangling in a struck-through entry.
+- **Compress, don't delete, completed entries.**  Completed phases keep their goal and any deviation-from-spec notes (those are the architectural history this file exists to preserve); implementation bullets get trimmed to what a future reader needs.
 
 ### ~~Phase 0: Skeleton~~
 
 `main.go` shimFlag guard + `shimMain` stub; `Simulation` struct sketch; 24 package stubs with build-tag backends (`linux`/`!linux`/`posix_trap`).  GitHub Actions CI with `go tool` deps, coverage, and `posix-trap` job.  See §CI/CD §Platform in DESIGN.md.
 
----
-
 ### ~~Phase 1: Basic ptrace interception~~
 
 `pkg/ptrace`: three-goroutine `PTRACE_SYSCALL` supervisor (T_ptrace/waitCollect/B_pid); startup invariants (umask, `RLIMIT_NOFILE`); virtual PID table + VirtualFD table (inherited 0/1/2); `prctl(pdeathsig)`, `SIGCHLD` synthesis, `clone` namespace rejection; cobra CLI; `posix_trap` ucontext64 skeleton.
 
-**Deviation from spec:** `PTRACE_SYSEMU` for bootstrap then `PTRACE_SYSCALL` for passthrough fails on Linux 6.6 (`PTRACE_SYSCALL` from a `PTRACE_SYSEMU` stop does not execute the syscall; see `kernel/entry/common.c`).  Phase 1 uses `PTRACE_SYSCALL` throughout; intercepted syscalls redirect `ORIG_RAX` to `SYS_GETPID` at entry and rewrite `RAX` at exit.  Phase 3 switches to seccomp-unotify.
+**Deviation from spec:** `PTRACE_SYSEMU` for bootstrap then `PTRACE_SYSCALL` for passthrough fails on Linux 6.6 (`PTRACE_SYSCALL` from a `PTRACE_SYSEMU` stop does not execute the syscall; see `kernel/entry/common.c`).  Phase 1 uses `PTRACE_SYSCALL` throughout; intercepted syscalls redirect `ORIG_RAX` to `SYS_GETPID` at entry and rewrite `RAX` at exit.  Phase 5 switches to seccomp-unotify.
 
----
+### Phase 2: Residual + read-only VFS
 
-### Phase 2: VFS and fakeroot
+**Goal:** every read the guest performs returns the *virtual* answer, not the host's -- `stat` under `--user 0:0` reports the ownership the supervisor recorded for a file the host owns as the supervisor's UID, `ls` omits whiteout-ed entries, `cat` of a root-only file as a non-root guest fails EACCES even though the real kernel would allow it, setuid binaries transition credentials, and `--root` confines resolution to the configured rootfs.  (A bare `ls -la /` is part of this but proves almost nothing on its own: pass-through answers it nearly correctly too.  The proof is the differential table below.)
 
-**Goal:** `simulacra run --user 0:0 ls -la /` shows correct virtual filesystem with correct fake ownership.
+"Read-only" means the *guest* cannot mutate the VFS in this phase -- not that the supervisor serves reads unmodified. What this phase builds is the read machinery that makes guest-visible reads *differ* from the unintercepted kernel: mount-table and overlay-union resolution, the Residual metadata overlay, whiteout/opaque suppression, the synthetic `/dev`, fakeroot permission enforcement, and `--root` isolation. The Residual database itself ships complete in this phase, write path included (Load/Save/atomic persist/flock/version validation, unit-covered); what Phase 4 defers is guest-syscall-driven mutation (`chmod`/`chown`/`unlink`/`rename` writing into the Residual, COW of file content on write-opens), not the database.
 
-All VFS syscalls are served through the existing Phase 1/2 ptrace supervisor (intercept at entry, respond via register rewrite at exit; I/O via `process_vm_readv`/`process_vm_writev`).  The seccomp-unotify fast path and its fd-injection machinery arrive in Phase 3.
+The fakeroot read-side (fake UID/GID) lands here rather than in its own phase because it is unprovable in isolation: `id` returning 0 is a register rewrite, and fake credentials only become observable -- hence testable -- where something *consults* them, which is the stat overlay and the permission checks above.  The dependency is one-way (the VFS read path consumes credentials; credentials never consult the VFS), so this is layering, not entanglement; the write side (setuid family, chown/chmod permission rules) stays in Phase 4.
 
-**Key note:** when Phase 2 adds `clone()` support, MUST implement `CLONE_CHILD_SETTID`/`CLONE_PARENT_SETTID` virtualTID overwrite at `PTRACE_EVENT_CLONE` time.  Without this, `pthread_join` deadlocks.  See §Virtual Process Model for the protocol.
+**Proof standard: pass-through differentiation.** Every Tier 2 target below must produce a different, correctly virtualized result than the same command run unintercepted -- at least one test per mechanism, so a regression that silently reverts a mechanism to pass-through fails the suite rather than hiding in it:
 
 Implementation -- see DESIGN.md for full specification:
 
-- VFS overlay (mount table, resolution order, UpperBackend, DirBackend/MemBackend): §Virtual Filesystem
-- Residual (inode metadata, whiteouts, atomic writes): §Virtual Filesystem → The Residual
-- COW atomicity/concurrency, virtual inode number stability: §Virtual Filesystem → Overlay filesystem
-- fakeroot (virtual UID/GID, VFS permission checking, chmod/chown/mknod): §fakeroot and Permission Virtualization
-- `Config.SupplementaryGroups` wiring into `sharedCreds.virtualGroups`; `getgroups`/`setgroups` interception: §fakeroot and Permission Virtualization
+- Residual database (`pkg/vfs/inode`): `InodeMeta`/`FilePermBits`/`ResidualRecord`; format version 1 (two-pass parse, version validation with hard refusal of other versions, custom marshaling with `version` first then path keys in ascending byte order); atomic write (temp+fsync+rename); best-effort `flock` around read-modify-write; whiteout/opaque records; xattr records (nil value = whiteout): §fakeroot and Permission Virtualization → The Residual
+- DirBackend (`pkg/vfs/upper`): `os.Root`-confined host-directory access (Lstat, ReadDir, Readlink, Mkdir, Unlink, Rename, Symlink, mknod-as-regular-file); the COW primitive (temp+rename) lives here because open-with-write-flags against a lower-only file already needs it: §Virtual Filesystem → Overlay filesystem
+- VFS core (`pkg/vfs`): mount table (longest-prefix-match, newest-entry-wins stacking), layer-1 unconditional synthetic mounts (synthetic `/dev` with `*devfsState`; `/proc`, `/sys`, `/sys/fs/cgroup` are reserved and pass through to the real kernel until Phases 6/7 implement their synthetic handlers), full resolution order, symlink resolution (40 hops, ELOOP, `..` capped at the virtual root), `getdents64` merge (upper/lower, whiteout/opaque suppression, mount-point name injection, `d_off` semantics), virtual inode numbers (real host `ino` for layer files; `SyntheticInoBase` sequential for synthetic entries), `.simulacra-residual.json` hidden at every overlay root (ENOENT on read, EACCES on create): §Virtual Filesystem
+- fakeroot read-side: `SharedCreds` (RUID/EUID/SUID, RGID/EGID/SGID, FsUID/FsGID) + `virtualGroups`; `Config.SupplementaryGroups` wired in; `getuid`/`geteuid`/`getgid`/`getegid`/`getresuid`/`getresgid`/`getgroups` intercepted; VFS permission checking on open (mode/uid/gid from the Residual, virtual UID 0 bypasses); stat overlaying (Residual UID/GID/Mode, device-node `S_IFMT` from `DevType`); exec-time SUID/SGID transitions (apply the target's virtual mode bits from the Residual to `SharedCreds` at `PTRACE_EVENT_EXEC`; Phase 1 skips this -- no Residual exists yet, which is why `sudo` cannot work before this phase): §fakeroot and Permission Virtualization
+- ptrace VFS handlers: `openat`/`openat2`/`creat` (the openat path-mangling protocol: resolve → compute real host path → write into the guest's path buffer → passthrough → restore the original buffer at the exit stop → record the passthrough VirtualFD), `getdents64` (+ legacy `getdents` 78), `newfstatat`/`statx`/`fstat`/`fstatat` (synthesized `struct stat`, Residual overlaid), `readlink`/`readlinkat`: §fakeroot and Permission Virtualization → The openat protocol
 
 **Test coverage targets:**
 
-- `pkg/vfs`, `pkg/vfs/inode`: 100% coverage; 30+ table-driven path-resolution cases
-- Tier 2: `stat /`, `touch` + `stat` in overlay, `ls -la /dev` (synthetic devices)
-- `compat` package: emulated vs HostNative stat results match
+- `pkg/vfs/inode`, `pkg/vfs/upper`, and `pkg/vfs` (implemented surface): 100%, including the full Residual write cycle (Set → Save → reload-from-disk → verify) and failure paths (version refusal, corrupt JSON, atomic-rename failure); 30+ table-driven path-resolution cases
+- Tier 2, pass-through-differential (each row is unprovable by pass-through):
+
+  | Guest command | Setup | Pass-through would give | Phase 2 must give |
+  |---|---|---|---|
+  | `stat /x` | pre-seeded Residual `{uid:0, gid:0, mode:"0640"}` over a host file owned by the supervisor's real UID | real host metadata | overlaid virtual uid/gid/mode |
+  | `ls /` | pre-seeded `"/hidden": {"whiteout": true}` | lists `hidden` | does not list it; `stat /hidden` → ENOENT |
+  | `cat /shadow` as `--user 1000:1000` | Residual says uid 500 mode 0600; **real file readable by the supervisor's real UID** | succeeds (kernel allows) | EACCES from the supervisor |
+  | `ls -la /dev` | `--root <dir>` whose rootfs has no `/dev` | ENOENT | synthetic devfs with correct modes/majors/minors |
+  | `ls /` | `--overlay` with an upper shadowing a lower entry | one layer only | merged union, upper wins |
+  | `id` | host UID 1000, `--user 0:0` | 1000 | 0, with supplementary groups |
+  | run a setuid binary | Residual `mode:"4755", uid:0` on a file whose *real* mode is 0755 | no transition (kernel sees 0755); euid stays 1000 | virtual SUID transition at execve; euid 0 (`sudo`/`su` work) |
+  | `ls /` | overlay configured | shows `/.simulacra-residual.json` | hides it (ENOENT on read, EACCES on create) |
+
+- Plus the plain read-path smoke: `ls -la /`, `stat /`, `cat` of an overlay file
+- CI backends: HostNative
+
+### Phase 3: MemBackend + tmpfs mounts
+
+**Goal:** `simulacra run --in-memory sh -c 'echo hi > /out; cat /out'` round-trips entirely in RAM -- reads still fall through to the host lower, and nothing is written to host disk.
+
+Implementation -- see DESIGN.md for full specification:
+
+- MemFile: anonymous kernel-backed files (`memfd_create` on Linux; platform variants per §Side Quests / Future Work → Platform portability layer) -- never Go byte slices, so `mmap`/`ftruncate` work from day one: §Virtual Filesystem → Overlay filesystem
+- MemBackend: in-memory inode tree (directory entries + file data + metadata; no Residual file -- metadata lives in the inode table), in-memory stat/getdents/mkdir, exact `size=` enforcement via supervisor byte counter
+- tmpfs mount type: `--tmpfs` and `--in-memory` (topmost writable tmpfs at `dst=/`), plus guest-issued `mount("tmpfs", ...)`; tier selection (tier 1: `CAP_SYS_ADMIN` cap-check + real-tmpfs probe, mount management with `umount2(MNT_DETACH)` cleanup; tier 2: host directory on `TMPFS_MAGIC`, skipped when `size=` is set; tier 3: MemBackend, always available); `ramfs` aliased to tmpfs: §Virtual Filesystem → Overlay filesystem
+- Supervisor-held fd data-I/O service (the slow path): `read`/`write`/`pread`/`pwrite`/`ftruncate`/`lseek` on supervisor-held memfd VirtualFDs via `process_vm_readv`/`process_vm_writev` -- the first data-I/O path in the supervisor; Phase 5's unotify fast path will replace it with `SECCOMP_IOCTL_NOTIF_ADDFD` injection against the *same* handlers, which is why the slow path lands first and is proven identical under both frontends
+- `O_TMPFILE` (memfd fallback for in-memory targets): §fakeroot and Permission Virtualization → The Residual
+
+**Test coverage targets:**
+
+- MemBackend + tier selection: 100% on implemented surface
+- Tier 2: in-memory write/read round-trip, read fallthrough to host lower, ephemeral proof (host disk untouched after run), forced-backend subtests for the mem access paths
+- CI backends: HostNative
+
+### Phase 4: Writable VFS + fakeroot writes
+
+**Goal:** `simulacra run --user 0:0 sh -c 'touch /x; ls -la /x'` -- guest writes land in the upper layer with correct fake ownership, and fakeroot's permission rules (not the supervisor's real UID) decide who may write what.
+
+Implementation -- see DESIGN.md for full specification:
+
+- COW on write: atomic (temp+rename), dedup lock keyed by the lower-layer `(dev, ino)`, virtual inode-number stability (real `ino` from `fstat`; changes on COW, matching overlayfs): §Virtual Filesystem → Overlay filesystem
+- `mkdirat`/`rmdir`, `unlinkat` (whiteout created in the upper Residual for cross-layer deletes), `rename`/`renameat` (file renames COW + rename -- never EXDEV; directory renames across layers return EXDEV in this phase, recursive tree COW is Phase 11+ work), `symlinkat`, `mknod` (regular file + Residual device record; nodes under `/dev/` route to `devfsState`), `truncate` (path-mangling): §Virtual Filesystem
+- `chmod`/`fchmod` + `chown`/`lchown`/`fchown`: the full Linux two-check rules (preliminary `CAP_FOWNER` ownership check, secondary `CAP_CHOWN`/group-membership check, GID-only changes to the caller's own groups), chown-vs-lchown Residual key distinction (symlink itself vs resolved target), whole-record copy-up on metadata write: §fakeroot and Permission Virtualization
+- Residual writes on creation: attempt real-FS metadata writes first (always chmod; lchown only with the capability), record a Residual entry only for fields that still diverge -- a stale Residual entry is worse than none: §fakeroot and Permission Virtualization → The Residual
+- xattr set/get/list/remove (Residual-authoritative; namespace-specific write-through policy; `security.*` never falls through): §fakeroot and Permission Virtualization
+- setuid family: `setuid`/`setgid`/`setreuid`/`setregid`/`setresuid`/`setresgid` (virtual state transitions with the Linux euid/suid rules; no real-UID change ever), `umask` (virtual umask applied at creation): §fakeroot and Permission Virtualization
+
+**Key note:** when this phase's work makes multi-threaded guest VFS workloads common (pthreads + file I/O), `CLONE_CHILD_SETTID`/`CLONE_PARENT_SETTID` virtualTID overwriting at `PTRACE_EVENT_CLONE` time MUST be implemented -- without it, `pthread_join` deadlocks.  See §Virtual Process Model for the protocol.
+
+**Test coverage targets:**
+
+- `pkg/vfs` (implemented surface, incl. COW + Residual write paths): 100%
+- Tier 2: `touch` + `stat` in the overlay (ownership correct under `--user 0:0`), cross-layer file rename, `rm` of a lower-only file (whiteout), opaque directory, `chown` by non-owner → EPERM, `chmod` by non-owner → EPERM, xattr round-trip incl. `security.capability`, `setresuid` drop and re-`id`
 - CI backends: HostNative; add UML 5.15 at end of phase
 
----
+### Phase 5: Interception v2 (seccomp-unotify)
 
-### Phase 3: Interception v2 (seccomp-unotify)
-
-**Goal:** `simulacra run --there-is-no-spoon ls -la /` behaves identically to Phase 2, faster -- USER_NOTIF passthrough replaces per-syscall `PTRACE_SYSCALL` stops.
+**Goal:** `simulacra run --there-is-no-spoon ls -la /` behaves identically to Phase 4, faster -- USER_NOTIF passthrough replaces per-syscall `PTRACE_SYSCALL` stops.
 
 Implementation -- see DESIGN.md for full specification:
 
-- `--there-is-no-spoon` shim (re-exec, filter install before execve, bootstrap window): §The Shim → Phase 3 shim sequence
+- `--there-is-no-spoon` shim (re-exec, filter install before execve, bootstrap window; the `shimFlag`/`shimMain` stub already exists in `main.go`): §The Shim → Phase 5 shim sequence
 - seccomp-unotify fast path (BPF classification USER_NOTIF/ALLOW, notifier loop, `PTRACE_O_TRACESECCOMP`): §The Shim, §Security Model
-- fd injection via `SECCOMP_IOCTL_NOTIF_ADDFD`; MemBackend I/O bypass (injected memfd fds): §Virtual Filesystem → Overlay filesystem
-- `SECCOMP_ADDFD_FLAG_SEND` version gate (5.14+ required; fall back to two-step ADDFD+NOTIF_SEND on 5.9–5.13): §Security Model
-- Abstract Unix socket isolation (per-Simulation name mangling in the bind/abstract-socket handlers, `--abstract-sockets` policy): §Security Model → Abstract Unix sockets
 
-**Seccomp terminology note:** Phase 3 uses `SECCOMP_RET_USER_NOTIF`, NOT `SCMP_ACT_TRACE`.  They are different: `SCMP_ACT_TRACE` generates a ptrace stop (still slow); `SECCOMP_RET_USER_NOTIF` uses the notifier fd (faster, decoupled from ptrace).  Phase 3 uses USER_NOTIF for intercepted syscalls and `SCMP_ACT_ALLOW` for passthrough.
+**Seccomp terminology note:** Phase 5 uses `SECCOMP_RET_USER_NOTIF`, NOT `SCMP_ACT_TRACE`.  They are different: `SCMP_ACT_TRACE` generates a ptrace stop (still slow); `SECCOMP_RET_USER_NOTIF` uses the notifier fd (faster, decoupled from ptrace).  Phase 5 uses USER_NOTIF for intercepted syscalls and `SCMP_ACT_ALLOW` for passthrough.
+
+**Not in this phase:** `SECCOMP_IOCTL_NOTIF_ADDFD` fd injection + `SECCOMP_ADDFD_FLAG_SEND` version gating (Phase 8 -- security-model work whose first real consumer is networking; the Phase 3 MemBackend fds stay on the process_vm slow path until then) and abstract Unix socket isolation (Phase 8 -- plain bind/connect name mangling with no unotify dependency).
 
 **Test coverage targets:**
 
-- Tier 2: Phase 2's targets still pass under `--there-is-no-spoon`; performance benchmark (Phase 1/2 ptrace vs Phase 3 unotify) per §Performance benchmarking
+- Tier 2: every existing Tier 2 target (Phases 1–4) still passes under `--there-is-no-spoon`; performance benchmark (Phases 1–4 ptrace vs Phase 5 unotify) per §Performance benchmarking
 - CI backends: HostNative + UML 5.15
 
----
-
-### Phase 4: Process environment
+### Phase 6: Process environment
 
 **Goal:** `simulacra run --user 0:0 bash` works interactively.
 
-**Outer-seccomp caveat (vanilla `docker run`):** `sethostname`, `mount`, `umount`, `unshare`, and `setns` are blocked by Moby's default seccomp profile with ERRNO before USER_NOTIF fires.  Interactive bash works fine; bash scripts calling `hostname -b` or `mount` will fail in vanilla mode.  Requires `--security-opt seccomp=<(simulacra operator seccomp-profile)` or `--security-opt seccomp=unconfined` for full Phase 4 syscall coverage.
+**Outer-seccomp caveat (vanilla `docker run`):** `sethostname`, `mount`, `umount`, `unshare`, and `setns` are blocked by Moby's default seccomp profile with ERRNO before USER_NOTIF fires.  Interactive bash works fine; bash scripts calling `hostname -b` or `mount` will fail in vanilla mode.  Requires `--security-opt seccomp=<(simulacra operator seccomp-profile)` or `--security-opt seccomp=unconfined` for full Phase 6 syscall coverage.
 
 Implementation -- see DESIGN.md for full specification:
 
 - `uname()`, virtual kernel version, hostname: §Kernel Version Virtualization
-- `clone(CLONE_NEWUTS)` / `unshare(CLONE_NEWUTS)` / `setns(fd, CLONE_NEWUTS)`: graduate Phase 4 per graduation table (§Virtual Process Model).  **Phase 4-specific:** implement minimal CLONE_NEWUTS flag-stripping (`regs.RDI &^= CLONE_NEWUTS` at clone() entry, resume PTRACE_SYSCALL) before Phase 7's generic CLONE_NEW* stripping exists.
+- `clone(CLONE_NEWUTS)` / `unshare(CLONE_NEWUTS)` / `setns(fd, CLONE_NEWUTS)`: graduate Phase 6 per graduation table (§Virtual Process Model).  **Phase 6-specific:** implement minimal CLONE_NEWUTS flag-stripping (`regs.RDI &^= CLONE_NEWUTS` at clone() entry, resume PTRACE_SYSCALL) before Phase 9's generic CLONE_NEW* stripping exists.
 - Module registry (`finit_module`/`init_module`): §Module System
 - `capget()`/`capset()`: §fakeroot and Permission Virtualization
-- `prctl()`, `PR_SET_PDEATHSIG` delivery: §Virtual Process Model.  Note: the `Process.pdeathsig` field is a Phase 1 addition (see Phase 1); Phase 4 completes the DELIVERY logic.
+- `prctl()`, `PR_SET_PDEATHSIG` delivery: §Virtual Process Model.  Note: the `Process.pdeathsig` field is a Phase 1 addition (see Phase 1); Phase 6 completes the DELIVERY logic.
 - Seccomp BPF rewriting (TSYNC flag stripping, KILL_THREAD rewrite, ERRNO→ALLOW downgrade): §Security Model
 - Sessions/process groups (`setsid`, `setpgid`, `tcsetpgrp`): §Virtual Process Model
 - PTY allocation (per-devpts-instance counter, `posix_openpt`, routing via devpts mount scan): §/sys and /dev Virtualization
 - `/proc/self/status`, `/proc/self/mountinfo`, `/proc/PID/maps` path-rewriting: §/proc Virtualization
-- `/proc/self/cgroup` placeholder (Phase 4: return minimal cgroup stub; full paths Phase 5): §Cgroup Virtualization.  cgroupV1HierarchyIDs canonical table MUST be consistent between `/proc/self/cgroup` and `/proc/self/mountinfo`.
+- `/proc/self/cgroup` placeholder (Phase 6: return minimal cgroup stub; full paths Phase 7): §Cgroup Virtualization.  cgroupV1HierarchyIDs canonical table MUST be consistent between `/proc/self/cgroup` and `/proc/self/mountinfo`.
 - `gethostname()`/`sethostname()`: §Kernel Version Virtualization
 
 **Test coverage targets:**
 
-- `pkg/module`, `pkg/kernel`, `pkg/seccomp`, `pkg/proc`: 100% coverage
-- Tier 2: `id` (fakeroot), `uname -r`, `modprobe overlay`, signal routing (virtual PID 1 SIGTERM immunity)
+- `pkg/module`, `pkg/kernel`, `pkg/seccomp`, `pkg/proc`: 100%
+- Tier 2: `id` (re-asserted from Phase 2, now including the virtual capability set), `uname -r`, `modprobe overlay`, signal routing (virtual PID 1 SIGTERM immunity)
 - CI backends: HostNative + UML 5.15 + UML 6.6
 
----
-
-### Phase 5: Cgroup virtualization
+### Phase 7: Cgroup virtualization
 
 **Goal:** dockerd starts without crashing on cgroup detection.
 
@@ -104,7 +162,7 @@ Implementation -- see DESIGN.md for full specification:
 
 - Virtual cgroup tree (`CgroupNode`), `statfs` magic numbers, `/proc/self/cgroup`, `/proc/self/mountinfo` cgroup entries: §Cgroup Virtualization
 - `lsmod`/`/sys/module/` from module registry: §Module System
-- Resource limit enforcement via `prlimit(hostPID, ...)` in Phase 3+ (replaces PTRACE_SYSCALL injection): §Foundational Constraints
+- Resource limit enforcement via `prlimit(hostPID, ...)` in Phase 5+ (replaces PTRACE_SYSCALL injection): §Foundational Constraints
 
 **Default cgroup mode:** v2 always, regardless of host version, unless `--cgroup-mode v1` is explicit.
 
@@ -114,40 +172,39 @@ Implementation -- see DESIGN.md for full specification:
 - Tier 2: statfs responses, v1/v2 `/proc/self/cgroup` format, full Moby detection sequence
 - CI backends: HostNative + UML 5.15 + UML 6.6
 
----
-
-### Phase 6: Networking
+### Phase 8: Networking
 
 **Goal:** `simulacra curl https://example.com` works.
 
-**Phase 6 prerequisites:**
+Phase 8 additionally covers: `SECCOMP_ADDFD_FLAG_SEND` version gating + ADDFD fd injection (Phase 3's memfd fds get injected here instead of served via process_vm) and abstract Unix socket isolation (per-Simulation name mangling in the bind/connect handlers, `--abstract-sockets` policy).
 
-- Link endpoint fallback hierarchy: `AF_PACKET` (`pkg/net/link/afpacket`; requires `CAP_NET_RAW` in effective set) → TUN/TAP (requires `CAP_NET_ADMIN`; not in Docker's default capability set) → socket-proxy (`pkg/net/link/proxy`; no caps; TCP/UDP only -- ICMP and guest raw socket traffic has no external reach).  Phase 6 implements all three tiers.
-- Alpine Linux (musl 1.2.5) does NOT use clone3 -- valid Phase 6 validation target.
-- `NETLINK_SOCK_DIAG` (protocol 4) MUST be implemented in Phase 6 -- return `NLMSG_DONE` with `nlmsg_flags=NLM_F_MULTI`, `nlmsg_seq=request.nlmsg_seq`, `nlmsg_pid=0`.  Without this, runc/containerd's libnetwork hangs indefinitely.
+**Phase 8 prerequisites:**
+
+- Link endpoint fallback hierarchy: `AF_PACKET` (`pkg/net/link/afpacket`; requires `CAP_NET_RAW` in effective set) → TUN/TAP (requires `CAP_NET_ADMIN`; not in Docker's default capability set) → socket-proxy (`pkg/net/link/proxy`; no caps; TCP/UDP only -- ICMP and guest raw socket traffic has no external reach).  Phase 8 implements all three tiers.
+- Alpine Linux (musl 1.2.5) does NOT use clone3 -- valid Phase 8 validation target.
+- `NETLINK_SOCK_DIAG` (protocol 4) MUST be implemented in Phase 8 -- return `NLMSG_DONE` with `nlmsg_flags=NLM_F_MULTI`, `nlmsg_seq=request.nlmsg_seq`, `nlmsg_pid=0`.  Without this, runc/containerd's libnetwork hangs indefinitely.
 
 Implementation -- see DESIGN.md for full specification:
 
 - AF_PACKET outgoing-frame suppression (`PACKET_IGNORE_OUTGOING`, dedicated MAC): §Networking → Architecture overview
 - gVisor netstack (`gvisor.dev/gvisor/pkg/tcpip`), fdbased link endpoint: §Networking → gVisor netstack
 - Netlink server (`NETLINK_ROUTE`, `RTM_GETLINK/GETADDR/GETROUTE/NEWLINK/DELLINK`): §Networking → Netlink server
-- Passthrough and supervisor-created fd injection (`SECCOMP_IOCTL_NOTIF_ADDFD`): §Networking
+- Passthrough and supervisor-created fd injection (`SECCOMP_IOCTL_NOTIF_ADDFD`), incl. the `SECCOMP_ADDFD_FLAG_SEND` version gate (5.14+ required; two-step ADDFD+NOTIF_SEND fallback on 5.9–5.13) and MemBackend/memfd injection (replacing Phase 3's process_vm slow path): §Networking, §Security Model
+- Abstract Unix socket isolation (per-Simulation name mangling in the bind/connect handlers, `--abstract-sockets` policy): §Security Model → Abstract Unix sockets
 - Virtual interfaces (`dummy`, `veth`), `/sys/class/net/` virtualization: §Networking
 - Non-Linux `PacketLink` (`pkg/net/link/translate` TCP/UDP passthrough): §Side Quests / Future Work → Platform portability layer
 
 **Test coverage targets:**
 
 - `pkg/net/netlink`: 100%; table-driven RTM_ message parsing and round-trips
-- Tier 2: `ip addr show`, `curl https://example.com`, dummy interface creation
+- Tier 2: `ip addr show`, `curl https://example.com`, dummy interface creation, abstract-socket isolation under each `--abstract-sockets` policy
 - CI backends: HostNative + UML 5.15 + UML 6.6
 
----
-
-### Phase 7: First dockerd run
+### Phase 9: First dockerd run
 
 **Goal:** `simulacra run dockerd` can pull an image and run a container.
 
-**Phase 7 notes:**
+**Phase 9 notes:**
 
 - glibc-based images work under vanilla `docker run`; Alpine (musl) works without clone3 emulation.  runc 1.2+ CLONE_INTO_CGROUP requires clone3 emulation AND either `--security-opt seccomp=<(simulacra operator seccomp-profile)` or `seccomp=unconfined` (outer Moby seccomp returns ENOSYS for clone3 before USER_NOTIF fires under vanilla docker run).
 - **Per-netNS socket dispatch required:** `socket()` handler must route by `Process.netNS` (root netNS → passthrough, nested netNS → gVisor).  See §Networking → Per-netNS socket dispatch.
@@ -170,15 +227,13 @@ Implementation -- see DESIGN.md for full specification:
 - Tier 3 (binary): `docker pull alpine`, `docker run alpine echo hello`, `--cgroup-mode v1` on cgroupv2 host, The Anomaly test
 - CI backends: HostNative + UML 6.6
 
----
-
-### Phase 8: OCI runtime interface
+### Phase 10: OCI runtime interface
 
 **Goal:** `docker run --runtime simulacra ubuntu bash` works.
 
-Phase 8 v1 uses a shell script (`contrib/oci-runtime/runc.sh`) for `create`/`start`/`state`/`kill`/`delete`.  State persisted to `$XDG_RUNTIME_DIR/simulacra/<id>/` (or `/run/simulacra/<id>/` fallback).  Graduate to Go when `exec` or production reliability is needed.
+Phase 10 v1 uses a shell script (`contrib/oci-runtime/runc.sh`) for `create`/`start`/`state`/`kill`/`delete`.  State persisted to `$XDG_RUNTIME_DIR/simulacra/<id>/` (or `/run/simulacra/<id>/` fallback).  Graduate to Go when `exec` or production reliability is needed.
 
-**`exec` deferred to daemon mode.** The `Container` abstraction is interface-shaped for future daemon-mode exec without redesign.
+**`exec` deferred to daemon mode.**  The `Container` abstraction is interface-shaped for future daemon-mode exec without redesign.
 
 Implementation -- see DESIGN.md §OCI Runtime Interface for full specification:
 
@@ -193,9 +248,7 @@ Implementation -- see DESIGN.md §OCI Runtime Interface for full specification:
 - Tier 3: `docker run --runtime simulacra --rm alpine echo hello`, `docker run --user 1000:1000 alpine id`
 - CI backends: HostNative + UML 6.6
 
----
-
-### Phase 9: Plugin system
+### Phase 11: Plugin system
 
 **Goal:** first external filesystem plugin (ext4) working; built-in plugins refactored to use the same interface.
 
@@ -205,6 +258,7 @@ Implementation -- see DESIGN.md §Plugin System for full specification:
 - Feature detection handshake flags (`readonly-exempt`, `supports-writes`, etc.): §Plugin System → Plugin feature detection handshake
 - Plugin logging via injected `*slog.Logger` (built-in: direct slog; external: serialized over protocol socket)
 - ext4 plugin via `go-diskfs` as first built-in external plugin example
+- Loop device mounting (attaching landed in Phase 4's `mknod`/device-record work; mounting an attached loop device requires the first filesystem plugin): §Virtual Filesystem → Loop devices
 - TCP transport explicitly NOT supported (fd passing is fundamental to the plugin model)
 
 **Test coverage targets:**

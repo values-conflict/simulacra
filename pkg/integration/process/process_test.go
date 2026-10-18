@@ -117,7 +117,7 @@ var fnVirtualTIDIsOne = supervisor.RegisterFunc("proc/virtual_tid_is_one", func(
 })
 
 // fnForkReturnsVirtualChildPID verifies that fork() returns the child's virtualPID (2) to the parent.
-// The child exits immediately via syscall.Exit to avoid Go-runtime goroutine creation in the child (which would require wait4 virtualPID translation -- a Phase 4 deliverable).
+// The child exits immediately via syscall.Exit to avoid Go-runtime goroutine creation in the child (which would require wait4 virtualPID translation -- a Phase 6 deliverable).
 var fnForkReturnsVirtualChildPID = supervisor.RegisterFunc("proc/fork_returns_virtual_child_pid", func() error {
 	childPID, _, errno := syscall.RawSyscall(syscall.SYS_FORK, 0, 0, 0)
 	if errno != 0 {

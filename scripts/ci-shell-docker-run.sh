@@ -22,7 +22,7 @@ set -Eeuo pipefail
 #                        ALL (no capabilities re-added) plus standard
 #
 # Future levels (not yet runnable in CI): "Maximal simulation lockdown"
-# needs `simulacra operator seccomp-profile` (Phase 3); `docker-unconfined`
+# needs `simulacra operator seccomp-profile` (Phase 5); `docker-unconfined`
 # (--security-opt seccomp=unconfined) is trivial to add when it earns it.
 
 mode="${1:?usage: ci-shell-docker-run.sh <docker-...> [step script]}"
