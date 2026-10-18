@@ -129,25 +129,25 @@ const (
 // MountNamespace holds the virtual mount table for one mount namespace.  Full implementation in Phase 2.
 type MountNamespace struct{}
 
-// NetworkNamespace holds the virtual network state for one network namespace.  Full implementation in Phase 6.
+// NetworkNamespace holds the virtual network state for one network namespace.  Full implementation in Phase 8.
 type NetworkNamespace struct{}
 
-// UTSNamespace holds the per-namespace hostname and domainname.  Full implementation in Phase 4.
+// UTSNamespace holds the per-namespace hostname and domainname.  Full implementation in Phase 6.
 type UTSNamespace struct{}
 
-// IPCNamespace holds virtual SysV IPC and POSIX message queue state.  Full implementation in Phase 7.
+// IPCNamespace holds virtual SysV IPC and POSIX message queue state.  Full implementation in Phase 9.
 type IPCNamespace struct{}
 
-// CgroupNamespace determines the root of the cgroup hierarchy visible to a process.  Full implementation in Phase 5.
+// CgroupNamespace determines the root of the cgroup hierarchy visible to a process.  Full implementation in Phase 7.
 type CgroupNamespace struct{}
 
-// TimeNamespace holds CLOCK_MONOTONIC/BOOTTIME offset and virtual CLOCK_REALTIME state.  Full implementation in Phase 4.
+// TimeNamespace holds CLOCK_MONOTONIC/BOOTTIME offset and virtual CLOCK_REALTIME state.  Full implementation in Phase 6.
 type TimeNamespace struct{}
 
-// CgroupNode is a node in the virtual cgroup hierarchy tree.  Full implementation in Phase 5.
+// CgroupNode is a node in the virtual cgroup hierarchy tree.  Full implementation in Phase 7.
 type CgroupNode struct{}
 
-// PluginRegistry holds all registered capability handlers (built-in and external).  Full implementation in Phase 9.
+// PluginRegistry holds all registered capability handlers (built-in and external).  Full implementation in Phase 11.
 type PluginRegistry struct{}
 
 // GapLogger records unhandled syscalls, unrecognised modules, and other gaps.  All entries are emitted regardless of --log-level.

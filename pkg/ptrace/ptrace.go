@@ -494,7 +494,7 @@ func (s *supervisor) handleWIFEXITED(hostPID int, proc *simulation.Process, thre
 
 	// synthesize SIGCHLD to the parent
 	// - Phase 1 limitation: si_pid reflects the supervisor's hostPID, not the virtual child PID
-	// - Phase 2 adds PTRACE_SETSIGINFO-based si_pid rewriting
+	// - Phase 6 adds PTRACE_SETSIGINFO-based si_pid rewriting
 	if parentTGID := proc.ParentHostTGID(); parentTGID != 0 {
 		syscall.Kill(parentTGID, syscall.SIGCHLD) //nolint:errcheck
 	}

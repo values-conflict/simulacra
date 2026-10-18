@@ -39,7 +39,7 @@ const (
 	fdKindUnknown                 // received via SCM_RIGHTS; passthrough
 )
 
-// fdEntry is one slot in a virtual FD table.  Additional fields (cloexec, virtualPath, socketID, etc.) are added in Phase 2.
+// fdEntry is one slot in a virtual FD table.  Additional fields (cloexec, virtualPath, socketID, etc.) are added in Phase 2-4.
 type fdEntry struct {
 	hostFD int
 	kind   fdKind
@@ -90,7 +90,7 @@ func (r *SharedRlimits) Set(resource int, rl unix.Rlimit) {
 	r.limits[resource] = rl
 }
 
-// SharedCreds holds virtual process credentials shared across CLONE_THREAD. Fields expanded in Phase 2 (setuid/setgroups) and Phase 4 (capability virtualization).
+// SharedCreds holds virtual process credentials shared across CLONE_THREAD. Fields expanded in Phase 2 (getgroups/virtualGroups), Phase 4 (setuid family), and Phase 6 (capability virtualization).
 type SharedCreds struct {
 	VirtualRUID  uint32
 	VirtualEUID  uint32
@@ -326,7 +326,7 @@ func (p *Process) SetRlimit(resource int, rl unix.Rlimit) {
 	}
 }
 
-// SigHandler returns SigDFL for all signals in Phase 1. Phase 4 adds rt_sigaction interception to track guest-installed handlers.
+// SigHandler returns SigDFL for all signals in Phase 1. Phase 6 adds rt_sigaction interception to track guest-installed handlers.
 func (p *Process) SigHandler(_ int) uintptr { return SigDFL }
 
 // ParentHostTGID returns the parent's host TGID, or 0 if there is no parent.

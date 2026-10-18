@@ -4,11 +4,11 @@
 //
 //   - No rlimit pre-raise capture: guests see the host's current RLIMIT_NOFILE rather than the pre-supervisor-raise baseline.  Programs that size connection pools or fd tables from getrlimit() may misconfigure.
 //
-//   - No seccomp-unotify fast path (Phase 3+): every guest syscall pays the full PTRACE_SYSCALL round-trip cost.  This is a silent performance regression of roughly 2-5× at high syscall rates.
+//   - No seccomp-unotify fast path (Phase 5+): every guest syscall pays the full PTRACE_SYSCALL round-trip cost.  This is a silent performance regression of roughly 2-5× at high syscall rates.
 //
 //   - No RegisterFunc dispatch: _SIMULACRA_FUNC is ignored, so RunRegisteredFunc-based tests cannot be run from this binary.
 //
-//   - No --there-is-no-spoon shim setup (Phase 3+): the seccomp-unotify re-exec path is never activated.
+//   - No --there-is-no-spoon shim setup (Phase 5+): the seccomp-unotify re-exec path is never activated.
 //
 // If you are writing a real tool that embeds simulacra, call supervisor.Bootstrap() first.  This binary is the "here be dragons" sign, not the recommended path.
 //
@@ -37,7 +37,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	// TODO when NewRunCmd() is exported from a dedicated package (Phase 2 subcommand refactor), replace rt.Run() with a cobra tree mounting NewRunCmd() -- demonstrating BusyBox-style embedding while still omitting Bootstrap()
+	// TODO when NewRunCmd() is exported from a dedicated package, replace rt.Run() with a cobra tree mounting NewRunCmd() -- demonstrating BusyBox-style embedding while still omitting Bootstrap()
 	rt := supervisor.New(simulation.Config{})
 	defer rt.Close()
 

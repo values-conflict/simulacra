@@ -32,7 +32,7 @@ func main() {
 	// bootstrap must be the very first call: captures rlimits before any raise, sets umask(0), and exits immediately if _SIMULACRA_FUNC is set
 	supervisor.Bootstrap()
 
-	// Phase 3: this check moves into supervisor.Bootstrap() alongside the seccomp-unotify shim setup -- kept here for Phase 1/2 clarity
+	// Phase 5: this check moves into supervisor.Bootstrap() alongside the seccomp-unotify shim setup -- kept here for Phase 1-4 clarity
 	if len(os.Args) > 1 && os.Args[1] == shimFlag {
 		shimMain()
 		return
@@ -185,7 +185,7 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 	return nil
 }
 
-// shimMain is the pre-exec guest shim entry point.  It exists in the binary from Phase 1 (per §The Shim) but is never reached until Phase 3 switches from pure ptrace to seccomp-unotify and activates the re-exec path.
+// shimMain is the pre-exec guest shim entry point.  It exists in the binary from Phase 0 (per §The Shim) but is never reached until Phase 5 switches from pure ptrace to seccomp-unotify and activates the re-exec path.
 //
 // coverage: Tier 3 only -- requires a compiled binary and a real exec chain; intentionally excluded from Tier 1/2 coverage
 func shimMain() {
