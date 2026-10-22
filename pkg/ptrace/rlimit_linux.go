@@ -67,8 +67,7 @@ func (s *supervisor) handleGetrlimit(ctx *simulation.SyscallCtx, regs *syscall.P
 		return
 	}
 	s.intercept(ctx.Thread, regs, 0)
-	ctx.Thread.PendingWriteAddr = ctx.Args[1]
-	ctx.Thread.PendingWriteData = rlimitBytes(ctx.Process.GetRlimit(resource))
+	ctx.Thread.StageWrite(ctx.Args[1], rlimitBytes(ctx.Process.GetRlimit(resource)))
 }
 
 func (s *supervisor) handleSetrlimit(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
@@ -120,7 +119,6 @@ func (s *supervisor) handlePrlimit64(ctx *simulation.SyscallCtx, regs *syscall.P
 	}
 	s.intercept(ctx.Thread, regs, 0)
 	if oldAddr != 0 {
-		ctx.Thread.PendingWriteAddr = oldAddr
-		ctx.Thread.PendingWriteData = rlimitBytes(old)
+		ctx.Thread.StageWrite(oldAddr, rlimitBytes(old))
 	}
 }

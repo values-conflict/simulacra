@@ -19,7 +19,7 @@ func newTestParent(t *testing.T) (*Simulation, *Process) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := NewProcess(100, 100, vpid, sim.RootPIDNS, rlimits, &SharedCreds{VirtualEUID: 1000})
+	p := NewProcess(100, 100, vpid, sim.RootPIDNS, rlimits, &SharedCreds{VirtualEUID: 1000, VirtualGroups: []uint32{1000}})
 	sim.AddProcess(100, p)
 	return sim, p
 }
@@ -46,10 +46,14 @@ func TestCloneInheritance(t *testing.T) {
 			// a change made through the child is visible to the parent only when the state is shared
 			child.creds.VirtualEUID = 0
 			child.SetRlimit(unix.RLIMIT_NOFILE, unix.Rlimit{Cur: 1, Max: 2})
-			child.fds.entries[7] = fdEntry{hostFD: 7, kind: fdKindReal}
+			child.creds.VirtualGroups[0] = 0
+			child.SetFD(7, NewPassthroughFDEntry(7, "/x", 0))
 
 			if got := parent.creds.VirtualEUID == 0; got != tt.sharedState {
 				t.Errorf("credentials shared = %v, want %v", got, tt.sharedState)
+			}
+			if got := parent.creds.VirtualGroups[0] == 0; got != tt.sharedState {
+				t.Errorf("supplementary groups shared = %v, want %v", got, tt.sharedState)
 			}
 			if got := parent.GetRlimit(unix.RLIMIT_NOFILE).Cur == 1; got != tt.sharedState {
 				t.Errorf("rlimits shared = %v, want %v", got, tt.sharedState)
@@ -70,6 +74,36 @@ func childProcess(parent *Process, flags uint64) *Process {
 
 func childThread(parent *Process, flags uint64) *Process {
 	return NewThreadEntry(200, parent, 2, flags)
+}
+
+// a listing cursor lives until every descriptor referring to it is closed, in whichever process
+func TestForkRetainsDirCursors(t *testing.T) {
+	tests := []struct {
+		name       string
+		flags      uint64
+		references int // descriptors naming the cursor after the fork
+	}{
+		{"copied table", 0, 2},
+		{"shared table", unix.CLONE_FILES, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sim, parent := newTestParent(t)
+			key := sim.AllocateDirCursor(nil)
+			parent.SetFD(7, NewPassthroughFDEntry(7, "/x", key))
+			sim.RetainDirCursors(childProcess(parent, tt.flags), parent)
+
+			for range tt.references {
+				if sim.DirCursorFor(key) == nil {
+					t.Fatal("cursor reclaimed while a descriptor still refers to it")
+				}
+				sim.ReleaseDirCursor(key)
+			}
+			if sim.DirCursorFor(key) != nil {
+				t.Error("cursor outlived its last descriptor")
+			}
+		})
+	}
 }
 
 // a zombie leaves the process table before its parent reaps it, and must stay translatable until then

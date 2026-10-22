@@ -4,6 +4,7 @@ import (
 	"errors"
 	"maps"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -17,11 +18,11 @@ const (
 	SigIgn uintptr = 1
 )
 
-// fdKind discriminates how read/write/ioctl/poll are serviced. the iota order is ABI -- do not reorder without migrating persisted state
-type fdKind int
+// FDKind discriminates how read/write/ioctl/poll are serviced. the iota order is ABI -- do not reorder without migrating persisted state
+type FDKind int
 
 const (
-	fdKindReal      fdKind = iota // real kernel fd; pass through
+	fdKindReal      FDKind = iota // real kernel fd; pass through
 	fdKindSynthetic               // /dev/null, /dev/zero, /dev/full, etc.
 	fdKindNetlink                 // virtual netlink AF_UNIX socketpair
 	fdKindFUSE                    // /dev/fuse SOCK_SEQPACKET pair
@@ -40,39 +41,64 @@ const (
 	fdKindUnknown                 // received via SCM_RIGHTS; passthrough
 )
 
-// fdEntry is one slot in a virtual FD table.  Additional fields (cloexec, virtualPath, socketID, etc.) are added in Phase 2-4.
-type fdEntry struct {
-	hostFD int
-	kind   fdKind
+// FDEntry is one slot in a virtual FD table.  VFSPath is the guest virtual path the open resolved to (empty for inherited 0/1/2 and phase-3+ synthetic fds with no VFS path); DirCursorKey indexes a Simulation dir-cursor when the directory needs a merged or synthetic getdents64 view (0 = pure passthrough).
+type FDEntry struct {
+	HostFD       int
+	Kind         FDKind
+	VFSPath      string
+	DirCursorKey uint64
 }
 
-// virtualFDTable is a shared, reference-counted table of virtual file descriptors.
+// NewPassthroughFDEntry constructs the fd-table entry for a passthrough open (VirtualFD == guest kernel fd): the VFS-resolved path for fstat re-resolution and, when the directory needs a merged or synthetic listing, its cursor key.
+func NewPassthroughFDEntry(fd VirtualFD, vfsPath string, dirCursorKey uint64) FDEntry {
+	return FDEntry{HostFD: int(fd), Kind: fdKindReal, VFSPath: vfsPath, DirCursorKey: dirCursorKey}
+}
+
+// virtualFDTable is a shared, reference-counted table of virtual file descriptors.  Shared across CLONE_FILES (fork/CLONE_THREAD); all mutations take mu.
 type virtualFDTable struct {
-	entries  map[VirtualFD]fdEntry
+	mu       sync.Mutex
+	entries  map[VirtualFD]FDEntry
 	refCount int
 }
 
 // newVirtualFDTable returns a table with refCount=1 and inherited fds 0/1/2.
 func newVirtualFDTable() *virtualFDTable {
 	t := &virtualFDTable{
-		entries:  make(map[VirtualFD]fdEntry, 4),
+		entries:  make(map[VirtualFD]FDEntry, 4),
 		refCount: 1,
 	}
 	for _, fd := range []int{0, 1, 2} {
-		t.entries[VirtualFD(fd)] = fdEntry{hostFD: fd, kind: fdKindReal}
+		t.entries[VirtualFD(fd)] = FDEntry{HostFD: fd, Kind: fdKindReal}
 	}
 	return t
 }
 
 // share returns t itself with its reference count raised (CLONE_FILES).
 func (t *virtualFDTable) share() *virtualFDTable {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.refCount++
 	return t
 }
 
 // clone returns an independent copy of the table (fork, or clone without CLONE_FILES).
 func (t *virtualFDTable) clone() *virtualFDTable {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	return &virtualFDTable{entries: maps.Clone(t.entries), refCount: 1}
+}
+
+// cursorKeys returns the listing cursor of every entry that has one.
+func (t *virtualFDTable) cursorKeys() []uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var keys []uint64
+	for _, e := range t.entries {
+		if e.DirCursorKey != 0 {
+			keys = append(keys, e.DirCursorKey)
+		}
+	}
+	return keys
 }
 
 // guest clone(2) flags the process model acts on: Linux ABI values, whatever the host
@@ -87,6 +113,28 @@ func inheritFDs(parent *virtualFDTable, cloneFlags uint64) *virtualFDTable {
 		return parent.share()
 	}
 	return parent.clone()
+}
+
+// Get returns the entry for fd.
+func (t *virtualFDTable) Get(fd VirtualFD) (FDEntry, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.entries[fd]
+	return e, ok
+}
+
+// Set stores entry under fd (replacing any existing entry).
+func (t *virtualFDTable) Set(fd VirtualFD, e FDEntry) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.entries[fd] = e
+}
+
+// Delete removes fd from the table.
+func (t *virtualFDTable) Delete(fd VirtualFD) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.entries, fd)
 }
 
 // SharedRlimits holds virtual resource limits shared across CLONE_THREAD.
@@ -136,6 +184,16 @@ type SharedCreds struct {
 	VirtualSGID  uint32
 	VirtualFsUID uint32
 	VirtualFsGID uint32
+
+	// VirtualGroups is the supplementary group set (getgroups).  Seeded from Config.SupplementaryGroups at simulation start; setgroups is a Phase 4 (setuid family) operation.
+	VirtualGroups []uint32
+}
+
+// Groups returns a copy of the supplementary group list (the caller may mutate it).
+func (c *SharedCreds) Groups() []uint32 {
+	out := make([]uint32, len(c.VirtualGroups))
+	copy(out, c.VirtualGroups)
+	return out
 }
 
 // clone returns an independent copy of the credentials (a new thread group).
@@ -144,6 +202,7 @@ func (c *SharedCreds) clone() *SharedCreds {
 		return nil
 	}
 	out := *c // a reference-typed field added to SharedCreds needs its own copy here
+	out.VirtualGroups = slices.Clone(c.VirtualGroups)
 	return &out
 }
 
@@ -213,6 +272,12 @@ func (ns *PIDNamespace) unregister(pid VirtualPID) {
 	delete(ns.procs, pid)
 }
 
+// pendingWrite is one (addr, data) guest-memory write staged for the syscall exit stop.
+type pendingWrite struct {
+	Addr uintptr
+	Data []byte
+}
+
 // TracedThread holds per-guest-thread ptrace state for a B_pid goroutine. All bool/uint64 fields are accessed only by the owning B_pid goroutine.  WatchdogTs is read by the watchdog goroutine via atomic.
 //
 // Phase 1 uses PTRACE_SYSCALL for all resumes (never PTRACE_SYSEMU). Intercepted syscalls redirect ORIG_RAX to SYS_GETPID at entry, then rewrite RAX at the exit stop via HasPendingRaxRewrite/PendingRax.  See pkg/ptrace for the full rationale.
@@ -224,9 +289,23 @@ type TracedThread struct {
 	HasPendingRaxRewrite bool
 	PendingRax           uint64
 
-	// PendingWriteAddr/Data: written to guest memory at exit stop before RAX rewrite (used for prctl(PR_GET_PDEATHSIG), getrlimit, etc.).
-	PendingWriteAddr uintptr
-	PendingWriteData []byte
+	// PendingWrites: written to guest memory at the exit stop before the RAX rewrite (prctl(PR_GET_PDEATHSIG), getrlimit, getresuid, stat out-params, ...).  Written at the exit stop -- not the entry stop -- so a failed write surfaces as EFAULT in the return value, not a silently-lost out-param.
+	PendingWrites []pendingWrite
+
+	// ScratchRelease frees the scratch memory holding a path substituted into the syscall in flight (nil otherwise).
+	ScratchRelease func()
+
+	// PendingOpen: when PendingOpenRecord is set, a successful exit-stop RAX (>= 0) records a passthrough VirtualFD in the process fd table.  VFSPath is the resolved guest virtual path (fstat re-resolution source); DirCursor marks a merged/synthetic directory cursor.
+	PendingOpenRecord    bool
+	PendingOpenVFSPath   string
+	PendingOpenDirCursor uint64
+
+	// PendingDup: a dup(2) in flight -- the kernel picks the destination fd; on a successful exit stop the source entry is copied to RAX (refcounting its cursor).  dup2/dup3 set the destination at entry and need no pending state.
+	PendingDupSrc   VirtualFD
+	PendingDupIsNew bool
+
+	// Exec describes the image of the execve in flight; consumed at PTRACE_EVENT_EXEC.
+	Exec PendingExec
 
 	// PendingWait is set while a wait4 or waitid passthrough is in flight (nil otherwise).
 	PendingWait *PendingWait
@@ -234,6 +313,11 @@ type TracedThread struct {
 	// SavedArgs and SavedMem hold the guest's original argument registers and memory where the supervisor rewrote them for the duration of one syscall.
 	SavedArgs []SavedArg
 	SavedMem  []SavedMem
+	// SavedNr is the guest's syscall number, where the supervisor has the kernel run another for the duration of one (zero otherwise).
+	SavedNr uint64
+
+	// PendingSentOne is the guest's sendmmsg vector, while a sendmsg of its first entry stands in for it (zero otherwise).
+	PendingSentOne uintptr
 
 	// PendingSiginfo is the guest siginfo_t that an rt_sigtimedwait in flight will fill in (zero otherwise).
 	PendingSiginfo uintptr
@@ -257,6 +341,18 @@ type TracedThread struct {
 // SetExitRequested marks that B_pid should exit its loop.
 func (t *TracedThread) SetExitRequested() { t.exitRequested = true }
 
+// ClearPendingOpenState drops the record of an open in flight.
+func (t *TracedThread) ClearPendingOpenState() {
+	t.PendingOpenRecord = false
+	t.PendingOpenVFSPath = ""
+	t.PendingOpenDirCursor = 0
+}
+
+// StageWrite queues one (addr, data) guest-memory write for the syscall exit stop.
+func (t *TracedThread) StageWrite(addr uintptr, data []byte) {
+	t.PendingWrites = append(t.PendingWrites, pendingWrite{Addr: addr, Data: data})
+}
+
 // ExitRequested reports whether B_pid should stop.
 func (t *TracedThread) ExitRequested() bool { return t.exitRequested }
 
@@ -264,6 +360,13 @@ func (t *TracedThread) ExitRequested() bool { return t.exitRequested }
 type PendingPID struct {
 	Addr  uintptr
 	Group bool
+}
+
+// PendingExec is what the supervisor must know of the image an execve will run.
+type PendingExec struct {
+	Path string // the program's virtual path, for the SUID/SGID transition ("" if it has none)
+	Exe  string // what the process's link to its executable must lead to, where the host's would be wrong in the guest's view ("" otherwise)
+	Comm string // the task name the guest path implies, where the kernel will have taken a different one ("" otherwise)
 }
 
 // SavedArg is one syscall argument register as the guest set it.
@@ -305,6 +408,9 @@ type Process struct {
 
 	pdeathsig syscall.Signal
 
+	fs  *fsContext // shared under CLONE_FS (guarded by mu)
+	exe string     // see PendingExec.Exe (leaders only)
+
 	dumpable  int  // 0=not-dumpable, 1=dumpable, 2=dumpable-suid
 	hasExeced bool // true after PTRACE_EVENT_EXEC fires
 
@@ -327,6 +433,7 @@ func NewProcess(hostPID, hostTGID int, vpid VirtualPID, ns *PIDNamespace, rlimit
 		rlimits:     rlimits,
 		creds:       creds,
 		fds:         newVirtualFDTable(),
+		fs:          &fsContext{},
 		thread:      &TracedThread{},
 		dumpable:    1,
 		isInit:      true,
@@ -335,7 +442,7 @@ func NewProcess(hostPID, hostTGID int, vpid VirtualPID, ns *PIDNamespace, rlimit
 	return p
 }
 
-// NewChildProcess creates a forked or cloned child process (a new thread group).  forker is the task that called; cloneFlags are the guest's clone(2) flags, or zero for fork and vfork.  The child gets its own copy of the credentials and resource limits; the fd table is shared only under CLONE_FILES.
+// NewChildProcess creates a forked or cloned child process (a new thread group).  forker is the task that called; cloneFlags are the guest's clone(2) flags, or zero for fork and vfork.  The child gets its own copy of the credentials and resource limits; the fd table is shared only under CLONE_FILES, and the working directory only under CLONE_FS.
 func NewChildProcess(hostPID int, forker *Process, vpid VirtualPID, cloneFlags uint64) *Process {
 	parent := forker.Leader()
 	if cloneFlags&cloneParent != 0 {
@@ -356,6 +463,8 @@ func NewChildProcess(hostPID int, forker *Process, vpid VirtualPID, cloneFlags u
 		thread:      &TracedThread{},
 		parent:      parent,
 		dumpable:    forker.Dumpable(),
+		fs:          inheritFS(forker, cloneFlags),
+		exe:         forker.Exe(),
 	}
 	ns.register(vpid, p)
 	ns.addWaitable(hostPID, vpid, parent.hostTGID)
@@ -445,6 +554,37 @@ func (p *Process) TakeSender(sig int) VirtualPID {
 // Thread returns the TracedThread for this process.
 func (p *Process) Thread() *TracedThread { return p.thread }
 
+// Creds returns this process's virtual credential set (shared across CLONE_THREAD).
+func (p *Process) Creds() *SharedCreds { return p.creds }
+
+// VirtualGroups returns a copy of the supplementary group list.
+func (p *Process) VirtualGroups() []uint32 { return p.creds.Groups() }
+
+// GetFD returns the fd table entry for a guest fd.
+func (p *Process) GetFD(fd VirtualFD) (FDEntry, bool) { return p.fds.Get(fd) }
+
+// SetFD stores an fd table entry.
+func (p *Process) SetFD(fd VirtualFD, e FDEntry) { p.fds.Set(fd, e) }
+
+// DeleteFD removes an fd from the table (close).
+func (p *Process) DeleteFD(fd VirtualFD) { p.fds.Delete(fd) }
+
+// Exe returns what the process's link to its executable must lead to in the guest's view ("" where the host's link is right).
+func (p *Process) Exe() string {
+	l := p.Leader()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.exe
+}
+
+// SetExe records [Process.Exe] for p's process.
+func (p *Process) SetExe(v string) {
+	l := p.Leader()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.exe = v
+}
+
 // Pdeathsig returns the signal to deliver when the virtual parent exits.
 func (p *Process) Pdeathsig() syscall.Signal {
 	p.mu.RLock()
@@ -500,7 +640,7 @@ func (p *Process) SetRlimit(resource int, rl unix.Rlimit) {
 // SigHandler returns SigDFL for all signals in Phase 1. Phase 6 adds rt_sigaction interception to track guest-installed handlers.
 func (p *Process) SigHandler(_ int) uintptr { return SigDFL }
 
-// NewThreadEntry creates a Process entry for a CLONE_THREAD sibling with its own virtual TID.  It shares the thread group's process-wide state; the fd table is shared only under CLONE_FILES.
+// NewThreadEntry creates a Process entry for a CLONE_THREAD sibling with its own virtual TID.  It shares the thread group's process-wide state; the fd table is shared only under CLONE_FILES, and the working directory only under CLONE_FS.
 func NewThreadEntry(hostPID int, sibling *Process, vtid VirtualPID, cloneFlags uint64) *Process {
 	leader := sibling.Leader()
 	p := &Process{
@@ -513,6 +653,7 @@ func NewThreadEntry(hostPID int, sibling *Process, vtid VirtualPID, cloneFlags u
 		rlimits:     leader.rlimits,
 		creds:       leader.creds,
 		fds:         inheritFDs(sibling.fds, cloneFlags),
+		fs:          inheritFS(sibling, cloneFlags),
 		thread:      &TracedThread{},
 	}
 	p.pidNS.register(vtid, p)

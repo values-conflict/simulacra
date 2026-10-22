@@ -23,6 +23,12 @@ func setArg(thread *simulation.TracedThread, regs *syscall.PtraceRegs, i int, v 
 	*reg = v
 }
 
+// setNumber has the kernel run syscall nr in place of the guest's, which setArg may then give other arguments.
+func setNumber(thread *simulation.TracedThread, regs *syscall.PtraceRegs, nr uint64) {
+	thread.SavedNr = regs.Orig_rax
+	regs.Orig_rax = nr
+}
+
 // rewriteMem replaces len(data) bytes of guest memory at addr for the duration of the syscall.
 func rewriteMem(ctx *simulation.SyscallCtx, addr uintptr, data []byte) error {
 	orig := make([]byte, len(data))
@@ -44,19 +50,27 @@ func (s *supervisor) restoreRewrites(hostPID int, thread *simulation.TracedThrea
 		}
 	}
 	thread.SavedMem = nil
+	releaseScratch(thread) // the kernel has read what it was going to
 	changed := len(thread.SavedArgs) > 0
 	// newest first, so that an argument rewritten twice ends up as the guest had it
 	for i := len(thread.SavedArgs) - 1; i >= 0; i-- {
 		*argReg(regs, thread.SavedArgs[i].Index) = thread.SavedArgs[i].Value
 	}
 	thread.SavedArgs = nil
+	if thread.SavedNr != 0 {
+		regs.Orig_rax, thread.SavedNr = thread.SavedNr, 0
+		changed = true
+	}
 	return changed
 }
 
-// clearPending drops all state tied to the syscall in flight, for when its exit stop will never be processed normally.
+// clearPending drops all state tied to the syscall in flight, for when its exit stop will never be processed normally.  Exec survives: PTRACE_EVENT_EXEC consumes it after the old image is gone.
 func clearPending(thread *simulation.TracedThread) {
 	thread.HasPendingRaxRewrite = false
-	thread.PendingWriteData = nil
+	thread.PendingWrites = nil
+	thread.ClearPendingOpenState()
+	releaseScratch(thread)
+	thread.PendingDupIsNew = false
 	thread.PendingWait = nil
 	thread.PendingRecv = nil
 	thread.PendingSiginfo = 0
@@ -64,4 +78,6 @@ func clearPending(thread *simulation.TracedThread) {
 	thread.PendingUnshare = 0
 	thread.SavedArgs = nil
 	thread.SavedMem = nil
+	thread.SavedNr = 0
+	thread.PendingSentOne = 0
 }

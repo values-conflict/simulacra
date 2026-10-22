@@ -338,8 +338,8 @@ var fnCredentialMessages = supervisor.RegisterFunc("proc/credential_messages", f
 		return fmt.Errorf("control messages: %d, %v", len(messages), err)
 	}
 	cred, err := syscall.ParseUnixCredentials(&messages[0])
-	if err != nil || cred.Pid != 1 {
-		return fmt.Errorf("received credentials %+v, %v; want PID 1", cred, err)
+	if err != nil || cred.Pid != 1 || int(cred.Uid) != os.Getuid() || int(cred.Gid) != os.Getgid() {
+		return fmt.Errorf("received credentials %+v, %v; want PID 1 and the IDs sent", cred, err)
 	}
 	return nil
 })

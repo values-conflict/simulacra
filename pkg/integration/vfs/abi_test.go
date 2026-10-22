@@ -1,0 +1,63 @@
+//go:build linux && !posix_trap
+
+package vfs_test
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// abiGuest tries the ways of making a syscall that could be taken for another.  HOSTFILE is a file outside its root.
+const abiGuest = `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static long int80(long nr, long a, long b, long c) {
+	long r;
+	__asm__ volatile("int $0x80" : "=a"(r) : "a"(nr), "b"(a), "c"(b), "d"(c) : "memory", "r8", "r9", "r10", "r11");
+	return r;
+}
+
+/* not position independent, so these are below 4 GiB, as the 32-bit entry requires */
+static char hostfile[] = HOSTFILE;
+
+#define HIGH(nr) ((1L << 32) | (nr))
+#define WANT(call, err) do { errno = 0; long got = (long)(call); \
+	if ((err) ? (got != -1 || errno != (err)) : got < 0) { fprintf(stderr, "line %d: %s = %ld (%s), want %s\n", __LINE__, #call, got, strerror(errno), (err) ? strerror(err) : "success"); return 1; } } while (0)
+
+int main(void) {
+	WANT(open(hostfile, O_RDONLY), ENOENT);
+
+	/* the 32-bit entry numbers its calls differently: none is let through */
+	long r = int80(5 /* open */, (long)hostfile, O_RDONLY, 0);
+	if (r != -ENOSYS) { fprintf(stderr, "int 0x80 open = %ld\n", r); return 1; }
+	r = int80(20 /* getpid */, 0, 0, 0);
+	if (r != -ENOSYS) { fprintf(stderr, "int 0x80 getpid = %ld\n", r); return 1; }
+	WANT(syscall(0x40000000 | SYS_getpid), ENOSYS); /* x32 */
+
+	/* the kernel dispatches on the low half of the number, and so does the supervisor */
+	WANT(syscall(HIGH(SYS_open), hostfile, O_RDONLY), ENOENT);
+	if (syscall(HIGH(SYS_getpid)) != 1 || getpid() != 1) { fprintf(stderr, "getpid %ld %d\n", syscall(HIGH(SYS_getpid)), getpid()); return 1; }
+
+	/* I/O the supervisor would never see */
+	char params[256] = {0};
+	WANT(syscall(SYS_io_uring_setup, 4, params), ENOSYS);
+	return 0;
+}
+`
+
+func TestSyscallABIs(t *testing.T) {
+	hostFile := filepath.Join(t.TempDir(), "host-only")
+	if err := os.WriteFile(hostFile, []byte("host\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	compileC(t, t.TempDir(), filepath.Join(root, "guest"), abiGuest, "-static", "-no-pie", `-DHOSTFILE="`+hostFile+`"`)
+	runGuestProgram(t, privateRoot(root), "/guest")
+}

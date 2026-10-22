@@ -183,7 +183,7 @@ go -C .go-tools tool go-licenses report ../... > licenses.csv
 
 Run `go-licenses report` as a `go generate` target (`main.go`) to keep `licenses.csv` current.  If a dependency has an unknown or restricted license, it must be replaced before merging.
 
-**Go version: 1.25 minimum.**  Declare at least `go 1.25` in `go.mod`.  The floor is driven by `os.Root` write methods (Symlink, Link, Rename, Chmod, Chown, Lchown, Chtimes, MkdirAll, RemoveAll, Readlink), which require Go 1.25. `os.Root` (type only) requires 1.24; `log/slog` requires 1.21. Use 1.25 as the single floor to get the complete DirBackend API.
+**Go version: 1.26 minimum.**  Declare `go 1.26.0` in `go.mod`.  The floor is set by `github.com/go-json-experiment/json`, which the Residual is read and written with (§fakeroot and Permission Virtualization → The Residual): `encoding/json/v2` ahead of Go 1.27, where that package joins the standard library and the module is only an alias for it.  Once the floor reaches 1.27, import the standard package and drop the module.  Otherwise `os.Root` write methods (Symlink, Link, Rename, Chmod, Chown, Lchown, Chtimes, MkdirAll, RemoveAll, Readlink) need 1.25, and `log/slog` 1.21.
 
 **Go version support matrix.** CI tests on three versions via `actions/setup-go` aliases:
 
@@ -195,7 +195,7 @@ The floor is only raised when a required feature demands it.  `GOTOOLCHAIN: loca
 
 **Dependency versioning policy.** Library deps: use the minimum version that satisfies correctness and avoids known vulnerabilities -- do not bump gratuitously.  Tool deps (in `.go-tools/`): use `@latest` on initial add; bump aggressively when `govulncheck` reports fixable issues, as long as the tool still works.  Because tool deps are isolated in `.go-tools/`, their version choices never constrain library consumers.
 
-**Workspace synchronization.**  The `.go-tools/` directory contains a `go.work` file to facilitate running tools against the library.  Because these tools require newer Go versions, running `go work sync` within this workspace will force the library's `go.mod` to upgrade to 1.26+ to satisfy the workspace's minimum requirements.  This breaks the project's compatibility floor.  Avoid running `go work sync`; if you do, you must manually revert the `go` directive in the root `go.mod` back to 1.25 before committing.
+**Workspace synchronization.**  The `.go-tools/` directory contains a `go.work` file to facilitate running tools against the library.  Whenever those tools require a newer Go version than the library does, `go work sync` within this workspace raises the library's `go.mod` to match, which breaks the project's compatibility floor.  (Both are at 1.26.0 today.)  After running it, check the `go` directive in the root `go.mod`, as the CI lint step does.
 
 **No CGo.** The entire implementation must be pure Go.  CGo complicates cross-compilation, increases binary size, introduces C toolchain dependencies, and makes the build environment significantly harder to reason about in container contexts.  gVisor netstack, WireGuard (`golang.zx2c4.com/wireguard`), and all other dependencies are pure Go.  Any dependency that requires CGo must be rejected or replaced.  This is a hard constraint, not a preference.
 
@@ -235,7 +235,7 @@ Simulacra's own output goes to stderr by default (keeps stdout clean for pipes).
 
 **Flags:**
 
-`--log-level=warn|info|debug` (default: warn).  Alias: `--debug` = `--log-level=debug` (cobra alias; sets log level to debug without requiring `--log-level=debug`).  Invalid values: startup error with clear message.
+`--log-level=warn|info|debug` (default: warn).  Alias: `--debug` = `--log-level=debug` (cobra alias; sets log level to debug without requiring `--log-level=debug`).  Invalid values: startup error with clear message.  There is deliberately no `--verbose`: `-v` already means `--version`, and `info` is not a level worth a flag of its own.
 
 `--log-level=off` is not a valid value -- it errors the same as any other invalid value (e.g. `--log-level=verbose`).  Use `--log-output=/dev/null` to suppress all log output.
 
@@ -296,7 +296,7 @@ Default: translate the supervisor's real `pwd` into a virtual path using the VFS
 
 **No match / path not in VFS (implicit CWD from reverse-lookup):** log WARN `cwd <path> does not exist in VFS; defaulting to /`, use `/`.  Never fail hard on a missing cwd.
 
-**No match for explicit `--workdir /path` (user-specified CWD):** accept the path as-is and log WARN: `WARNING: --workdir '<path>' does not exist in VFS; using as-is. Check your VFS configuration or use a valid in-guest path.` Relative-path syscalls will return ENOENT until the guest creates the directory; once created, paths resolve normally.
+**No match for explicit `--workdir /path` (user-specified CWD):** accept the path as-is and log WARN: `WARNING: --workdir '<path>' does not exist in VFS; using as-is. Check your VFS configuration or use a valid in-guest path.` Relative-path syscalls will return ENOENT until the guest creates the directory; once created, paths resolve normally.  (`getcwd(2)` reports the missing path -- exactly the kernel's behavior for a deleted cwd; runtimes that verify `$PWD` against `stat(".")` will fail that check, also matching the kernel.)  The exec'd process's kernel-side cwd must be a real existing directory (the kernel cannot exec into a missing one), so the supervisor points it at the host directory backing the VFS root; no intercepted path syscall ever reaches the kernel cwd, so the guest observes only the virtual (missing) CWD.
 
 **Relative path resolution:** relative paths in in-guest path flags (`--workdir ./subdir`, `--mount ...,dst=./foo`) resolve relative to the working directory.  Evaluation order:
 
@@ -478,7 +478,7 @@ For tier 1, all options are passed verbatim to the kernel mount options string (
 
 **`ro` and `rw` are mutually exclusive**: specifying both on the same mount is a startup error with a clear message.  This applies to ALL mount types including `type=tmpfs` (even though `,rw` alone is a no-op for tmpfs, specifying `,ro,rw` together is still an error).
 
-**Multiple mounts at the same `dst` (CLI startup validation):** exactly ONE non-overlay mount per `dst` is allowed in the CLI flag set -- it is the base layer.  All additional mounts at the same `dst` MUST have `,overlay`; a second non-overlay mount at the same `dst` is a **startup error** regardless of argv position: "duplicate base mount at `<dst>`: only one non-overlay mount is allowed per destination; add `,overlay` to stack an additional layer."
+**Multiple mounts at the same `dst` (CLI startup validation):** exactly ONE non-overlay mount per `dst` is allowed in the CLI flag set -- it is the base layer.  All additional mounts at the same `dst` MUST have `,overlay`; a second non-overlay mount at the same `dst` is a **startup error** regardless of argv position: "duplicate base mount at `<dst>`: only one non-overlay mount is allowed per destination; declare the additional mount as an overlay."  (The message names the concept rather than one interface's syntax -- overlay is the CLI flag, the `,overlay` mount option, and the `MountSpec.Overlay`/`AsOverlay()` API field alike.)
 
 **Fully identical duplicate `--mount` flags** (same type, src, dst, and all options) where both have `,overlay` are valid -- they produce two redundant overlay layers stacked on top of each other.  This is unusual but not an error; the layers are VFS-identical and the duplication is detectable only by reading both entries.
 
@@ -574,7 +574,7 @@ Format: UID:GID (numeric only, e.g. 0:0 or 1000:1000).  GID is required.  Invali
 
 **Supplementary groups:** always empty at simulation start (`sharedCreds.virtualGroups = []`) unless the OCI `config.json` `process.user.additionalGids` field is non-empty, in which case those GIDs are loaded into `virtualGroups` during OCI spec application.  No CLI flag for this yet (`--group-add` equivalent is future work).
 
-**Library API:** `Config.SupplementaryGroups []uint32` is present; library callers and the OCI runtime path (`config.json` `process.user.additionalGids`) both populate it.  Wiring it into `sharedCreds.virtualGroups` at startup and intercepting `getgroups` are Phase 2 work; `setgroups` is Phase 4 work (setuid family).
+**Library API:** `Config.SupplementaryGroups []uint32` is present; library callers and the OCI runtime path (`config.json` `process.user.additionalGids`) both populate it.  Wiring it into `sharedCreds.virtualGroups` at startup and intercepting `getgroups` are Phase 2 work.  Changing the groups is Phase 4 work, as changing any ID is; until then the `setuid` family, `setgroups` and `setfsuid` included, never reaches the host, and a call succeeds only if it asks for what the process already has.
 
 Future: username form (`--user www-data`).  Resolution requires parsing `/etc/passwd` from the guest's VFS, which isn't available at flag-parse time.  Shell expansion is the idiomatic workaround: `--user "$(getent passwd www-data | cut -d: -f3,4)"`.  Also raises questions about supplementary groups and nsswitch/LDAP.  Both are future work.  Duplicate: startup error.
 
@@ -702,7 +702,7 @@ This is distinct from the Sentry-style tight self-seccomp (deferred in §Securit
 
 **`simulacra operator`** subcommand group: host-side integration helpers.  Everything a user needs to configure their environment before running simulacra.  Adding new integration artifacts (`daemon-json` for OCI runtime registration, etc.) follows the same pattern.
 
-**`simulacra residual upgrade /path [/path2 ...]`** (alias: `simulacra residual migrate`) -- Upgrades `.simulacra-residual.json` format version at any host-backed layer path (bind mount, overlay upper, upgrade-path tmpfs).  Atomic (write+fsync+rename).  Original preserved until upgrade confirmed.  Acquires best-effort `flock(LOCK_EX)` before each read-modify-write cycle, identical to concurrent Residual access policy -- the upgrade is itself a read-modify-write and must follow the same locking discipline.  Cobra implementation: register `migrate` as an alias on the `upgrade` cobra command (`Aliases: []string{"migrate"}`), NOT as a separate subcommand.
+**`simulacra residual upgrade /path [/path2 ...]`** (alias: `simulacra residual migrate`) -- Upgrades `.simulacra-residual.json` format version at any host-backed layer path (bind mount, overlay upper, upgrade-path tmpfs).  Atomic (write+fsync+rename).  Original preserved until upgrade confirmed.  Takes the same best-effort `flock(LOCK_EX)` on the layer directory as any Residual write, and, unlike a running simulation's writes, leaves a file that changed since it read it alone: it cannot merge what another writer did into a different format, so it checks under the lock and fails rather than replace what it has not converted.  Cobra implementation: register `migrate` as an alias on the `upgrade` cobra command (`Aliases: []string{"migrate"}`), NOT as a separate subcommand.
 
 **Command and flag aliases in the help tree:** aliases MUST NOT appear as independent entries in the custom help tree or in any flag listing.  The canonical name is the only entry shown.  Aliases are surfaced only in the individual command's own `--help` output (cobra default behavior -- the aliases line in UsageString).  This applies to both command aliases (`migrate` for `upgrade`) and flag aliases (`--chdir`, `-w` for `--workdir`).  The effect: `simulacra residual --help` shows only `upgrade` in the subcommand tree; the `upgrade --help` output shows "Aliases: migrate" via cobra's standard formatting.
 
@@ -1248,7 +1248,7 @@ This matters for the simulation model: simulacra IS the init for every guest pro
 **Library mode: multiple simulations per process.** When `NewSimulation` is called more than once in the same process (e.g. parallel Go tests, library-mode applications), each `*Simulation` runs its own independent goroutine tree sharing the same OS process.  Key implications:
 
 - **`SIGCHLD`:** `SIGCHLD` is process-global.  A single process-level `signal.Notify` channel must receive all `SIGCHLD` events and dispatch by host PID to the owning `*Simulation`'s wait4 loop.  Each `*Simulation` registers its guest host PIDs in a process-global `map[int]*Simulation` (protected by a sync.RWMutex) at fork time and deregisters at exit.  The dispatcher goroutine routes each `SIGCHLD` to the correct `*Simulation`'s event channel.
-- **Shared Residuals:** two simulations using the same overlay directory is an unsupported configuration regardless of library mode; flock provides best-effort protection.
+- **Shared Residuals:** two simulations using the same overlay directory is an unsupported configuration regardless of library mode; the second one to change the Residual is refused (§The Residual).
 - **Cgroup and tmpfs paths:** use `<simID>` (not bare PID) so each simulation instance allocates its own kernel resources without collision.
 
 ### ptrace threading constraint
@@ -1390,7 +1390,7 @@ Goroutine B_pid (NOT locked to any OS thread, one per guest thread):
 
     - Walk the auxv on the guest's stack and zero `AT_SYSINFO_EHDR` unconditionally (see Phase 5 step 9.5 for the algorithm).  Without this, `glibc`/`musl` use the vDSO for `clock_gettime`, bypassing the supervisor's interception and defeating time virtualization.  This MUST happen at Phase 1's bootstrap `SIGTRAP`, not deferred.
 
-    - Apply any virtual SUID transitions (look up binary's InodeMeta mode bits, apply setuid/setgid).  **Phase 1 caveat:** Residual is a Phase 2 deliverable.  In Phase 1, skip the SUID transition lookup (no Residual exists yet).  SUID transitions are effectively disabled in Phase 1 -- `simulacra run echo hello` uses non-SUID binaries so this is acceptable.
+    - Apply any virtual SUID transitions (look up the binary's mode bits as the guest sees them, apply setuid/setgid).  **Phase 1 caveat:** Residual is a Phase 2 deliverable.  In Phase 1, skip the SUID transition lookup (no Residual exists yet).  SUID transitions are effectively disabled in Phase 1 -- `simulacra run echo hello` uses non-SUID binaries so this is acceptable.
 
     - Remove cloexec VirtualFDs, clean up sibling threads (same as PTRACE_EVENT_EXEC actions).
 
@@ -2336,14 +2336,16 @@ type Mount struct {
                              // same underlying storage. Non-nil for all non-passthrough mounts.
                              // For passthrough mounts (Filesystem=nil), FSInstance may be nil
                              // (passthrough fds are tracked directly in the guest's kernel table).
-    Root        string       // path within the FSInstance that is the root of this mount
-                             // (the 4th field in /proc/self/mountinfo: "root of the mount within
-                             // the filesystem"). "/" for whole-filesystem mounts; "/bar" for a
+    FSRoot      string       // path within the FSInstance that is the root of this mount
+                             // (what proc(5) calls "root of the mount within the filesystem", and
+                             // reports as the 4th field of /proc/self/mountinfo, but it is first of all
+                             // what resolution uses, hence not named for mountinfo).
+                             // "/" for whole-filesystem mounts; "/bar" for a
                              // bind of /mnt/foo/bar onto another path. Set at MS_BIND time:
-                             // Root = source_virtual_path - source_mount.Target (the relative
+                             // FSRoot = source_virtual_path - source_mount.Target (the relative
                              // path of the source within its mount point). Required for correct
                              // path resolution within FSInstance-backed mounts: when opening
-                             // /mnt/bar/file where Root="/bar", call Filesystem.OpenFile("/bar/file")
+                             // /mnt/bar/file where FSRoot="/bar", call Filesystem.OpenFile("/bar/file")
                              // not Filesystem.OpenFile("/file"). Also required for /proc/self/mountinfo
                              // column 4. Always "/" for non-bind mounts (fresh filesystem mounts).
     DevFS       *devfsState  // non-nil only when FSType=="devtmpfs"; shared reference -- MUST NOT
@@ -2557,6 +2559,8 @@ Every VFS operation (openat, stat, getdents, readlink, unlink, rename, etc.) res
    is configured for this path.
 ```
 
+**A subdirectory of a mount** needs no notion of its own in the mount table for a mount made at startup (design note): for a bind mount it is simply another source.  A guest's `mount --bind` of a subtree of a mount whose files are not host paths (plugins, the in-memory backend) does need one, and `Mount.FSRoot` is it: the subtree's path within the filesystem, which resolution prefixes.  A backend with no host path also wants a wrapper that exposes a subtree to a startup mount, added once Phase 3 gives backends an interface; it must prefix Residual keys along with paths.
+
 **Why `/proc`, `/sys`, `/sys/fs/cgroup` are unconditional -- and why this is stricter than Docker**: Docker itself does NOT filter `--mount` entries targeting `/proc` or `/sys`; a user can include them in the OCI spec.  Simulacra's restriction is tighter and intentional: these handlers serve virtual PID mappings, virtual namespace state, and the virtual cgroup hierarchy.  Shadowing them with anything that exposes real kernel state (real PIDs, real sysfs entries, real cgroup paths) would break the emulation.  `devtmpfs` (`/dev`) does NOT carry process-identity information and is therefore exempt -- guest mounts inside `/dev/` go through the normal devfsState mechanism.
 
 **The danger is handler-relative, not path-relative.** The EPERM rule applies to any mount whose target path resolves (via longest-prefix-match in the virtual mount table) into a mount entry backed by a `proc`, `sysfs`, `cgroup`, or `cgroup2` synthetic handler -- regardless of where that handler is mounted.  If a guest mounts proc at `/newroot/proc` (a legitimate and common operation), then a subsequent `mount --bind /something /newroot/proc/sys` is equally dangerous as doing so at `/proc/sys` and is equally rejected.
@@ -2621,7 +2625,7 @@ Every VFS operation (openat, stat, getdents, readlink, unlink, rename, etc.) res
 
     **Go implementation note: Go zero-initializes int fields to 0, not -1.  The FilesystemInstance struct MUST explicitly set uid = -1 (and gid = -1) in its constructor/initializer -- do NOT rely on zero-value initialization or the field will falsely behave as `uid=0` (root ownership) instead of "not specified".**  When `uid=N` is present in the devpts mount data argument, parse it and set FilesystemInstance.uid = N; all slave PTYs get st_uid = N regardless of opener.  When uid=-1 (not specified), use the opener's creds.virtualEUID as described above.  runc may pass `uid=0` for root-container PTYs; without parsing this option, slave PTY ownership is wrong for explicit-uid configurations.
 
-  - `uid` of slave PTYs: the initial `st_uid` for each slave PTY (`/dev/pts/M`) is the virtual UID of the process that called `posix_openpt()`/`open("/dev/ptmx")` to allocate the master (i.e., `Process.creds.virtualEUID` at allocation time).  This matches Linux devpts behavior:  the kernel sets the slave inode's uid to `current_fsuid()` unless a `uid=N` mount option is present (in which case all slaves get that fixed uid).  Store the opener's virtual UID in the slave PTY's InodeMeta at allocation time.  Without this, programs like sshd that skip `grantpt()`/`chown()` (valid when running as root) would see uid=0 for all slaves, which is accidentally correct for virtual-root guests but wrong for non-root openers.
+  - `uid` of slave PTYs: the initial `st_uid` for each slave PTY (`/dev/pts/M`) is the virtual UID of the process that called `posix_openpt()`/`open("/dev/ptmx")` to allocate the master (i.e., `Process.creds.virtualEUID` at allocation time).  This matches Linux devpts behavior:  the kernel sets the slave inode's uid to `current_fsuid()` unless a `uid=N` mount option is present (in which case all slaves get that fixed uid).  Store the opener's virtual UID in the slave PTY's inode metadata at allocation time.  Without this, programs like sshd that skip `grantpt()`/`chown()` (valid when running as root) would see uid=0 for all slaves, which is accidentally correct for virtual-root guests but wrong for non-root openers.
 
   - `mode=0620` (or similar): slave PTY devices report `st_mode = S_IFCHR | mode`.  Default mode is 0620 if not specified -- matches Linux container default (group-writable by tty group, required for SSH pty access).
 
@@ -2990,34 +2994,8 @@ A database mapping virtual paths to virtual inode metadata for any host-backed f
 // NewFilePermBits(raw uint32) (FilePermBits, error): returns error if raw > 07777.
 type FilePermBits uint16
 
-type InodeMeta struct {
-    UID   uint32
-    GID   uint32
-    Mode  FilePermBits // LOWER 12 BITS ONLY: permission + setuid/setgid/sticky (0o4000/0o2000/0o1000).
-                   // Never store S_IFMT file-type bits here. stat() overlay logic combines:
-                   //   (realMode & S_IFMT) | (dbMode & 07777)
-                   // **EXCEPTION for device nodes (DevType != DevTypeNone):** the real file on
-                   // disk is S_IFREG (a regular file, since the supervisor can't create real device
-                   // nodes). For stat() of a device-node path, the S_IFMT bits must come from
-                   // DevType, NOT from realMode. Override:
-                   //   if db.DevType == DevTypeChar:  st_mode = S_IFCHR | (db.Mode & 07777)
-                   //   if db.DevType == DevTypeBlock: st_mode = S_IFBLK | (db.Mode & 07777)
-                   // WITHOUT this override, stat("/dev/mydev") returns S_IFREG when the guest
-                   // created it via mknod(S_IFCHR, ...), breaking S_ISCHR()/S_ISBLK() checks.
-                   // chmod() stores only the lower 12 bits from the guest's mode argument.
-    // For device nodes: the device type and major/minor numbers.
-    // In the real filesystem, this is stored as a regular file
-    // (we can't create real device nodes as non-root).
-    // DevType: use a named enum, NOT raw S_IF* values.
-    // S_IFBLK=24576 and S_IFCHR=8192 both exceed uint8 max (255) -- storing them in
-    // uint8 silently truncates to 0, causing mknod to record wrong device types.
-    DevType  InodeDevType  // DevTypeNone=0, DevTypeBlock=1, DevTypeChar=2
-    DevMajor uint32
-    DevMinor uint32
-}
-
-// InodeDevType is an enum for device node types stored in InodeMeta.
-// Do NOT use S_IFBLK/S_IFCHR values directly -- they exceed uint8 range.
+// InodeDevType is an enum for device node types.  Do NOT use S_IFBLK/S_IFCHR values directly --
+// they exceed uint8 range (24576 and 8192) and would silently truncate to 0.
 type InodeDevType uint8
 const (
     DevTypeNone  InodeDevType = 0
@@ -3025,19 +3003,18 @@ const (
     DevTypeChar  InodeDevType = 2  // corresponds to S_IFCHR
 )
 
-// InodeMeta JSON struct tags: field names must use lowercase json tags
-// (Go's encoding/json uses capitalized field names by default; without tags,
-// jq queries against the example lowercase JSON will silently return null).
-// Example required tag: `UID uint32 \`json:"uid"\``
-// The Residual also stores whiteout/opaque flags as top-level keys alongside UID/GID/Mode.
-// These cannot be represented in the Go struct as separate bool fields because the
-// JSON schema uses: {"uid":0,"gid":0,"mode":0} for regular entries and
-// {"whiteout":true} or {"whiteout":true,"opaque":true} for deletion markers.
-// Implementation: use a single JSON-deserializable type that can represent both:
+// ResidualRecord is one path's entry, and the record schema the Phase 3 in-memory inode table is
+// to share (hence the package name, pkg/vfs/inode).  Every field is optional: absent means "use the
+// real filesystem value".  The lowercase json tags are required: without them jq queries against
+// the documented JSON silently return null.
 type ResidualRecord struct {
     // Set for regular metadata entries:
     UID     *uint32       `json:"uid,omitempty"`
     GID     *uint32       `json:"gid,omitempty"`
+    // Mode: LOWER 12 BITS ONLY (permission + setuid/setgid/sticky); stat shows
+    // (realMode & S_IFMT) | Mode, and chmod() stores only these bits.  EXCEPTION: for a device
+    // node (DevType set) the real file is S_IFREG, because the supervisor cannot create device
+    // nodes, so S_IFMT comes from DevType; without that, S_ISCHR()/S_ISBLK() fail after mknod().
     Mode    *FilePermBits `json:"mode,omitempty"`    // 4-digit octal string e.g. "0644"
     DevType *InodeDevType `json:"devtype,omitempty"`
     DevMajor *uint32      `json:"devmajor,omitempty"`
@@ -3045,8 +3022,8 @@ type ResidualRecord struct {
     // Set for extended attributes (setxattr/lsetxattr/fsetxattr):
     Xattrs  map[string][]byte `json:"xattrs,omitempty"` // key = xattr name; value = raw bytes (non-nil), or nil = whiteout (xattr explicitly deleted; overrides any value on the real file)
     // Set for deletion markers:
-    Whiteout bool         `json:"whiteout,omitempty"`
-    Opaque   bool         `json:"opaque,omitempty"`
+    Whiteout bool         `json:"whiteout,omitzero"`  // omitzero: omitempty would write false
+    Opaque   bool         `json:"opaque,omitzero"`
 }
 ```
 
@@ -3078,7 +3055,7 @@ Operations:
 
   **Residual key distinction for `chown` vs `lchown`:** the Residual is keyed by absolute virtual path.  `chown` follows symlinks -- resolve the path to its final target (following all symlinks) and key the Residual entry on the RESOLVED target path.  `lchown` does NOT follow the final symlink -- key the Residual entry on the path of the symlink ITSELF (the literal path argument).  Without this distinction, `lchown /foo` and `chown /foo` (when /foo is a symlink) would collide on the same Residual key, making symlink ownership indistinguishable from target ownership.  `tar --xattrs` and `dpkg` use `lchown` to set symlink ownership during image extraction -- this distinction is required for correct container rootfs setup.
 
-  **Ownership enforcement:** apply Linux permission rules before writing to Residual -- only the virtual file owner (InodeMeta uid) or virtual root (virtualUID=0) may call chown.  A non-root virtual UID calling `chown(path, differentUID, ...)` must return EPERM; only virtual root can chown to an arbitrary UID.
+  **Ownership enforcement:** apply Linux permission rules before writing to Residual -- only the virtual file owner (the uid `stat` reports) or virtual root (virtualUID=0) may call chown.  A non-root virtual UID calling `chown(path, differentUID, ...)` must return EPERM; only virtual root can chown to an arbitrary UID.
 
   **GID-only changes (uid=-1):** a non-root process that IS the file owner may change the file's GID to any of its own groups (process.creds .effectiveGID or any entry in Process.creds.virtualGroups). `chown(path, -1, gid)` where gid is in the caller's group set succeeds even without CAP_CHOWN.  This is required for sshd/pam/su privilege drop patterns (e.g., `chown(pty_slave, uid, tty_gid)` where tty_gid=5 is the user's supplementary group).  Linux `chown_common()` in `fs/attr.c` enforces two checks:
 
@@ -3102,7 +3079,7 @@ Operations:
   - Residual entry present, non-nil value → return that value (never fall through to real FS).
   - Residual entry present, nil value → return ENODATA (whiteout: xattr was explicitly deleted).
   - Residual entry absent → fall through to real filesystem (DirBackend only; MemBackend → ENODATA).
-  - `security.*` namespace: Residual only regardless -- never fall through, to avoid leaking host labels.  Return ENODATA if not found in Residual and not on real file.
+  - `security.*` namespace: the Residual only -- never read from the real file, nor listed from it, since the host's security labels mean nothing to the guest.  ENODATA if the Residual records no value.
 
 - `listxattr()` / `llistxattr()` / `flistxattr()`: merge Residual xattr names with real file xattr names.  For each real-FS xattr name, exclude it if the Residual has a nil (whiteout) entry for that name.  Residual non-nil entries are included; real-FS entries not present in the Residual are included; whiteout'd entries (nil in Residual) are excluded from both sources.
 
@@ -3133,23 +3110,13 @@ The database is stored as **`.simulacra-residual.json`** in the writable upper l
 
 JSON keys are **absolute paths within this overlay** (always starting with `/`, e.g. `"/etc/shadow"` not `"etc/shadow"`).  They are rooted at the overlay's own root, not at the host filesystem location of the Residual file, and not necessarily at the guest's absolute root.  When the overlay is mounted at the guest's root (`/`), these paths coincide with guest absolute paths.  When the overlay is mounted at e.g. `/foo`, the key `"/etc/shadow"` refers to the file the guest sees at `/foo/etc/shadow`.  The guest-visible absolute path is always `overlayMountPoint + key`.  This also makes file-metadata keys and schema-level keys disjoint by construction: schema keys like `"version"` never start with `/`, so there is no ambiguity, no reserved namespace, and no escaping scheme needed.  The leading `/` IS the namespace.
 
-**Serialization key order (required):** the JSON marshaler MUST write `"version"` first, then all path keys in ascending ASCII byte order (strict byte-value comparison, not locale- dependent collation).  This ensures human-readable diffs, reproducible output, and compatibility with `jq --sort-keys`.  Go's `encoding/json` on `map[string]json.RawMessage` does NOT guarantee key order -- custom marshaling (sort keys, then emit manually) is required.
+**Reading and writing** use `encoding/json/v2`, by way of `github.com/go-json-experiment/json` until the Go floor reaches 1.27 (§Foundational Constraints, "Go version"; `pkg/vfs/inode`).  The document is one struct: `Version int`, and an embedded `map[string]*ResidualRecord` for every other member.
 
-**Deserialization requires a two-pass parse**: `encoding/json` cannot unmarshal a JSON object whose values are heterogeneous (e.g. `"version": 1` is a number, path keys are objects) into `map[string]*ResidualRecord`.  Load as `map[string]json.RawMessage` first, extract the `"version"` scalar separately (version check), then unmarshal each remaining key (which must start with `/`) into an `*ResidualRecord`.  Example:
-
-```go
-var raw map[string]json.RawMessage
-json.Unmarshal(data, &raw)
-var version int                          // "version" is a JSON number → Go int
-json.Unmarshal(raw["version"], &version) // e.g. 1; validate before proceeding
-for k, v := range raw {
-    if strings.HasPrefix(k, "/") {
-        var record ResidualRecord  // declare inside loop to reset between entries
-        json.Unmarshal(v, &record)
-        db.entries[k] = &record
-    }
-}
-```
+- **The version is read on its own first**, ignoring everything else, so that a newer file is reported as newer rather than by whatever it added.
+- **Serialization key order (required):** `"version"` first, then all path keys in ascending ASCII byte order (strict byte-value comparison, not locale-dependent collation), for human-readable diffs, reproducible output, and compatibility with `jq --sort-keys`: the `Deterministic` option.
+- **A `nil` xattr value must be written as `null`** (`FormatNilSliceAsNull`): by default it is written as `""`, which would turn a deleted attribute into an empty one.
+- **Parsing is strict.**  A load refuses anything that the next save would lose or change: text that is not valid Unicode (including an unpaired surrogate escape), a repeated key in any object, a field this version does not define, including a known name in another case (`RejectUnknownMembers`), a path key that does not start with `/`, and an entry that is `null`.  The older `encoding/json` silently repairs or drops most of these, and checks layered on top of it missed the escaped form of bad Unicode.
+- **Names that are not UTF-8:** JSON cannot carry them, so a persisted Residual refuses to record one (EILSEQ), for that record alone.
 
 - `"whiteout": true` -- hide this path (return ENOENT); used for deleted files/dirs
 - `"opaque": true` -- additionally hide all lower-layer contents of this directory (directory was wholesale replaced; ignore lower-layer entries with the same name)
@@ -3161,10 +3128,10 @@ The `"version"` field is currently `1`.  This is not a cache -- it is the sole a
 **Version 1 invariants (must not be broken by future versions):**
 
 - All path keys begin with `/`; non-path keys (like `"version"`) never begin with `/`
-- All fields in `ResidualRecord` are optional (`omitempty`); absent = not overriding real FS
+- All fields in `ResidualRecord` are optional (left out when unset); absent = not overriding real FS
 - `nil` value in `Xattrs` map = whiteout; absent key = not in Residual (fall through to real FS)
 
-**Forward compatibility (old simulacra reading a newer Residual):** Go's `encoding/json` silently ignores unknown fields, giving free forward-compat for purely additive changes.  However, this is only safe if the new version does not change the *semantics* of existing fields -- a version 1 reader that silently drops a new field and re-saves the Residual would cause permanent data loss.  Therefore:
+**Forward compatibility (old simulacra reading a newer Residual):** there is none.  Preserving a field is not understanding it: one that affects what the guest sees (a new kind of whiteout, say) would be carried along while the wrong tree is served.  So any change to the schema, additive ones included, takes a new version, and:
 
 - **Version 1 readers MUST refuse to load a Residual with `"version" != 1` (including missing version = 0)** with a hard error ("this Residual format is not version 1 (version=%d); if version > 1, this Residual was written by a newer simulacra (upgrade simulacra).  If version == 0 (missing key), the file may be corrupt or from a pre-versioned build."). Silent best-effort loading of a newer format is explicitly prohibited.
 
@@ -3172,8 +3139,8 @@ The `"version"` field is currently `1`.  This is not a cache -- it is the sole a
 
 **Version bumps -- rules for future changes**:
 
-- **Additive optional fields only** do not require a version bump; they are forward-compatible by Go's default behavior (ignored by old readers) provided old readers refuse version != 1.
-- **Any semantic change** to an existing field -- including new flag bits in `mode`, new interpretations of `nil` -- requires a version bump.
+- **Any new field** requires a version bump, since version 1 readers refuse fields they do not know.
+- **Any semantic change** to an existing field -- including new flag bits in `mode`, new interpretations of `nil` -- requires one too.
 - **No automatic silent migration on load.** If a future version 2 is introduced, migration must be an explicit operator action (`simulacra residual upgrade`), performed atomically (write new file, fsync, rename over old), with the original preserved until migration succeeds.  A partial migration must leave the Residual in its original state, not a hybrid.
 - **Downgrade detection:** a version 2 Residual opened by a version-1-only simulacra produces a hard error, not silent data loss.  This is enforced by the `version != 1 → refuse` rule above.
 
@@ -3217,14 +3184,22 @@ When multiple layers have Residuals, entries are merged by whole-record replacem
 
 **Copy-up on metadata write (required for correctness):** when writing ANY metadata field to the upper Residual for a path that already has an entry in a lower-layer Residual, ALL fields from the lower entry MUST be copied to the new upper entry before applying the modification.  If only the changed field is stored in the upper entry, the whole-record- replacement rule silently exposes real filesystem metadata for all other fields -- breaking fakeroot semantics for any field not explicitly carried up.  Example: a guest `chmod 0755 /etc/shadow` must create an upper entry with `{uid:0, gid:42, mode:"0755"}`, not just `{mode:"0755"}` -- the uid/gid must be copied from the lower entry.
 
-**Concurrent Residual access (sibling simulations sharing an overlay directory):** Multiple simulation instances writing to the same `$OVERLAY/.simulacra-residual.json` concurrently would corrupt each other's metadata.  The implementation uses a best-effort `flock(LOCK_EX)` around each Residual read-modify-write cycle to serialize concurrent writers: read the current JSON, apply the update, write atomically (temp+fsync+rename), then release the lock.  `flock` is best-effort: if the underlying filesystem does not support it (e.g., some network filesystems), the lock acquisition silently succeeds without contention protection and writes proceed anyway -- matching the same best-effort policy applied to uid/gid/permissions writes on the underlying filesystem.  This handles the common case (two simulations accidentally sharing an overlay on a local filesystem) without making it a hard failure.  Two simulations concurrently using the same writable overlay is an unsupported configuration; correct operation is not guaranteed, but data loss is bounded to the Residual metadata (no guest file content is stored in the Residual).  `simulacra run` does NOT prevent this configuration at startup.
+**Changes made by others during a run** -- an edit, a replacement, a sibling simulation sharing the overlay, a file that appears: the guest sees them.  Every path resolution first refreshes each layer's Residual (`Residual.Refresh`): one `stat` while nothing has changed, comparing device, inode, size, and modification and change times against what was seen when the file was last read or written; on a difference the file is read and, if it parses, adopted whole (entries replaced; the whole-record rule makes that exact).  The change time is in the signature because it cannot be set: `cp -p` and `touch -r` put a file's size and modification time back, but not it.  A signature is trusted without reading the file only once it is `racyWindow` (2 s) older than the file's last change, because timestamps are as coarse as the filesystem makes them and a second edit within one tick can leave a file looking untouched; until then the content is compared instead, as git does for "racily clean" entries.  Our own writes are trusted at once: the inode is new, and a write-heavy run must not read the whole file at every resolution.
 
-**Residual corruption or version mismatch during runtime:** if a Residual write cycle fails (file unreadable, unexpected version, parse error -- e.g. another process overwrote it), the supervisor MUST:
+A write is a read-modify-write of the file as it is now: it takes a best-effort `flock(LOCK_EX)` on the layer **directory** (the file itself is replaced by every write, so a lock on it excludes nobody), refreshes under it, applies its one record, and writes atomically (temp+fsync+rename).  Others' changes to other paths therefore survive; a change to the same path is last writer wins, at record granularity.  Where the filesystem does not support `flock`, writes proceed without it.  Two simulations concurrently using the same writable overlay remains an unsupported configuration, which `simulacra run` does not prevent at startup; what this guarantees is that neither silently discards the other's metadata.
 
-1. Log a hard warning: `"Residual at <PATH> failed during write (version mismatch or parse error); metadata writes on this mount will return EIO"`.
-2. Return **EIO** to the guest for any subsequent syscall that would write to the Residual (chmod, chown, file creation with mismatched metadata, etc.). This surfaces the storage failure to the application exactly as a failing disk would -- the operator configured persistence and must see that persistence has failed.
-3. Reads continue to be served from the in-memory state at the time of failure (best-effort; the last-good loaded state is still useful for reads).
+*Idea, not built: inotify.*  A watch on the layer directory (not on the file, which every write replaces) for the file's name, with `IN_CREATE`, `IN_MOVED_TO`, `IN_CLOSE_WRITE`, `IN_DELETE`, and `IN_MOVED_FROM`, would turn the per-resolution `stat` into a read of a "dirty" flag, with the `stat` kept as the fallback where inotify is unavailable and after `IN_Q_OVERFLOW`.  Worth building only if profiling shows the `stat` in path resolution.
+
+**A file that cannot be adopted** -- removed, unreadable, a newer version, corrupt, or no longer meeting the strict parse -- leaves the last good copy in service, and is looked at again whenever it changes, adopted as soon as it is usable.  While it is not:
+
+1. Say so once: a warning naming the Residual and why, and again only if the reason changes, and a notice when it is usable again.  `Residual.Refresh` does the logging, as do writes that fail, so the handlers that write (Phase 4) need only return the error.
+2. Return **EIO** to the guest for any syscall that would write to the Residual (chmod, chown, file creation with mismatched metadata, etc.).  This surfaces the storage failure to the application exactly as a failing disk would -- the operator configured persistence and must see that persistence has failed.
+3. Continue to serve reads from memory, which never holds a change that was not persisted.
 4. Do NOT silently absorb writes.  "Switch to in-memory mode" is only appropriate for explicitly in-memory simulations (MemBackend / `--in-memory`), where the operator already chose non-persistent semantics.  A DirBackend mount that silently loses writes is data loss.
+
+**A write that fails for any other reason** (a full disk, a network filesystem that hiccups, a read-only remount) is not remembered beyond the failure: the guest gets EIO for that write, memory is left as it was, and the next write tries again, as a real filesystem's `ENOSPC` clears when space is freed.  Those failures do recover in practice; a permanent refusal would turn a transient fault into the loss of every later metadata write.
+
+*Idea, not built: write the last good copy back.*  There is no way today for the operator to ask a running simulation to write its in-memory copy back over a file it cannot adopt, because `simulacra run` has no control channel (the signals it might use are proxied to the guest); the repair is to put a valid file in place, which the next refresh adopts.  Daemon mode (Phase 10+) is the channel: a request there could write the last good copy with the file check skipped.  Without a channel, the supervisor could write that copy beside the file when it first sees the problem (hidden from the guest like the Residual itself), for the operator to move into place.
 
 **`.simulacra-residual.json` visibility inside the simulation:** The Residual file lives at `$OVERLAY/.simulacra-residual.json` on the host.  When the overlay's `dst=/`, this corresponds to `/.simulacra-residual.json` inside the guest's VFS.  The VFS MUST hide this file from guests: read attempts return ENOENT (the file does not appear to exist), write/create attempts return EACCES (reserved name).  This applies to the Residual filename at every overlay mount root, not just `dst=/`.  The name `.simulacra-residual.json` is a reserved VFS filename at any overlay root boundary; this restriction is documented in the isolation guarantees.  Nested simulacra using a separate overlay directory (the normal case) create their own Residual at their overlay's root, which is just a regular file from the outer simulation's perspective -- no conflict.
 
@@ -3251,7 +3226,7 @@ fakechroot (the classic fakeroot companion for chroot-like environments) interce
 
 When the guest calls `openat(AT_FDCWD, "/etc/passwd", O_RDONLY)`, our VFS resolves `/etc/passwd` through the mount table and overlay layers, never touching the real host path directly.
 
-### The openat protocol (path mangling)
+### The openat protocol (path substitution)
 
 Phases 1-7 share one invariant for ordinary file opens: **the guest's own kernel performs the real open**, so the returned fd is a passthrough fd (`VirtualFD == guestKernelFD`; the supervisor has no copy). This is forced in Phases 1-4, where there is no `SECCOMP_IOCTL_NOTIF_ADDFD` to hand a supervisor-side fd to the guest at all; Phases 5-7 keep it for regular files and switch to supervisor-held fds only where injection is specifically specced (socket/hostFD handoff from Phase 8+, MemBackend and O_TMPFILE fds from Phase 8+). The `open`/`openat`/`openat2`/`creat` handler therefore never opens the file in supervisor space -- it translates the request so the kernel's own open lands on the correct real host path:
 
@@ -3264,17 +3239,46 @@ Phases 1-7 share one invariant for ordinary file opens: **the guest's own kernel
    - **Passthrough / lower / upper resolution:** the resolved entry's real path on its layer (upper real path, lower real path, or the host path verbatim). The path is fully resolved by the supervisor, so the kernel's own resolution of it cannot cross a virtual boundary or re-walk a symlink the VFS would have redirected.
    - **Synthetic resolution (`/proc`, `/sys`, `/dev`, cgroupfs, tmpfs-backed by no real path, ...):** the supervisor materializes the current content into a **backing file** -- a supervisor-private file under `simulacra-<simID>/` in the supervisor's temp area, mode 0400, created `O_EXCL` under a per-open name. The backing file MUST NOT live inside any overlay layer: a guest-visible backing file would leak the supervisor's file layout (breaking the reverse-VFS-lookup rule for `/proc/PID/fd/`) and, worse, the guest could `unlink` or overwrite it. Backing files are best-effort cleaned at `close()` (guest-side, detected when the passthrough fd's `close` is intercepted) and unconditionally at supervisor exit. The open is a content snapshot: subsequent guest `read()`s return the snapshot, matching how most procfs files behave to a single reader; files that must stay live (`/proc/self/fd/`, `/proc/PID/stat`) are regenerated per-open, and workloads that need continuous updates on a single fd are a documented limitation until the Phase 8+ injected-fd path exists.
 
-4. **Mangle and let the kernel execute:** write the real host path into the guest's path buffer in place (`process_vm_writev`, NUL-terminated, padded to the original length so trailing bytes don't matter), set `awaitingPassthroughExit=true`, and resume:
+4. **Substitute the path argument and let the kernel execute:** write the real host path into the task's scratch memory (below), point the path argument register at it, set `awaitingPassthroughExit=true`, and resume.  **The guest's own path buffer is never written**: a host path is usually longer than the guest's string, so rewriting in place overruns whatever follows it (the next `argv` entry, say), and a string in read-only memory cannot be rewritten at all.
 
-   - **Phase 1-4 (ptrace):** `PTRACE_SYSCALL`. At the syscall-EXIT stop: restore the ORIGINAL path bytes into the guest buffer (the guest must never observe its own path argument rewritten -- a debugger, an ASan redzone read, or a program that logs `strerror`/retries with the same buffer would otherwise see the host layout), read the returned fd, record it in the VirtualFD table as a passthrough fd (`fdKindReal`, `VirtualFD == guestKernelFD`; `fdKindPath` for `O_PATH`), then resume the guest. The fd number is the kernel's own result -- no fd rewriting is needed because the guest kernel did the open.
-   - **Phase 5+ (unotify):** respond `SECCOMP_IOCTL_NOTIF_SEND(FLAG_CONTINUE)` after the rewrite. FLAG_CONTINUE produces no exit event, so the buffer CANNOT be restored -- the same documented limitation as `sockaddr_un` mangling on bind/connect (the guest's stack buffer permanently holds the host path). Programs that reuse the same buffer for a second open will hit a host path on the second call; treat openat buffer mangling under FLAG_CONTINUE as an accepted Phase 5-7 limitation, closed when Phase 8+ routes these opens through supervisor-held fds.
-   - **Phase 8+ full-emulation alternative (synthetic and MemBackend targets only):** the supervisor opens the backing file (or memfd) in its own space, injects it with `SECCOMP_IOCTL_NOTIF_ADDFD` at a chosen VirtualFD, and responds `NOTIF_SEND(val=virtualFD)`. No guest buffer is touched; the fd is supervisor-managed. This is the path `O_TMPFILE` and MemBackend opens already use; it is not the default for regular lower/upper files in Phases 5-7 (passthrough keeps the guest on the real kernel page cache).
+   - **Phase 1-4 (ptrace):** `PTRACE_SYSCALL`. At the syscall-EXIT stop: put the guest's own argument register back (so an interrupted syscall restarts from what the guest passed), read the returned fd, record it in the VirtualFD table as a passthrough fd (`fdKindReal`, `VirtualFD == guestKernelFD`; `fdKindPath` for `O_PATH`), then resume the guest. The fd number is the kernel's own result -- no fd rewriting is needed because the guest kernel did the open.
+   - **Phase 5+:** `FLAG_CONTINUE` cannot change registers, so an open cannot be substituted this way under seccomp-unotify.  Handing the guest a supervisor-held fd with `SECCOMP_IOCTL_NOTIF_ADDFD` is one answer, but PHASES.md schedules that for Phase 8, and it departs from the invariant above; how Phase 5 opens files is undecided (TODO.md).  `execve`, which cannot be injected, needs a `ptrace`-style substitution either way.
+
+**Failing closed:** a syscall whose path the supervisor cannot read, or cannot substitute, is failed.  It is never passed through with the guest's own path, which the kernel would resolve against the host.
+
+**Scratch memory** (`pkg/ptrace/scratch_linux.go`): a substitute -- a path, an argument vector, a socket address -- must be somewhere the guest cannot change it before the kernel reads it, or a second thread could swap in any host path.  Each new process image therefore maps a `memfd` **read-only and shared**, set up by syscalls the supervisor injects in place of the image's first one.  The supervisor writes through a mapping it makes before sealing the `memfd` with `F_SEAL_FUTURE_WRITE`, so no guest write, `mprotect`, `process_vm_writev`, or `/proc/PID/mem` write can alter it.  Mapping something else over it is the one remaining way, and takes a syscall (`mmap(MAP_FIXED)`, `munmap`, `mremap`, `remap_file_pages`, `shmat(SHM_REMAP)`) that the supervisor refuses for that range; Phase 5 must keep refusing them.  Forked children inherit the mapping, and each syscall in flight holds slots of it.  Alternatives tried and rejected: a private anonymous page can be made writable again by `mprotect`, `/proc/PID/mem`, or remapping even when read-only, and space below the guest's stack pointer can overlap live memory on small thread stacks.
 
 **Failure semantics:** if the kernel's open fails (ENOENT on a path the supervisor's resolution missed, EACCES on a real-FS permission the virtual check passed because the supervisor's real UID can't reach it), the error is returned to the guest verbatim -- in Phase 1-4 that is the exit-stop RAX as-is; in Phase 5+ with FLAG_CONTINUE the kernel's errno arrives automatically. The supervisor must NOT pre-validate reachability beyond the VFS permission model: the two are not identical (the supervisor's real credentials can deny things virtual root should allow and vice versa), and the fakeroot guarantee is that the *guest-visible* metadata is authoritative, not that every open succeeds.
 
 **Edge cases handled elsewhere, not here:** `O_PATH` (fdKindPath bookkeeping), `O_TMPFILE` (memfd / upper-layer anonymous fd), and dirfd-relative resolution (`dirfd` is a VirtualFD; translate to its real path first, then resolve the relative name against it) are specced in their respective sections.
 
+**What a read-only tree lets change** (`pkg/ptrace/changes_linux.go`): only what is not a file of the tree -- a pipe, socket, device, anonymous file, or `memfd`, or a file the initial process was handed open for writing.  The descriptor table cannot answer this, since descriptors also arrive by ways the supervisor does not follow (reopening through `/proc`, `SCM_RIGHTS`), and treating "no virtual path" as "changeable" lets a guest write any file it can read.  So for a change through a descriptor, or a write open through a `/proc` magic link, the supervisor opens what it leads to with `O_PATH`, judges that file, and makes the guest's syscall act on that very descriptor of the supervisor's (`fchmod` runs as `chmod` of its `/proc` path, and so on), leaving nothing to swap in between.  `ftruncate` needs no more than the kernel's own insistence on a writable descriptor.
+
+- **`ioctl`:** commands numbered under a filesystem's type byte change files and filesystems, and are refused EROFS on any descriptor from the command alone, apart from a list of queries.  Terminal and socket commands pass.  Any other command fails ENOTTY on a file or directory of the tree and passes elsewhere.
+- **Refused syscalls:** those that name files, or act on the host's filesystems, in ways the VFS does not serve (the mount APIs, `chroot`, file handles, `fanotify`, quotas, swap, `bpf` pinning) fail as where the facility is missing or forbidden.  Each phase that serves one takes it off the list.
+
+**`openat2`** (`pkg/ptrace/openat2_linux.go`): `struct open_how` is in memory another thread can rewrite, and the `RESOLVE_` flags are about the guest's tree.  The supervisor checks the arguments as the kernel does, applies the restrictions during its own resolution (`vfs.Limits`; a scoped lookup treats the directory descriptor's virtual path as the boundary), and has the kernel run the equivalent `openat`.
+
+**Extended attributes** (`pkg/ptrace/xattr_linux.go`) are read as the Residual rules below describe.
+
+**The task's own `/proc` links:** `/proc/self/cwd`, `root`, and `exe` (and their `thread-self` and numeric spellings for the calling task) lead where the guest's view says, since the kernel's working directory stays where the process started, its root is the host's, and its executable may be a loader.  Other processes' links are the host's until Phase 6.
+
 **Reading a syscall as the kernel does** (`pkg/ptrace/abi_linux.go`): the number is the low 32 bits of the register, and only the native 64-bit table is supervised.  The 32-bit entry points, which any 64-bit process can use (`int $0x80`), and x32 number their calls differently, so the supervisor would take them for other calls and let the kernel act on the host; all fail ENOSYS.  Telling them apart takes `PTRACE_GET_SYSCALL_INFO` (Linux 5.3).  Under Phase 5 the BPF filter owes the same check of `seccomp_data.arch` and the x32 bit.  `io_uring_setup` fails ENOSYS, since a ring does its I/O where no syscall stop sees it.
+
+**Program interpreters** (`pkg/ptrace/exec_linux.go`): the kernel looks up a `#!` line's interpreter and an ELF program's `PT_INTERP` loader by itself, which would be on the host.  The supervisor resolves both in the guest's view; one missing there is ENOENT whatever the host holds.
+
+- **Scripts:** the supervisor builds the argument vector the kernel would (interpreter, its one optional argument, the script as named, the rest), following scripts that name scripts to the kernel's limit.
+- **ELF loaders:** when the guest's loader is the very file the host holds at that path, the kernel loads it, as in a plain `simulacra run`.  Otherwise the supervisor runs the guest's loader on the program (`loader --argv0 NAME PROGRAM ...`; without `--argv0`, as before glibc 2.33, the program sees its path as `argv[0]`).  The loader must itself be a 64-bit ELF with no loader (ELIBBAD), and must be able to read the program: execute-only is not enough, and a program with no path (a `memfd`) cannot be run this way (ENOENT).
+- **What shows through:** the supervisor repairs the task name and `/proc/self/exe`.  `/proc/PID/cmdline` shows the loader's invocation, and the auxiliary vector's `AT_EXECFN` the loader's host path, until Phase 6.
+- **A program the supervisor cannot read** fails EACCES, and a **32-bit program** ENOEXEC: neither could be supervised.
+- **Rejected:** a loader of our own, as `proot` has (more faithful, far more code); patching `PT_INTERP` in a copy of the program; a real mount namespace (unavailable).
+- **Known race:** a guest can rewrite a `memfd` between the supervisor reading it and the kernel executing it (TODO.md).
+
+**Unix socket addresses** (`pkg/ptrace/sockets_linux.go`): the path of a `connect`, `sendto`, or `sendmsg` destination is resolved like any other path and replaced with the host path (through a descriptor of the supervisor's where that exceeds the 108 bytes of `sun_path`); write permission on the socket is checked against virtual credentials.  `bind` to a path creates a file, so until the VFS is writable it fails EROFS, or EADDRINUSE where the name exists -- including in `/tmp` of a plain `simulacra run`.  The kernel is given a copy in scratch memory of every address and message header, whatever the family, so nothing can change after it is checked.  Because the kernel writes lengths back into a `sendmmsg` vector, which scratch memory cannot take, `sendmmsg` sends only its first message; callers must already expect fewer messages sent than asked.  Addresses the kernel reports (`getpeername`, `recvfrom`) are passed through: they are what the peer bound, as with a socket bind-mounted into a container.  Abstract names are Phase 8.
+
+**Synthesized file content** (design note; first consumer Phase 4+, e.g. `passwd` additions): no new notion is needed in the VFS types.  Content that is wholly or partly synthesized is served by the backing-file mechanism of step 3 above, branching where an open would otherwise substitute a layer's path; `stat` must report the synthesized size.  Opening for write fails EROFS unless the source of the content says otherwise -- a plugin declares writability, read-only by default.  Where writes are allowed, a copy-up ends the synthesis (the copy holds the synthesized content and is never augmented again, or additions would be applied twice), and replacing the file by `rename` shadows it as usual.
+
+**The permission decision point:** discretionary access checks all go through one function (`hasAccessPermFor`, `pkg/vfs/meta.go`); the write side (Phase 4: ownership rules, the `setuid` family) should keep to functions of the same shape.  The rule that not even root executes a file nobody may execute is not such a check, and has a place of its own beside it (`Resolved.NobodyMayExecute`); apart from `SharedCreds.MaySetGroups`, which Phase 4 replaces with the write-side rules, no other code compares a credential with 0 to decide access.  A "permissive" mode, if built (TODO.md), would be a property of the credentials those functions consult; there is no hook for it until then.
 
 ### Capability virtualization
 
@@ -4951,6 +4955,17 @@ Implications:
 - We do not need to audit our implementation for security flaws that could escape the outer container -- the outer container's restrictions still apply to our supervisor process
 - We do not guarantee that guest processes are isolated from each other (though they are in practice, since they run in separate virtual namespaces)
 
+### Landlock backstop
+
+Where the host kernel offers Landlock, which needs no privilege (only `no_new_privs`), a confined guest (`--root`, `--read-only`) should also be restricted to what its mounts expose, so that a mistake in the supervisor's path handling cannot reach further.  This is defense in depth, and strictly **opportunistic**:
+
+- Probed by trying it (never by kernel version), using only the access rights the probe reports.  Where it is missing, disabled, or blocked, the simulation runs without it.
+- Nothing may depend on it: every check must be correct on a host without Landlock, and the tests that establish that must be able to turn it off, or it would hide the very bugs they look for.
+- The tracing thread restricts itself before starting the initial process, so that the guest inherits the restriction and the rest of the process (an embedding program) does not.  Verified to leave tracing and guest memory access working (Landlock ABI 6).
+- It covers less than the supervisor does: at ABI 6, `chmod`, `stat`, and connecting to a path socket are not restricted.  It does restrict what the kernel executes and loads.
+
+Planned for Phase 5 (PHASES.md); not yet implemented.
+
 ### Unknown syscall policy
 
 When a guest makes a syscall we have neither implemented nor explicitly classified as passthrough:
@@ -5007,17 +5022,19 @@ Configurable behavior (6 valid values):
 
 **Solution: virtual path → host path translation with a per-simulation socket registry.** The supervisor intercepts `bind()` and `connect()` for AF_UNIX addresses where `sun_path[0] != '\0'` (path-based, not abstract), maintaining an in-memory registry `map[virtualPath]realHostPath`.
 
+**Phase 2** resolves destinations in the guest's view and refuses `bind` (§The openat protocol, "Unix socket addresses").  What follows is what writable mounts add; in particular, a destination that is not in the registry is still resolved in the VFS, never passed through, and rewritten addresses go in scratch memory, never the guest's own buffer.
+
 1. **Socket storage directory.** Create via `os.MkdirTemp("", "simulacra-sockets-")` at simulation start; remove the entire tree at exit.  Do NOT use `$XDG_RUNTIME_DIR` (not guaranteed in server/OCI environments; may have systemd-imposed size limits).  Guest processes share the supervisor's real kernel mount namespace, so this directory is accessible to both.  For DirBackend, the overlay upper directory serves as socket storage directly (socket files land in the upper layer).  For plugins in a separate mount namespace, bind-mount the socket storage into their namespace at setup time.
 
 2. **`bind()` translation.** Intercept `bind(fd, "/run/docker.sock")`:
 
    - Compute real host path: `<socket_storage>/run/docker.sock`
    - Create parent directories on the host if needed
-   - Rewrite `sun_path` in guest memory (via `process_vm_writev`) to the real host path
+   - Hand the kernel an address naming the real host path
    - Register `{"/run/docker.sock" → "<storage>/run/docker.sock"}` in the socket registry
    - Store the original virtual path in `fdEntry.virtualPath`
 
-3. **`connect()` translation.** Look up the target virtual path in the socket registry; rewrite `sun_path` to the real host path.  If not registered (connecting to a socket from outside the simulation), pass through as-is.
+3. **`connect()` translation.** Look up the target virtual path in the socket registry, and otherwise resolve it in the VFS (a socket from outside the simulation is reachable only where a mount exposes it).
 
 4. **`getsockname()` / `getpeername()`.** Reverse-translate using `fdEntry.virtualPath` or the registry (strip the socket storage prefix from the kernel-returned path).
 
@@ -5132,7 +5149,7 @@ Standard BPF programs from libseccomp emit a compact form: one `BPF_JEQ` per sys
 
 **The interception set** is all syscalls that simulacra handles rather than passing to the real kernel.  Key members (not exhaustive):
 
-- VFS: `open` (syscall 2 -- Go runtime uses open(2) directly via syscall.Open; must intercept alongside openat; **the handler protocol -- resolve, pre-work, real-path computation, path-buffer mangling, and exit-stop restoration -- is in §Virtual Filesystem → The openat protocol (path mangling)**; **handler: treat as `openat(AT_FDCWD, pathname, flags, mode)` -- dispatch via the same openat handler with dirfd=AT_FDCWD; open(2) args are (pathname, flags, mode) in RDI/RSI/RDX, NOT (dirfd, pathname, flags, mode) as in openat(257); do NOT read RDI as dirfd for syscall 2**: reading RDI as dirfd for open(2) would misinterpret the pathname pointer as a fd number.
+- VFS: `open` (syscall 2 -- Go runtime uses open(2) directly via syscall.Open; must intercept alongside openat; **the handler protocol -- resolve, pre-work, real-path computation, path-argument substitution, and exit-stop restoration -- is in §Virtual Filesystem → The openat protocol (path substitution)**; **handler: treat as `openat(AT_FDCWD, pathname, flags, mode)` -- dispatch via the same openat handler with dirfd=AT_FDCWD; open(2) args are (pathname, flags, mode) in RDI/RSI/RDX, NOT (dirfd, pathname, flags, mode) as in openat(257); do NOT read RDI as dirfd for syscall 2**: reading RDI as dirfd for open(2) would misinterpret the pathname pointer as a fd number.
 
   **`mode` register difference:** `open(2)` passes mode in RDX (arg3); `openat(257)` passes mode in R10 (arg4).  When re-dispatching `open(2)` through the `openat` handler, pass the mode value from RDX -- do NOT read R10.  An `openat` handler that reads its 4th argument (R10) for mode would get garbage when dispatched from `open(2)`.  Concretely: in the shared handler, `mode = (syscallNr == 2) ? RDX : R10`), alongside openat), `creat` (syscall 85 -- equivalent to open(path, O_WRONLY|O_CREAT|O_TRUNC, mode); a distinct syscall, not just a libc wrapper; statically-linked programs may call it directly.
 
@@ -6549,6 +6566,8 @@ Workflow: `.github/workflows/ci.yml`.  Three jobs:
 
 - `lint` (stable only): fmt → tidy → staticcheck → licenses → vuln (informational)
 - `test` (matrix: `go.mod`, `oldstable`, `stable`, plus `docker-*` confinement levels): vet → test → test (posix_trap) → smoke → per-leg coverage artifacts (`coverage-<leg>.out`/`.html`, uploaded for every leg)
+
+The smoke step is a growing set of trivial one-liners, each asserting one guest-observable property that is *pass-through-differential* -- the unintercepted kernel cannot answer it correctly.  Phase sign-off adds at least one line for the phase's most load-bearing property (Phase 1: virtual PID == 1; Phase 2: virtual credentials, synthetic `/dev`).  Lines must be fixture-free (nothing beyond the host toolchain) and obviously correct at a glance: they exist to catch a silent regression to pass-through in a five-second run, not to re-prove what the test suite already proves.  They stay inline in the yaml -- the "start inline, extract when it earns it" rule above applies with special force here; a smoke line that needs a script to run has stopped being a smoke line.
 
 The `docker-*` matrix legs run the identical steps inside a `docker run` container at the confinement level named by the value -- the deployment modes in SECURITY.md (the default Moby capabilities+seccomp baseline, "Standard", "Maximal Docker lockdown") -- to catch tests that implicitly assume a GHA-host-shaped environment (e.g. no real PID 2, no capabilities, no-new-privileges, non-root).  They are implemented purely via a job-level `defaults.run.shell` that, for those legs, is `scripts/ci-shell-docker-run.sh <matrix.go value>`: the script maps the value to the corresponding `docker run` flags (exploding on unknown values) and re-executes each step inside that container: the workspace is bind-mounted read-only at the same path (with a separate rw mount for the coverage directory), and the runner's per-step temp script is bind-mounted read-only at its own path.  One matrix value therefore switches the entire environment without duplicating or lumping any step: every step's output stays individually named and scannable, and the `docker-*` legs' coverage artifacts are produced the same way as stable's.  The legs differ in who runs the guests, on purpose: `docker-default` as root, `docker-standard` as the user who runs the script (non-root: the script refuses root), and `docker-max-lockdown` as an arbitrary user and group, a uid and gid of 65536 and up chosen once per job, so that no test and no implementation can come to depend on a particular real uid or gid.  If a confinement level ever exercises different codepaths (e.g. the MemAccess `/proc/PID/mem` fallback), its profiles are already collectable and mergeable with stable's via `go tool covdata merge`.  Future legs: the "Maximal simulation lockdown" form (needs `simulacra operator seccomp-profile`, Phase 5) and `docker-unconfined`.
 

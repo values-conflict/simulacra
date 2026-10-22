@@ -27,6 +27,7 @@ Practical rules learned while splitting:
 - **Every phase entry keeps its own Goal + Test coverage targets block.**  That block is the phase's proof standard; when splitting, assign each target to exactly one successor phase (a target that spans both halves, like "Tier 2: `id`", gets re-asserted in the later phase and noted as such).
 - **Deferred-work notes travel with their consuming phase.**  "Key notes" (e.g. the `CLONE_CHILD_SETTID`/`CLONE_PARENT_SETTID` requirement) must be re-attached to whichever phase actually lands the work they constrain, not left dangling in a struck-through entry.
 - **Compress, don't delete, completed entries.**  Completed phases keep their goal and any deviation-from-spec notes (those are the architectural history this file exists to preserve); implementation bullets get trimmed to what a future reader needs.
+- **Phase sign-off includes a CI smoke line.**  The smoke step in `.github/workflows/ci.yml` is a growing set of trivial pass-through-differential one-liners (DESIGN.md §CI/CD §Platform); every completed phase adds at least one line asserting its most load-bearing guest-observable property, so a silent regression to pass-through is caught by the five-second CI run even when the full suite is not.
 
 ### ~~Phase 0: Skeleton~~
 
@@ -75,52 +76,49 @@ Practical rules learned while splitting:
 
 ### Phase 2: Residual + read-only VFS
 
-**Goal:** every read the guest performs returns the *virtual* answer, not the host's -- `stat` under `--user 0:0` reports the ownership the supervisor recorded for a file the host owns as the supervisor's UID, `ls` omits whiteout-ed entries, `cat` of a root-only file as a non-root guest fails EACCES even though the real kernel would allow it, setuid binaries transition credentials, and `--root` confines resolution to the configured rootfs.  (A bare `ls -la /` is part of this but proves almost nothing on its own: pass-through answers it nearly correctly too.  The proof is the differential table below.)
+**Status:** not complete: CI has not run it.
 
-"Read-only" means the *guest* cannot mutate the VFS in this phase -- not that the supervisor serves reads unmodified. What this phase builds is the read machinery that makes guest-visible reads *differ* from the unintercepted kernel: mount-table and overlay-union resolution, the Residual metadata overlay, whiteout/opaque suppression, the synthetic `/dev`, fakeroot permission enforcement, and `--root` isolation. The Residual database itself ships complete in this phase, write path included (Load/Save/atomic persist/flock/version validation, unit-covered); what Phase 4 defers is guest-syscall-driven mutation (`chmod`/`chown`/`unlink`/`rename` writing into the Residual, COW of file content on write-opens), not the database.
+`pkg/vfs`: the `inode` Residual database (format version 1, strict version-validated parse, deterministic marshal, atomic persist as a read-modify-write that adopts what others did to the file, and a stat-signature `Refresh` the VFS runs at every resolution so the guest sees outside changes (a file that cannot be adopted leaves the last good copy in service and fails writes with EIO until it is usable), whiteout/opaque + xattr records), the `upper` DirBackend (`os.Root`-confined host directory, COW `CopyFrom`), the mount table with overlay-union resolution (later-declared overlay = upper, opaque suppresses only lower *contents*), intermediate-symlink following (40 hops, ELOOP, `..` applied to resolved paths and capped at the virtual root), synthetic `/dev` (devtmpfs), merged `getdents64`/`getdents`, stat/statx synthesis (`struct statx` is the kernel ABI as `golang.org/x/sys/unix` defines it).  `pkg/simulation`: `BuildVFS`, the guest fd table, refcounted dir cursors.  `pkg/ptrace`: VFS handlers for `open`/`openat`/`openat2`, `creat`, `chdir`/`fchdir`/`getcwd`, `getdents`/`getdents64` (cursor-backed), `newfstatat`/`stat`/`lstat`/`statx`/`fstat`, `readlink`/`readlinkat`, `access`/`faccessat`/`faccessat2`, `statfs` and the extended attribute readers, execve SUID/SGID transitions, script interpreters and ELF loaders resolved in the guest's view, unix socket destinations (`connect`, `sendto`, `sendmsg`, `sendmmsg`; `bind` to a path is EROFS), descriptor tracking, and scratch memory for substituted paths, argument vectors, and socket addresses; every change to the tree is refused, by path or through a descriptor (the kernel is asked what a descriptor leads to: the table cannot say), as are the `ioctl`s that change a file; syscalls naming files that the VFS does not serve (mounts, `chroot`, file handles, `fanotify`, and the like) fail as where the facility is missing.  `openat2` `RESOLVE_` flags, extended attributes recorded in a Residual, the `nodev`, `noexec`, and `nosuid` mount flags, and a process's own `/proc` links to its working directory, root, and executable are answered in the guest's view.  CLI: `--root` (exactly one non-overlay `dst=/` bind), `--overlay`, `--user UID:GID` (default `0:0`), `--workdir`, `--read-only`; `--in-memory` is refused until Phase 3.  The initial command is looked up in the guest's view.
 
-The fakeroot read-side (fake UID/GID) lands here rather than in its own phase because it is unprovable in isolation: `id` returning 0 is a register rewrite, and fake credentials only become observable -- hence testable -- where something *consults* them, which is the stat overlay and the permission checks above.  The dependency is one-way (the VFS read path consumes credentials; credentials never consult the VFS), so this is layering, not entanglement; the write side (setuid family, chown/chmod permission rules) stays in Phase 4.
-
-**Blocking decisions (must be settled before implementing this phase; each is tracked in TODO.md as its canonical open question):**
-
-1. **Residual file mutated, corrupted, or version-bumped mid-run.**  The Residual database ships complete in this phase (Load/Save, atomic persist, best-effort `flock`, version validation with hard refusal), but the spec currently only defines *load-time* behavior: refuse to load a file whose `"version"` is not 1, hard error.  Undecided: what a mount point serves when the on-disk `.simulacra-residual.json` changes under a live simulation -- newer version written by a newer simulacra, external modification, or corruption mid-write.  Candidate answers: serve from the in-memory copy loaded at startup (stale but consistent); fail the mount; reload-and-refuse.  This is a blocker for `pkg/vfs/inode` behavior, and the test-coverage targets below ("version refusal, corrupt JSON" failure paths) cannot be written until it is answered.
-2. **`encoding/json/v2` and the Residual forward-compat calculus.**  The §Residual spec in DESIGN is written on top of stdlib `encoding/json`'s specific behaviors: the two-pass `map[string]json.RawMessage` parse exists because the stdlib cannot unmarshal the heterogeneous version/path-key object; the custom marshaling exists for deterministic key order (`"version"` first, path keys ascending); and the strict forward-compat rules (hard version refusal; no silent re-save of a newer file) exist to compensate for the stdlib *silently dropping unknown fields*.  If `encoding/json/v2` changes any of those premises -- especially its unknown-field handling -- the compatibility rules and the scope of the custom-marshal requirement change with it.  Note the key-ordering requirement stands independently of library choice (reproducible diffs, `jq --sort-keys` compatibility), so the decision is "how much custom marshaling", not "whether".  Decide the library before `InodeMeta`/`ResidualRecord` marshaling is written.
-3. **"Permissive" mode and the shape of the permission-check layer.**  This phase implements the fakeroot read-side permission checks: open-time permission checking (mode/uid/gid from the Residual, virtual UID 0 bypass) and stat overlaying.  An open TODO question asks what an opt-in per-simulation "permissive" mode would look like where UID escalation works and EPERM checks are bypassed.  The plugin angle (permissive mode *as a plugin*, synthetic `sudo`) is Phase 11, but the *hook shape* is a Phase 2 decision: a single permission-enforcement point (where a per-sim flag can short-circuit) or checks scattered per-handler.  The scattered layout is cheaper per-handler but makes a global bypass invasive to retrofit; decide before the check layer is frozen.
-4. **Sub-hierarchy of a mount (design note only).**  An open TODO question (a sub-bullet of the FUSE sub-hierarchy flag, which carries no phase prefix) asks for a generic way to expose only a subdirectory of a given mount at run time (e.g., a plugin-backed mount rooted at a subpath).  The `Mount` type and the resolution order (longest-prefix-match, newest-entry-wins stacking) land in this phase.  If mounts may need a "rooted at subpath" notion later, the field should exist in the `Mount` type now -- retrofitting it into resolution is more invasive than adding it up front.  A design note on `Mount` suffices; no full spec in this phase.
-5. **Content synthesis in the VFS (design note only).**  An open TODO question asks for a flag that shims `/etc/passwd` additions directly (format TBD, `nss_wrapper`-style; the feature itself lands Phase 4+), and its Phase 2 sub-bullet raises the VFS design consequence: this phase's read machinery synthesizes *metadata* (the Residual stat overlay) while *content* passes through to real host files.  Serving a file whose content is synthesized -- completely, or partially transformed from an underlying file -- is a new capability the Phase 2 VFS design must anticipate: decide whether synthetic content is expressible in this phase's types (e.g., a content-provider notion alongside the metadata overlay) or cleanly layered on top later.  Companion questions tracked in the TODO item: expected behavior when a synthesized file is opened for write (does the write get blocked? what gets persisted?), and if a plugin provides the content, whether the plugin decides writability and persistence.  A design note suffices; no `/etc/passwd` deliverable in this phase.
-
-**Proof standard: pass-through differentiation.** Every Tier 2 target below must produce a different, correctly virtualized result than the same command run unintercepted -- at least one test per mechanism, so a regression that silently reverts a mechanism to pass-through fails the suite rather than hiding in it:
-
-Implementation -- see DESIGN.md for full specification:
-
-- Residual database (`pkg/vfs/inode`): `InodeMeta`/`FilePermBits`/`ResidualRecord`; format version 1 (two-pass parse, version validation with hard refusal of other versions, custom marshaling with `version` first then path keys in ascending byte order); atomic write (temp+fsync+rename); best-effort `flock` around read-modify-write; whiteout/opaque records; xattr records (nil value = whiteout): §fakeroot and Permission Virtualization → The Residual
-- DirBackend (`pkg/vfs/upper`): `os.Root`-confined host-directory access (Lstat, ReadDir, Readlink, Mkdir, Unlink, Rename, Symlink, mknod-as-regular-file); the COW primitive (temp+rename) lives here because open-with-write-flags against a lower-only file already needs it: §Virtual Filesystem → Overlay filesystem
-- VFS core (`pkg/vfs`): mount table (longest-prefix-match, newest-entry-wins stacking), layer-1 unconditional synthetic mounts (synthetic `/dev` with `*devfsState`; `/proc`, `/sys`, `/sys/fs/cgroup` are reserved and pass through to the real kernel until Phases 6/7 implement their synthetic handlers), full resolution order, symlink resolution (40 hops, ELOOP, `..` capped at the virtual root), `getdents64` merge (upper/lower, whiteout/opaque suppression, mount-point name injection, `d_off` semantics), virtual inode numbers (real host `ino` for layer files; `SyntheticInoBase` sequential for synthetic entries), `.simulacra-residual.json` hidden at every overlay root (ENOENT on read, EACCES on create): §Virtual Filesystem
-- fakeroot read-side: `SharedCreds` (RUID/EUID/SUID, RGID/EGID/SGID, FsUID/FsGID) + `virtualGroups`; `Config.SupplementaryGroups` wired in; `getuid`/`geteuid`/`getgid`/`getegid`/`getresuid`/`getresgid`/`getgroups` intercepted; VFS permission checking on open (mode/uid/gid from the Residual, virtual UID 0 bypasses); stat overlaying (Residual UID/GID/Mode, device-node `S_IFMT` from `DevType`); exec-time SUID/SGID transitions (apply the target's virtual mode bits from the Residual to `SharedCreds` at `PTRACE_EVENT_EXEC`; Phase 1 skips this -- no Residual exists yet, which is why `sudo` cannot work before this phase): §fakeroot and Permission Virtualization
-- ptrace VFS handlers: `openat`/`openat2`/`creat` (the openat path-mangling protocol: resolve → compute real host path → write into the guest's path buffer → passthrough → restore the original buffer at the exit stop → record the passthrough VirtualFD), `getdents64` (+ legacy `getdents` 78), `newfstatat`/`statx`/`fstat`/`fstatat` (synthesized `struct stat`, Residual overlaid), `readlink`/`readlinkat`: §fakeroot and Permission Virtualization → The openat protocol
+**Goal:** every read the guest performs returns the *virtual* answer, not the host's -- `stat` under `--user 0:0` reports the recorded ownership, `ls` omits whiteout-ed entries, `cat` of a root-only file as a non-root guest fails EACCES even though the real kernel would allow it, setuid binaries transition credentials, and `--root` confines resolution to the configured rootfs.  "Read-only" means the guest cannot change anything through the VFS.  The write side of fakeroot is Phase 4: until then the `setuid` family never reaches the host and succeeds only where it changes nothing, so a setuid program that then changes its identity itself, as `sudo` and `su` do, gets EPERM.
 
 **Test coverage targets:**
 
-- `pkg/vfs/inode`, `pkg/vfs/upper`, and `pkg/vfs` (implemented surface): 100%, including the full Residual write cycle (Set → Save → reload-from-disk → verify) and failure paths (version refusal, corrupt JSON, atomic-rename failure); 30+ table-driven path-resolution cases
-- Tier 2, pass-through-differential (each row is unprovable by pass-through):
+- `pkg/vfs/inode`, `pkg/vfs/upper`, and `pkg/vfs` (implemented surface): 100% but for the exceptions below, including the full Residual write cycle (Set → Save → reload) and failure paths (version refusal, corrupt JSON, a write that fails partway; a failing rename shares that error handling and has no test of its own); 30+ table-driven path-resolution cases.  Measured: 100% `inode`, 99.7% `vfs`, 96.4% `upper`.
+  - Accepted exceptions, each marked `coverage exception` in the code, because reaching them takes a concurrent change or a failing call that a test cannot arrange without a seam added for it: five statements (an entry replaced between `lstat` and `readlink`; closing a layer; the `stat`, `close`, and set-times of a copy-up) and the empty branch for an entry vanishing during a listing
+- Tier 2, pass-through-differential (`pkg/integration/vfs`), each row unprovable by pass-through:
 
-  | Guest command | Setup | Pass-through would give | Phase 2 must give |
-  |---|---|---|---|
-  | `stat /x` | pre-seeded Residual `{uid:0, gid:0, mode:"0640"}` over a host file owned by the supervisor's real UID | real host metadata | overlaid virtual uid/gid/mode |
-  | `ls /` | pre-seeded `"/hidden": {"whiteout": true}` | lists `hidden` | does not list it; `stat /hidden` → ENOENT |
-  | `cat /shadow` as `--user 1000:1000` | Residual says uid 500 mode 0600; **real file readable by the supervisor's real UID** | succeeds (kernel allows) | EACCES from the supervisor |
-  | `ls -la /dev` | `--root <dir>` whose rootfs has no `/dev` | ENOENT | synthetic devfs with correct modes/majors/minors |
-  | `ls /` | `--overlay` with an upper shadowing a lower entry | one layer only | merged union, upper wins |
-  | `id` | host UID 1000, `--user 0:0` | 1000 | 0, with supplementary groups |
-  | run a setuid binary | Residual `mode:"4755", uid:0` on a file whose *real* mode is 0755 | no transition (kernel sees 0755); euid stays 1000 | virtual SUID transition at execve; euid 0 (`sudo`/`su` work) |
-  | `ls /` | overlay configured | shows `/.simulacra-residual.json` | hides it (ENOENT on read, EACCES on create) |
+  | Guest | Pass-through would give | Phase 2 gives |
+  |---|---|---|
+  | `stat` of a file a Residual re-owns | real host metadata | recorded uid/gid/mode |
+  | `ls` with a recorded whiteout | lists the name | omits it; `stat` is ENOENT |
+  | reading a file recorded 0600 for another user | succeeds | EACCES |
+  | `ls /dev` in a root with no `/dev` | ENOENT | synthetic devices with specified modes and numbers |
+  | `ls` under an overlay | one layer | the merged union, upper wins |
+  | `id` under `--user 0:0` | the host user | 0, with supplementary groups |
+  | running a file recorded setuid | no transition | the recorded identity |
+  | listing a layer root with a Residual | shows the file | hides it (ENOENT to read, EACCES to create) |
+  | changing a file through a descriptor it may only read | succeeds | EROFS, by every route to a descriptor |
 
 - Plus the plain read-path smoke: `ls -la /`, `stat /`, `cat` of an overlay file
 - CI backends: HostNative
 
+**Notes:**
+
+- Gaps that remain, with the phase that closes each: the supervisor is non-dumpable, so path substitution through `/proc/<its pid>/fd/N` fails EACCES where it is needed: for opening `/dev/stdout`, `/dev/stderr` or `/proc/self/fd/N` for writing, for changing the owner, mode or times of a descriptor that is not a file of the tree (a pipe, a memfd, a standard descriptor), and for connecting to a unix socket whose host path is longer than an address holds (TODO.md; Phase 8); a descriptor received through `SCM_RIGHTS` is untracked, so paths relative to it fail EBADF and its metadata and attributes are the host's (Phase 8); `/proc` is the host's, so exposing it in a private root is not confinement (Phase 6); `SO_PEERCRED` reports host IDs, and System V IPC and POSIX message queues are the host's (Phase 9); unlisted syscalls pass through, so `--root` is not yet a security boundary (Phase 5); the Landlock backstop is not built (Phase 5).
+- **Deviation from spec:** substitutes go in scratch memory rather than over the guest's strings; `openat2` runs as `openat` once the supervisor has applied its restrictions; `sendmmsg` sends one message per call.
+- **AT_FDCWD duality:** gcc zero-extends the 32-bit `AT_FDCWD` (0xffffff9c) into the 64-bit register; the supervisor must compare `int32(dirfd) == int32(AT_FDCWD)`, or relative opens silently revert to host-cwd passthrough.  glibc's `opendir()` is built on `open(2)`, so the plain form goes through the same handler as `openat`.
+- **Entry/exit pairing invariant:** `PTRACE_EVENT_EXEC` must *not* clear `AwaitingPassthroughExit` -- the execve's EXIT stop still arrives after the exec event and must pair with its entry.  Clearing it entry/exit-swaps every subsequent syscall on the thread (the bug behind the spurious-uid SUID report and rax=-30 on every syscall in the exec'd image).
+- CWD virtualization: the initial kernel cwd comes from `--workdir` (or, when unset, a reverse lookup of the host cwd through the non-overlay bind mounts -- longest `Source` prefix wins, newest declaration breaks ties, implicit `src=/,dst=/` is the fallback), resolved through the VFS.  An *explicit* `--workdir` that does not resolve is kept as-is: WARN, the kernel cwd is set to a placeholder, and relative syscalls answer ENOENT (the virtual cwd remains unresolvable).  An *implicit* miss falls back to `/` (WARN).  Exec'd images inherit the per-process virtual CWD.
+- The fakeroot read-side (fake UID/GID) landed here rather than in its own phase because it is unprovable in isolation: `id` returning 0 is a register rewrite, and fake credentials only become observable where something consults them -- the stat overlay and the permission checks.  The write side (setuid family, chown/chmod permission rules, guest-syscall-driven Residual mutation, COW on write-open) is Phase 4.
+
 ### Phase 3: MemBackend + tmpfs mounts
 
 **Goal:** `simulacra run --in-memory sh -c 'echo hi > /out; cat /out'` round-trips entirely in RAM -- reads still fall through to the host lower, and nothing is written to host disk.
+
+**Blocking decisions (must be settled before implementing this phase; each is tracked in TODO.md as its canonical open question):**
+
+1. **Descriptors the supervisor holds.**  How the guest gets one before descriptor injection (Phase 8) exists.
 
 Implementation -- see DESIGN.md for full specification:
 
@@ -129,6 +127,9 @@ Implementation -- see DESIGN.md for full specification:
 - tmpfs mount type: `--tmpfs` and `--in-memory` (topmost writable tmpfs at `dst=/`), plus guest-issued `mount("tmpfs", ...)`; tier selection (tier 1: `CAP_SYS_ADMIN` cap-check + real-tmpfs probe, mount management with `umount2(MNT_DETACH)` cleanup; tier 2: host directory on `TMPFS_MAGIC`, skipped when `size=` is set; tier 3: MemBackend, always available); `ramfs` aliased to tmpfs: §Virtual Filesystem → Overlay filesystem
 - Supervisor-held fd data-I/O service (the slow path): `read`/`write`/`pread`/`pwrite`/`ftruncate`/`lseek` on supervisor-held memfd VirtualFDs via `process_vm_readv`/`process_vm_writev` -- the first data-I/O path in the supervisor; Phase 5's unotify fast path will replace it with `SECCOMP_IOCTL_NOTIF_ADDFD` injection against the *same* handlers, which is why the slow path lands first and is proven identical under both frontends
 - `O_TMPFILE` (memfd fallback for in-memory targets): §fakeroot and Permission Virtualization → The Residual
+- Creating path-based unix sockets on writable mounts, which Phase 2 refuses (programs that put sockets in `/tmp` fail until then): §Security Model → Path-based AF_UNIX sockets on virtual VFS mounts
+- With the backend interface this phase introduces, a subtree wrapper for mounting part of a backend, if wanted (it must prefix Residual keys): §Virtual Filesystem → Resolution order
+- The general `--mount` flag (`type=bind` and `type=tmpfs`), of which `--root`, `--overlay`, and `--tmpfs` are shorthands, with its options (`ro`, `residual=`, `nosuid`, `noexec`, `nodev`; access time options for tmpfs).  The library already takes and enforces the bind options: §CLI Design
 
 **Test coverage targets:**
 
@@ -144,11 +145,15 @@ Implementation -- see DESIGN.md for full specification:
 
 - COW on write: atomic (temp+rename), dedup lock keyed by the lower-layer `(dev, ino)`, virtual inode-number stability (real `ino` from `fstat`; changes on COW, matching overlayfs): §Virtual Filesystem → Overlay filesystem
 - `mkdirat`/`rmdir`, `unlinkat` (whiteout created in the upper Residual for cross-layer deletes), `rename`/`renameat` (file renames COW + rename -- never EXDEV; directory renames across layers return EXDEV in this phase, recursive tree COW is Phase 11+ work), `symlinkat`, `mknod` (regular file + Residual device record; nodes under `/dev/` route to `devfsState`), `truncate` (path-mangling): §Virtual Filesystem
-- Identity in messages and selectors: UID/GID in `SCM_CREDENTIALS` (Phase 1 translates only the PID); `getpriority`/`setpriority` `PRIO_USER` and `ioprio_get`/`ioprio_set` `IOPRIO_WHO_USER` select over virtual processes by virtual real UID, replacing the Phase 1 EPERM refusal
+- Identity in messages and selectors: `getpriority`/`setpriority` `PRIO_USER` and `ioprio_get`/`ioprio_set` `IOPRIO_WHO_USER` select over virtual processes by virtual real UID, replacing the Phase 1 EPERM refusal
 - `chmod`/`fchmod` + `chown`/`lchown`/`fchown`: the full Linux two-check rules (preliminary `CAP_FOWNER` ownership check, secondary `CAP_CHOWN`/group-membership check, GID-only changes to the caller's own groups), chown-vs-lchown Residual key distinction (symlink itself vs resolved target), whole-record copy-up on metadata write: §fakeroot and Permission Virtualization
 - Residual writes on creation: attempt real-FS metadata writes first (always chmod; lchown only with the capability), record a Residual entry only for fields that still diverge -- a stale Residual entry is worse than none: §fakeroot and Permission Virtualization → The Residual
 - xattr set/get/list/remove (Residual-authoritative; namespace-specific write-through policy; `security.*` never falls through): §fakeroot and Permission Virtualization
-- setuid family: `setuid`/`setgid`/`setreuid`/`setregid`/`setresuid`/`setresgid` (virtual state transitions with the Linux euid/suid rules; no real-UID change ever), `umask` (virtual umask applied at creation): §fakeroot and Permission Virtualization
+- These are the first Residual writers: each returns the error to the guest (the `inode` package already logs when a Residual becomes unusable, or a write starts or stops failing, so a handler need not): §fakeroot and Permission Virtualization → The Residual.  A burst of writes (a package install) rewrites the whole file each time, which is O(n) per write: batch or debounce the persist if profiling shows it
+- Ownership and `setuid`-family rules keep to single decision functions, as the access checks do: §fakeroot and Permission Virtualization → The openat protocol, "The permission decision point".  Add a test that fails when a credential comparison (`EUID == 0`, `VirtualEUID == 0`) appears in non-test code outside those functions, since the write side is where the bypasses would multiply
+- `chroot`, as a per-process virtual root, which the resolver's `openat2` limits can already confine to (refused EPERM until now): §Virtual Process Model
+- setuid family: `setuid`/`setgid`/`setreuid`/`setregid`/`setresuid`/`setresgid` (virtual state transitions with the Linux euid/suid rules; no real-UID change ever), replacing Phase 2's refusal of any change, `umask` (virtual umask applied at creation): §fakeroot and Permission Virtualization
+- Creating a missing `src` for the topmost writable overlay, which is a startup error until writes can reach it: §--mount flag, "Topmost-overlay src auto-creation"
 
 **Test coverage targets:**
 
@@ -165,12 +170,16 @@ Implementation -- see DESIGN.md for full specification:
 
 1. **Guest seccomp filters.**  This phase installs the supervisor's own filter, so what happens to a guest's must be settled.
 2. **Host kernel version check.**  The spec's startup check conflicts with the rule against version-comparing the host kernel, and this phase raises the minimum kernel.
+3. **Substituted paths without register rewrites.**  `FLAG_CONTINUE` cannot make the substitutions the `openat` protocol relies on.
+4. **The `memfd` interpreter race.**  Whether the Landlock backstop is its answer.
 
 Implementation -- see DESIGN.md for full specification:
 
 - `--there-is-no-spoon` shim (re-exec, filter install before execve, bootstrap window; the `shimFlag`/`shimMain` stub already exists in `main.go`): §The Shim → Phase 5 shim sequence
 - seccomp-unotify fast path (BPF classification USER_NOTIF/ALLOW, notifier loop, `PTRACE_O_TRACESECCOMP`): §The Shim, §Security Model
+- The argument rewrites for `execve` and socket addresses (including the `sendmmsg` that runs as `sendmsg`) need register changes, which `FLAG_CONTINUE` cannot make: §fakeroot and Permission Virtualization → The openat protocol
 - The filter must refuse other ABIs (`seccomp_data.arch`, the x32 bit), as the `ptrace` path does: §fakeroot and Permission Virtualization → "Reading a syscall as the kernel does"
+- The Landlock backstop under `--root` and `--read-only`: opportunistic defense in depth, and one possible answer to the `memfd` interpreter race: §Security Model → Landlock backstop
 - Syscall census: every known Linux syscall explicitly classified (intercepted, ALLOW, or version-gated ENOSYS), extending the passthrough table in `pkg/seccomp`; the filter's default action routes anything unclassified to the supervisor: §`--unknown-syscall` flag
 - `--unknown-syscall` default becomes `enosys+log`, for the CLI and for the library zero value (`UnknownSyscallPolicy` ordering): §`--unknown-syscall` flag
 - Gap logger (`pkg/gap`, still a stub): repeats of an unknown syscall are collapsed per process and syscall number, a process's entries are dropped when it exits, and gaps are emitted whatever `--log-level` says: §Log output, and `GapLogger` in §Minimal sketch
@@ -211,6 +220,8 @@ Implementation -- see DESIGN.md for full specification:
 - `signalfd` sender PIDs (Phase 1 translates delivered signals and `rt_sigtimedwait`): §Virtual Process Model
 - PTY allocation (per-devpts-instance counter, `posix_openpt`, routing via devpts mount scan): §/sys and /dev Virtualization
 - `/proc/self/status`, `/proc/self/mountinfo`, `/proc/PID/maps` path-rewriting: §/proc Virtualization
+- Until `/proc` is synthesized, exposing the host's inside a private root is not confinement: its magic links (`/proc/self/root`, and any process's `root`, `cwd`, and `fd`) lead back to the host.  Also owed here: `/proc/PID/exe` of other processes, `/proc/self/cwd` after a `chdir`, `cmdline` of a program run through a guest loader, and the host path in `AT_EXECFN`: §/proc Virtualization
+- Refusing user mounts at `/proc` and `/sys` once simulacra's own filesystems are there (until then, binding the host's `/proc` is the only way to have one in a private root): §Virtual Filesystem
 - `/proc/self/cgroup` placeholder (Phase 6: return minimal cgroup stub; full paths Phase 7): §Cgroup Virtualization.  cgroupV1HierarchyIDs canonical table MUST be consistent between `/proc/self/cgroup` and `/proc/self/mountinfo`.
 - `gethostname()`/`sethostname()`: §Kernel Version Virtualization
 
@@ -256,6 +267,7 @@ Implementation -- see DESIGN.md for full specification:
 - gVisor netstack (`gvisor.dev/gvisor/pkg/tcpip`), fdbased link endpoint: §Networking → gVisor netstack
 - Netlink server (`NETLINK_ROUTE`, `RTM_GETLINK/GETADDR/GETROUTE/NEWLINK/DELLINK`): §Networking → Netlink server
 - Passthrough and supervisor-created fd injection (`SECCOMP_IOCTL_NOTIF_ADDFD`), incl. the `SECCOMP_ADDFD_FLAG_SEND` version gate (5.14+ required; two-step ADDFD+NOTIF_SEND fallback on 5.9–5.13) and MemBackend/memfd injection (replacing Phase 3's process_vm slow path): §Networking, §Security Model
+- Descriptors received through `SCM_RIGHTS` enter the descriptor table with their virtual paths (until now paths relative to them fail EBADF, and their metadata and attributes are the host's): §Virtual Filesystem
 - Abstract Unix socket isolation (per-Simulation name mangling in the bind/connect handlers, `--abstract-sockets` policy): §Security Model → Abstract Unix sockets
 - Virtual interfaces (`dummy`, `veth`), `/sys/class/net/` virtualization: §Networking
 - Non-Linux `PacketLink` (`pkg/net/link/translate` TCP/UDP passthrough): §Side Quests / Future Work → Platform portability layer
@@ -288,7 +300,8 @@ Implementation -- see DESIGN.md for full specification:
 - clone3 emulation (`clone_args *` → `clone()` + `CLONE_INTO_CGROUP` via `cgroup.procs` write): §Virtual Process Model.  BPF must route ALL clone3 to USER_NOTIF (cannot inspect flags via BPF -- `rdi` is a pointer, not flags).
 - Block device stubs (`BLKGETSIZE64`, `BLKPBSZGET`, etc.): §/sys and /dev Virtualization
 - File locking for virtual fds (keyed by virtual inode, not VirtualFD): §Virtual Filesystem
-- `getsockopt(SO_PEERCRED)`: §Networking
+- `getsockopt(SO_PEERCRED)`, which reports host IDs until now: §Networking
+- Virtual IPC namespaces: System V IPC and POSIX message queues are the host's until now: §Virtual Process Model
 - The Anomaly test: added to CI (weekly schedule)
 
 **Test coverage targets:**
@@ -330,6 +343,7 @@ Implementation -- see DESIGN.md §Plugin System for full specification:
 
 - Plugin registry (priority system), subprocess and Unix socket transports, SCM_RIGHTS fd passing: §Plugin System → Plugin transport
 - Feature detection handshake flags (`readonly-exempt`, `supports-writes`, etc.): §Plugin System → Plugin feature detection handshake
+- A plugin that synthesizes file content declares whether it may be written (read-only by default): §fakeroot and Permission Virtualization → The openat protocol, "Synthesized file content"
 - Plugin logging via injected `*slog.Logger` (built-in: direct slog; external: serialized over protocol socket)
 - ext4 plugin via `go-diskfs` as first built-in external plugin example
 - Loop device mounting (attaching landed in Phase 4's `mknod`/device-record work; mounting an attached loop device requires the first filesystem plugin): §Virtual Filesystem → Loop devices

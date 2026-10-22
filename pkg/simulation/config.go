@@ -63,6 +63,9 @@ type Config struct {
 	// Signals, when set, carries signals the embedding process has received, which are proxied to the initial guest process while the simulation runs.  Keyboard and window signals that the controlling terminal has already sent that process itself are not repeated.  The zero value proxies none.
 	Signals <-chan os.Signal
 
+	// Workdir is the guest's initial working directory as a VIRTUAL path (the --workdir flag).  The empty string (default) leaves the host working directory in place.  Resolved through the VFS at exec time; a path that does not resolve is a startup error.
+	Workdir string
+
 	// TODO: ExtraOptions -- escape hatch for plugin-contributed construction-time options; no concrete use case yet
 }
 
@@ -91,7 +94,7 @@ type MountSpec struct {
 	// Residual controls per-mount Residual inode metadata tracking.  The zero value [ResidualModeDefault] applies the type-appropriate default (bind→on, tmpfs→off).  Full implementation in Phase 2-4.
 	Residual ResidualMode
 
-	// NoSUID, NoExec, NoDev, NoAtime, NoDirAtime, and Relatime are the standard Linux mount flags.  All default to false (permissive).  Enforced in Phase 2-4.
+	// NoSUID, NoExec, NoDev, NoAtime, NoDirAtime, and Relatime are the standard Linux mount flags.  All default to false (permissive).  The first three are enforced on every mount type; the access time options are for tmpfs mounts (phase 3), and a bind mount that asks for one is refused.
 	NoSUID     bool
 	NoExec     bool
 	NoDev      bool

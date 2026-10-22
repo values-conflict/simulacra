@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+
+	"github.com/values-conflict/simulacra/pkg/vfs"
 )
 
 // VirtualPID is a PID as seen by processes inside a virtual PID namespace. The same real process has a different VirtualPID in each ancestor namespace.  Typed as int32 to match Linux pid_t.
@@ -177,6 +179,15 @@ type Simulation struct {
 	// LoadedModules tracks modules loaded via finit_module.
 	LoadedModules map[string]struct{}
 
+	// VFS is the virtual filesystem: the mount table, overlay layers, Residuals, and the synthetic /dev.
+	VFS *vfs.VirtualFS
+
+	// dirCursors holds merged/synthetic directory cursors (key = cursor uint64, value = *dirCursor).
+	dirCursors sync.Map
+
+	// nextDirCursorKey allocates dir-cursor keys.
+	nextDirCursorKey atomic.Uint64
+
 	// RootMountNS is the root virtual mount namespace.
 	RootMountNS *MountNamespace
 
@@ -211,6 +222,9 @@ type Simulation struct {
 	VirtualUID uint32
 	VirtualGID uint32
 
+	// SupplementaryGroups is the virtual supplementary group set (getgroups).
+	SupplementaryGroups []uint32
+
 	// KernelVer is the virtual kernel version returned by uname. Read-only after init.
 	KernelVer KernelVersion
 
@@ -242,6 +256,12 @@ type Simulation struct {
 	// Environ is the base guest process environment.  Nil means no environment (not inherit); callers that want to inherit set this to os.Environ().
 	Environ []string
 
+	// Workdir is the guest's initial working directory as a VIRTUAL path (Config.Workdir, the --workdir flag).  Empty means the host working directory is used as-is.
+	Workdir string
+
+	// Mounts is the declared mount table (Config.Mounts), retained for host-path reverse-lookups such as the initial cwd mapping.
+	Mounts []MountSpec
+
 	// nextNSID is an atomic counter for virtual namespace inode numbers.
 	nextNSID atomic.Uint64
 
@@ -259,12 +279,18 @@ func NewSimulation(cfg Config) (*Simulation, error) {
 			return nil, &invalidOptionError{msg: err.Error()}
 		}
 	}
+	vfs, err := BuildVFS(cfg)
+	if err != nil {
+		return nil, err
+	}
 	sim := &Simulation{
+		VFS:                 vfs,
 		Processes:           make(map[int]*Process),
 		LoadedModules:       make(map[string]struct{}),
 		GapLog:              &GapLogger{},
 		VirtualUID:          cfg.VirtualUID,
 		VirtualGID:          cfg.VirtualGID,
+		SupplementaryGroups: cfg.SupplementaryGroups,
 		CgroupMode:          cfg.CgroupMode,
 		requestedCgroupMode: cfg.CgroupMode,
 		KernelVer:           cfg.KernelVer,
@@ -276,11 +302,20 @@ func NewSimulation(cfg Config) (*Simulation, error) {
 		Environ:             cfg.Environ,
 		Ulimits:             cfg.Ulimits,
 		Signals:             cfg.Signals,
+		Workdir:             cfg.Workdir,
+		Mounts:              cfg.Mounts,
 	}
 	sim.nextNSID.Store(1)
 	sim.RootPIDNS = newPIDNamespace(sim.nextNSID.Add(1))
 	sim.RootPIDNS.identity = cfg.PIDHost
 	return sim, nil
+}
+
+// Close releases the Simulation's VFS (all layer backends).
+func (s *Simulation) Close() {
+	if s.VFS != nil {
+		s.VFS.Close()
+	}
 }
 
 type invalidOptionError struct{ msg string }

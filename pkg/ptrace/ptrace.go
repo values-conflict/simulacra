@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path"
 	"runtime"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/values-conflict/simulacra/pkg/seccomp"
 	"github.com/values-conflict/simulacra/pkg/simulation"
+	"github.com/values-conflict/simulacra/pkg/vfs"
 	"golang.org/x/sys/unix"
 )
 
@@ -76,7 +78,12 @@ type supervisor struct {
 	// child subreaper injection into the initial process, touched only by its own B_pid goroutine after startup
 	initHostPID   int
 	wantSubreaper bool
-	displaced     *syscall.PtraceRegs // the guest syscall the injection is standing in for
+
+	needsSetup sync.Map // tasks whose new image awaits setup -- key: host TID (int)
+	injections sync.Map // setup in progress -- key: host TID (int); value: *injection
+	arenas     sync.Map // scratch memory of each task's image -- key: host TID (int); value: *scratchArena
+	comms      sync.Map // task names awaiting a new image's setup -- key: host TID (int); value: string
+	handed     sync.Map // files the initial process was given for writing -- key: fileID
 
 	done       chan struct{} // closed when all guest processes have exited
 	doneOnce   sync.Once
@@ -84,7 +91,8 @@ type supervisor struct {
 	fatalCh    chan error    // receives at most one error: T_ptrace panic recovery or watchdog stall
 
 	preRaiseRlimits [16]unix.Rlimit
-	guestUmask      int // the umask the guest starts with: the one simulacra itself was started with
+	guestUmask      int  // the umask the guest starts with: the one simulacra itself was started with
+	hostBinary      bool // the initial program is a host file, not looked up in the guest's view
 
 	// pendingForkVirtualPID stores the virtual child PID at PTRACE_EVENT_CLONE so the parent's exit stop can rewrite RAX -- key: parentHostPID (int)
 	pendingForkVirtualPID sync.Map
@@ -93,8 +101,17 @@ type supervisor struct {
 	threads sync.Map
 }
 
-// Run forks and traces binary under the supervisor's ptrace control, returning once the initial process has exited and everything else with it.  The context controls the simulation's lifetime: cancelling ctx sends SIGKILL to all guest processes via PTRACE_O_EXITKILL and causes Run to return.
+// Run forks and traces the guest command binary under the supervisor's ptrace control, returning once the initial process has exited and everything else with it.  binary names a file in the guest's view, looked up on the guest's PATH if it has no slash.  The context controls the simulation's lifetime: cancelling ctx sends SIGKILL to all guest processes via PTRACE_O_EXITKILL and causes Run to return.
 func Run(ctx context.Context, sim *simulation.Simulation, preRaiseRlimits [16]unix.Rlimit, guestUmask int, binary string, args []string) (*simulation.RunResult, error) {
+	return run(ctx, sim, preRaiseRlimits, guestUmask, binary, args, false)
+}
+
+// RunHostBinary is [Run] for an initial program that is a file on the host, whatever the guest's view holds: the supervisor's own executable, re-run as a registered guest function.
+func RunHostBinary(ctx context.Context, sim *simulation.Simulation, preRaiseRlimits [16]unix.Rlimit, guestUmask int, binary string, args []string) (*simulation.RunResult, error) {
+	return run(ctx, sim, preRaiseRlimits, guestUmask, binary, args, true)
+}
+
+func run(ctx context.Context, sim *simulation.Simulation, preRaiseRlimits [16]unix.Rlimit, guestUmask int, binary string, args []string, hostBinary bool) (*simulation.RunResult, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -107,6 +124,7 @@ func Run(ctx context.Context, sim *simulation.Simulation, preRaiseRlimits [16]un
 		fatalCh:         make(chan error, 1),
 		preRaiseRlimits: preRaiseRlimits,
 		guestUmask:      guestUmask,
+		hostBinary:      hostBinary,
 	}
 
 	waits.join()
@@ -148,6 +166,26 @@ func (s *supervisor) setStatus(exitCode int, sig syscall.Signal) {
 	s.exitCode, s.exitSignal = exitCode, sig
 }
 
+// reverseLookupCWD maps the supervisor's host cwd to a virtual path per the DESIGN.md "Working directory" reverse-lookup algorithm: for every non-overlay bind mount whose Source is a path-prefix of hostCWD, the candidate is Destination + (hostCwd - Source).  The longest Source prefix wins; among equal-length prefixes the most recently declared mount wins; the implicit src=/,dst=/ passthrough base always matches as a last resort (hostCwd unchanged).  Only non-overlay mounts participate -- an overlay's Source is a separate upper directory, not a mapping of host paths.
+func (s *supervisor) reverseLookupCWD(hostCWD string) string {
+	candidate := hostCWD // the implicit base (src=/, dst=/)
+	bestLen := 1         // len("/")
+	for i := range s.sim.Mounts {
+		m := &s.sim.Mounts[i]
+		if m.Type != "bind" || m.Overlay {
+			continue
+		}
+		if m.Source == hostCWD || strings.HasPrefix(hostCWD, m.Source+"/") {
+			// >= so that an equal-length later declaration beats an earlier one (and beats the implicit base on an explicit src=/)
+			if len(m.Source) >= bestLen {
+				candidate = m.Destination + strings.TrimPrefix(hostCWD, m.Source)
+				bestLen = len(m.Source)
+			}
+		}
+	}
+	return candidate
+}
+
 // runTPtrace is the OS-locked goroutine that owns all ptrace() calls.  When its goroutine exits (normally, via panic recovery, or via ctx cancellation), the locked OS thread terminates, triggering PTRACE_O_EXITKILL on all remaining guests -- see runtime.LockOSThread's documented behavior. Never calls os.Exit/syscall.Exit: this is library code and must not terminate a process that may be running unrelated work (e.g. other Simulations in the same test binary).
 func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []string, startErrCh chan<- error) {
 	defer close(s.runnerDone)
@@ -164,7 +202,7 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 	}()
 	runtime.LockOSThread()
 
-	cmd := exec.Command(binary, args...)
+	cmd := &exec.Cmd{Path: binary, Args: append([]string{binary}, args...)}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
@@ -173,12 +211,52 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 	if cmd.Env == nil {
 		cmd.Env = []string{} // nil means empty, not "inherit supervisor environment"
 	}
+	// the initial working directory, per the DESIGN.md "Working directory" section: --workdir when given (a relative value resolves against the reverse-lookup base cwd), otherwise the host cwd mapped through the reverse-lookup algorithm.  A resolvable candidate becomes BOTH the exec's host directory and the tracked virtual CWD (the AT_FDCWD base for every relative path syscall).  A missing candidate is never a hard failure: an implicit miss starts the guest at / (WARN); an explicit --workdir miss is kept AS-IS (WARN) -- the guest's relative syscalls answer ENOENT until the directory exists (guest-creatable from phase 4 on), and the kernel's real cwd is a placeholder host directory that no intercepted path syscall ever reaches
+	virtualCWD := "/"
+	explicit := s.sim.Workdir != ""
+	candidate := s.sim.Workdir
+	if explicit && candidate[0] != '/' {
+		if hostCWD, err := os.Getwd(); err == nil {
+			candidate = path.Join(s.reverseLookupCWD(hostCWD), candidate) // a relative --workdir resolves against the reverse-lookup base cwd
+		}
+	} else if !explicit {
+		hostCWD, _ := os.Getwd()
+		candidate = s.reverseLookupCWD(hostCWD)
+	}
+	if r, err := s.sim.VFS.Resolve(candidate, vfs.ResolveOpts{Follow: true}); err == nil && r.Mode&unix.S_IFMT == unix.S_IFDIR {
+		cmd.Dir = r.HostPath
+		virtualCWD = path.Clean(candidate)
+	} else {
+		rootHost, rootErr := s.sim.VFS.Resolve("/", vfs.ResolveOpts{Follow: true})
+		if rootErr == nil && rootHost.Mode&unix.S_IFMT == unix.S_IFDIR {
+			cmd.Dir = rootHost.HostPath // placeholder kernel cwd (explicit as-is case)
+		}
+		if explicit {
+			slog.Warn("--workdir does not exist in VFS; using as-is", "workdir", candidate)
+			virtualCWD = path.Clean(candidate)
+		} else {
+			slog.Warn("cwd does not exist in VFS; defaulting to /", "cwd", candidate)
+		}
+	}
+	var image execPlan
+	if !s.hostBinary {
+		var err error
+		if image, err = s.planCommand(binary, virtualCWD); err != nil {
+			startErrCh <- err
+			return
+		}
+		cmd.Path = image.host
+		if image.argv != nil {
+			cmd.Args = append(image.texts(), args...)
+		}
+	}
 	if err := startWithUmask(cmd, s.guestUmask); err != nil {
 		startErrCh <- err
 		return
 	}
 	hostPID := cmd.Process.Pid
 	cmd = nil //nolint:ineffassign
+	s.recordHandedFiles(hostPID)
 
 	vpid, err := s.sim.RootPIDNS.Assign(hostPID)
 	if err != nil {
@@ -197,16 +275,23 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 	initRlimits := &simulation.SharedRlimits{}
 	initRlimits.Init(limits)
 	initCreds := &simulation.SharedCreds{
-		VirtualRUID:  s.sim.VirtualUID,
-		VirtualEUID:  s.sim.VirtualUID,
-		VirtualSUID:  s.sim.VirtualUID,
-		VirtualRGID:  s.sim.VirtualGID,
-		VirtualEGID:  s.sim.VirtualGID,
-		VirtualSGID:  s.sim.VirtualGID,
-		VirtualFsUID: s.sim.VirtualUID,
-		VirtualFsGID: s.sim.VirtualGID,
+		VirtualRUID:   s.sim.VirtualUID,
+		VirtualEUID:   s.sim.VirtualUID,
+		VirtualSUID:   s.sim.VirtualUID,
+		VirtualRGID:   s.sim.VirtualGID,
+		VirtualEGID:   s.sim.VirtualGID,
+		VirtualSGID:   s.sim.VirtualGID,
+		VirtualFsUID:  s.sim.VirtualUID,
+		VirtualFsGID:  s.sim.VirtualGID,
+		VirtualGroups: s.sim.SupplementaryGroups, // getgroups reflects Config.SupplementaryGroups
 	}
 	proc := simulation.NewProcess(hostPID, hostPID, vpid, s.sim.RootPIDNS, initRlimits, initCreds)
+	proc.SetCWD(virtualCWD)
+	proc.SetExe(image.exec.Exe)
+	s.applyExecTransition(proc, image.exec.Path) // the initial program's SUID/SGID bits count like any other's
+	if image.exec.Comm != "" {
+		s.comms.Store(hostPID, image.exec.Comm)
+	}
 	s.sim.AddProcess(hostPID, proc)
 
 	eventCh := make(chan ptraceEvent, 1024)
@@ -217,6 +302,7 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 	s.initHostPID = hostPID
 	s.wantSubreaper = !s.sim.RootPIDNS.Identity() // under --pid=host the guest keeps the host's reaping
 
+	s.needsSetup.Store(hostPID, struct{}{})
 	waits.claim(hostPID, s)
 	go s.runBPid(ctx, hostPID, proc)
 	go s.watchdog(ctx)
@@ -482,6 +568,9 @@ func (s *supervisor) runBPid(ctx context.Context, hostPID int, proc *simulation.
 		s.doneCh.Delete(hostPID)
 		s.pendingForkVirtualPID.Delete(hostPID)
 		s.threads.Delete(hostPID)
+		s.needsSetup.Delete(hostPID)
+		s.injections.Delete(hostPID)
+		s.comms.Delete(hostPID)
 	}()
 
 	if ch, ok := s.pendingStops.LoadAndDelete(hostPID); ok {
@@ -597,7 +686,17 @@ func (s *supervisor) handlePtraceEvent(ctx context.Context, hostPID int, proc *s
 		// NB: AwaitingPassthroughExit is deliberately NOT cleared: the execve's exit stop still arrives and must pair with its entry, or every later stop on this thread is entry/exit-swapped
 		clearPending(thread) // the old image, and any buffers in it, are gone
 		s.pendingForkVirtualPID.Delete(hostPID)
+		s.detachArena(hostPID)
+		s.needsSetup.Store(hostPID, struct{}{})
 		proc.SetHasExeced(true)
+		s.execFDs(hostPID, proc)
+		image := thread.Exec
+		thread.Exec = simulation.PendingExec{}
+		s.applyExecTransition(proc, image.Path) // SUID/SGID fakeroot credential transition
+		proc.SetExe(image.Exe)
+		if image.Comm != "" {
+			s.comms.Store(hostPID, image.Comm)
+		}
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 
 	case unix.PTRACE_EVENT_EXIT:
@@ -638,15 +737,17 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 		return
 	}
 
+	if s.injectionEntry(hostPID, thread) {
+		return
+	}
 	if s.refuseForeignABI(hostPID, proc, thread, regs, info.arch) {
 		return
 	}
 	nr := syscallNumber(regs.Orig_rax)
 	regs.Orig_rax = uint64(nr) // everything downstream sees the number the kernel will
 
-	// before the initial process's first syscall: make it the orphans' reaper
-	if hostPID == s.initHostPID && s.wantSubreaper {
-		s.injectSubreaper(hostPID, thread, regs)
+	// a new image is set up in place of its first syscall, which then runs again
+	if s.startSetup(hostPID, proc, thread, regs) {
 		return
 	}
 
@@ -686,8 +787,7 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 }
 
 func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, thread *simulation.TracedThread) {
-	if hostPID == s.initHostPID && s.displaced != nil {
-		s.finishInjection(hostPID)
+	if s.injectionExit(hostPID) {
 		return
 	}
 
@@ -699,8 +799,8 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 		return
 	}
-
 	dirty := s.restoreRewrites(hostPID, thread, regs)
+	s.finishVFSExit(hostPID, proc, thread, regs)
 
 	if wait := thread.PendingWait; wait != nil {
 		thread.PendingWait = nil
@@ -721,9 +821,15 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 		dirty = true
 	}
 
+	if addr := thread.PendingSentOne; addr != 0 {
+		thread.PendingSentOne = 0
+		s.finishSentOne(hostPID, addr, regs)
+		dirty = true
+	}
+
 	if addrs := thread.PendingRecv; addrs != nil {
 		thread.PendingRecv = nil
-		s.finishRecv(hostPID, s.sim.RootPIDNS, addrs, regs)
+		s.finishRecv(hostPID, proc, addrs, regs)
 		dirty = true
 	}
 
@@ -744,13 +850,14 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 	if thread.HasPendingRaxRewrite {
 		thread.HasPendingRaxRewrite = false
 		// write any pending guest memory (prctl PR_GET_PDEATHSIG, getrlimit, etc) -- if the write fails, the guest must see EFAULT, not the cached success value from a write that never landed
-		if thread.PendingWriteData != nil {
-			if werr := s.writeMem(hostPID, thread.PendingWriteAddr, thread.PendingWriteData); werr != nil {
+		for _, w := range thread.PendingWrites {
+			if werr := s.writeMem(hostPID, w.Addr, w.Data); werr != nil {
 				slog.Debug("writeMem at syscall exit", "pid", hostPID, "err", werr)
 				thread.PendingRax = negErrno(syscall.EFAULT)
+				break
 			}
-			thread.PendingWriteData = nil
 		}
+		thread.PendingWrites = nil
 		regs.Rax = thread.PendingRax
 		dirty = true
 	}
@@ -761,6 +868,31 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 		}
 	}
 	s.ptraceSyscall(hostPID, 0) //nolint:errcheck
+}
+
+// finishVFSExit applies the exit-stop bookkeeping of open (recording the new descriptor) and of dup(2).
+func (s *supervisor) finishVFSExit(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, regs *syscall.PtraceRegs) {
+	if thread.PendingOpenRecord {
+		if int64(regs.Rax) >= 0 {
+			fd := simulation.VirtualFD(int32(regs.Rax))
+			if old, replaced := proc.GetFD(fd); replaced {
+				s.sim.ReleaseDirCursor(old.DirCursorKey) // closed without the supervisor seeing
+			}
+			proc.SetFD(fd, simulation.NewPassthroughFDEntry(fd, thread.PendingOpenVFSPath, thread.PendingOpenDirCursor))
+		} else {
+			s.sim.ReleaseDirCursor(thread.PendingOpenDirCursor)
+		}
+		thread.ClearPendingOpenState()
+	}
+
+	// every duplication returns the new descriptor
+	if thread.PendingDupIsNew {
+		thread.PendingDupIsNew = false
+		if int64(regs.Rax) >= 0 {
+			s.sim.CopyFD(proc, thread.PendingDupSrc, simulation.VirtualFD(int32(regs.Rax)))
+		}
+		thread.PendingDupSrc = 0
+	}
 }
 
 // handlePlainSIGTRAP delivers a SIGTRAP that stops a guest, whatever its si_code: every one is the guest's own.  Ptrace's own traps arrive as event stops and syscall stops (PTRACE_O_TRACESYSGOOD), and the initial exec's is consumed at startup, so what reaches here is a breakpoint the guest executed (int3 is SI_KERNEL, not TRAP_BRKPT), a hardware trap, or a signal sent to it: kill is SI_USER, but tgkill is SI_TKILL, and sigqueue SI_QUEUE, so `raise(SIGTRAP)` never arrived when only SI_USER, TRAP_BRKPT, and TRAP_TRACE were let through.
@@ -805,6 +937,9 @@ func taskName(hostTID int) string {
 // Phase 1 never uses PTRACE_SYSEMU after the bootstrap resume, so all intercepted syscalls incur two stops (entry + exit).
 
 func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+	if s.guardScratch(ctx, regs) {
+		return
+	}
 	switch ctx.Nr {
 	case unix.SYS_GETPID:
 		s.intercept(ctx.Thread, regs, uint64(ctx.Process.VirtualPID()))
@@ -835,7 +970,18 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *syscall.P
 		s.handleCapability(ctx, regs)
 
 	case unix.SYS_SENDMSG, unix.SYS_SENDMMSG:
-		s.handleSend(ctx, regs)
+		if s.handleSend(ctx, regs) {
+			s.handleSendHeader(ctx, regs)
+		}
+
+	case unix.SYS_CONNECT:
+		s.handleAddress(ctx, regs, 1, false)
+
+	case unix.SYS_BIND:
+		s.handleAddress(ctx, regs, 1, true)
+
+	case unix.SYS_SENDTO:
+		s.handleAddress(ctx, regs, 4, false)
 
 	case unix.SYS_RECVMSG, unix.SYS_RECVMMSG:
 		s.handleRecv(ctx)
@@ -845,9 +991,6 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *syscall.P
 		if !ctx.Sim.RootPIDNS.Identity() && seccomp.IsPriorityInheritanceFutex(ctx.Args) {
 			s.intercept(ctx.Thread, regs, negErrno(syscall.ENOSYS))
 		}
-
-	case unix.SYS_EXECVE, unix.SYS_EXECVEAT:
-		s.releaseRobustOnExec(ctx)
 
 	case unix.SYS_GETPRIORITY, unix.SYS_SETPRIORITY:
 		s.handlePriority(ctx, regs, prioSelectors)
@@ -911,13 +1054,109 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *syscall.P
 	case unix.SYS_PRLIMIT64:
 		s.handlePrlimit64(ctx, regs)
 
+	// VFS read-side (phase 2): fakeroot IDs, stat synthesis, openat/getdents/readlink/execve
+	case unix.SYS_GETUID, unix.SYS_GETEUID, unix.SYS_GETGID, unix.SYS_GETEGID:
+		s.handleGetID(ctx, regs)
+
+	case unix.SYS_GETRESUID, unix.SYS_GETRESGID:
+		s.handleGetres(ctx, regs)
+
+	case unix.SYS_GETGROUPS:
+		s.handleGetgroups(ctx, regs)
+
+	case unix.SYS_SETUID, unix.SYS_SETGID, unix.SYS_SETREUID, unix.SYS_SETREGID,
+		unix.SYS_SETRESUID, unix.SYS_SETRESGID, unix.SYS_SETFSUID, unix.SYS_SETFSGID:
+		s.handleSetID(ctx, regs)
+
+	case unix.SYS_SETGROUPS:
+		s.handleSetgroups(ctx, regs)
+
+	case unix.SYS_NEWFSTATAT, unix.SYS_STATX:
+		if ctx.Nr == unix.SYS_NEWFSTATAT {
+			s.handleNewfstatat(ctx, regs)
+		} else {
+			s.handleStatx(ctx, regs)
+		}
+
+	case unix.SYS_STAT, unix.SYS_LSTAT:
+		s.handleStatLegacy(ctx, regs)
+
+	case unix.SYS_FSTAT:
+		s.handleFstat(ctx, regs)
+
+	case unix.SYS_READLINK, unix.SYS_READLINKAT:
+		s.handleReadlink(ctx, regs)
+
+	case unix.SYS_OPEN:
+		s.handleOpen(ctx, regs)
+
+	case unix.SYS_OPENAT:
+		s.handleOpenat(ctx, regs)
+
+	case unix.SYS_OPENAT2:
+		s.handleOpenat2(ctx, regs)
+
+	case unix.SYS_GETDENTS64, unix.SYS_GETDENTS:
+		s.handleGetdents(ctx, regs)
+
+	case unix.SYS_LSEEK:
+		s.handleLseek(ctx, regs)
+
+	case unix.SYS_EXECVE, unix.SYS_EXECVEAT:
+		s.releaseRobustOnExec(ctx)
+		s.handleExecve(ctx, regs)
+
+	case unix.SYS_CREAT:
+		s.serveOpen(ctx, regs, atFDCWD, 0, unix.O_CREAT|unix.O_WRONLY|unix.O_TRUNC)
+
+	case unix.SYS_CLOSE:
+		s.handleClose(ctx)
+
+	case unix.SYS_CLOSE_RANGE:
+		s.handleCloseRange(ctx)
+
+	case unix.SYS_DUP, unix.SYS_DUP2, unix.SYS_DUP3:
+		s.handleDup(ctx)
+
+	case unix.SYS_FCNTL:
+		s.handleFcntl(ctx, regs)
+
+	case unix.SYS_STATFS:
+		s.substituteHostPath(ctx, regs, atFDCWD, 0, true, false)
+
+	case unix.SYS_INOTIFY_ADD_WATCH:
+		s.substituteHostPath(ctx, regs, atFDCWD, 1, ctx.Args[2]&unix.IN_DONT_FOLLOW == 0, false)
+
+	case unix.SYS_IOCTL:
+		s.handleIoctl(ctx, regs)
+
+	case unix.SYS_MMAP:
+		s.handleMmap(ctx, regs)
+
+	case unix.SYS_ACCESS, unix.SYS_FACCESSAT, unix.SYS_FACCESSAT2:
+		s.handleAccess(ctx, regs)
+
+	case unix.SYS_CHDIR, unix.SYS_FCHDIR:
+		s.handleChdir(ctx, regs)
+
+	case unix.SYS_GETCWD:
+		s.handleGetcwd(ctx, regs)
+
 	default:
+		if m, ok := mutations[ctx.Nr]; ok {
+			s.handleMutation(ctx, regs, m) // phase 2: read-only VFS
+			break
+		}
+		if errno, ok := refused[ctx.Nr]; ok {
+			s.intercept(ctx.Thread, regs, negErrno(errno))
+			break
+		}
+		if s.handleXattr(ctx, regs) {
+			break
+		}
 		if which, ok := pidSyscalls[ctx.Nr]; ok {
 			s.translatePIDs(ctx, regs, which)
 			break
-		}
-		if ctx.Nr == unix.SYS_FCNTL && s.handleFcntlPIDs(ctx, regs) {
-			break // other fcntl commands are not yet classified
 		}
 		if seccomp.Allowed(ctx.Nr, ctx.Args) {
 			break // explicitly classified as passthrough: not subject to the unknown-syscall policy
@@ -962,8 +1201,7 @@ func (s *supervisor) handlePrctl(ctx *simulation.SyscallCtx, regs *syscall.Ptrac
 		buf := make([]byte, 4)
 		binary.LittleEndian.PutUint32(buf, uint32(ctx.Process.Pdeathsig()))
 		s.intercept(ctx.Thread, regs, 0)
-		ctx.Thread.PendingWriteAddr = ctx.Args[1]
-		ctx.Thread.PendingWriteData = buf
+		ctx.Thread.StageWrite(ctx.Args[1], buf)
 
 	case unix.PR_SET_DUMPABLE:
 		// virtual only: a really non-dumpable guest would lock the supervisor out of its memory
@@ -990,8 +1228,7 @@ func (s *supervisor) handlePrctl(ctx *simulation.SyscallCtx, regs *syscall.Ptrac
 			v = 1
 		}
 		s.intercept(ctx.Thread, regs, 0)
-		ctx.Thread.PendingWriteAddr = ctx.Args[1]
-		ctx.Thread.PendingWriteData = binary.LittleEndian.AppendUint32(nil, v)
+		ctx.Thread.StageWrite(ctx.Args[1], binary.LittleEndian.AppendUint32(nil, v))
 
 	default:
 		// other prctl operations: passthrough

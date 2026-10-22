@@ -70,6 +70,8 @@ func (s *supervisor) handleForkClone(ctx context.Context, parentHostPID int, pro
 		child = simulation.NewChildProcess(childHostPID, proc, vid, flags)
 		s.sim.AddProcess(childHostPID, child)
 	}
+	s.sim.RetainDirCursors(child, proc)
+	s.inheritArena(parentHostPID, childHostPID) // before the child can run
 
 	// the kernel stored host TIDs where the guest asked for the new task's: the parent's copy is already written, the child's is written before its first stop
 	if flags&unix.CLONE_PARENT_SETTID != 0 {
@@ -103,7 +105,12 @@ func (s *supervisor) handleForkClone(ctx context.Context, parentHostPID int, pro
 // adoptExecThread handles execve by a non-leader thread: the kernel destroys the other threads and gives the caller the leader's thread ID, so the caller's identity and its pending execve exit stop move to the leader's tracer state.
 func (s *supervisor) adoptExecThread(leaderHostPID, formerHostTID int, leader *simulation.TracedThread) {
 	if former, ok := s.threads.LoadAndDelete(formerHostTID); ok {
-		s.sim.RemoveThread(former.(*simulation.Process))
+		thread := former.(*simulation.Process)
+		leader.Exec = thread.Thread().Exec // the image is the leader's from here on
+		releaseScratch(thread.Thread())
+		s.detachArena(formerHostTID)
+		s.sim.ReleaseFDs(thread)
+		s.sim.RemoveThread(thread)
 	}
 	if ch, ok := s.dispatchCh.Load(formerHostTID); ok {
 		select {
@@ -119,6 +126,9 @@ func (s *supervisor) adoptExecThread(leaderHostPID, formerHostTID int, leader *s
 // handleExit retires an exited or killed task.  When the initial process goes, so does everything else, as when a real init dies; its status is the simulation's.
 func (s *supervisor) handleExit(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, exitCode int, sig syscall.Signal, rusage syscall.Rusage) {
 	thread.SetExitRequested()
+	releaseScratch(thread)
+	s.detachArena(hostPID)
+	s.sim.ReleaseFDs(proc)
 	if t, ok := s.threads.LoadAndDelete(hostPID); ok {
 		s.sim.RemoveThread(t.(*simulation.Process))
 		return
@@ -146,44 +156,6 @@ func (s *supervisor) killGuest(hostPID int) {
 	if err := syscall.Kill(hostPID, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
 		slog.Error("kill guest process", "pid", hostPID, "err", err)
 	}
-}
-
-// injectSubreaper runs prctl(PR_SET_CHILD_SUBREAPER) in the initial process, in place of its first syscall, so that the kernel hands it the guest's orphans as it would a real init.  finishInjection then re-runs the displaced syscall.
-func (s *supervisor) injectSubreaper(hostPID int, thread *simulation.TracedThread, regs *syscall.PtraceRegs) {
-	saved := *regs
-	regs.Orig_rax, regs.Rax = unix.SYS_PRCTL, unix.SYS_PRCTL
-	regs.Rdi, regs.Rsi, regs.Rdx, regs.R10, regs.R8 = unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0
-	// ISOLATION: native prctl in the initial guest process.
-	// Checked against: the isolation invariant -- it changes only which supervised process adopts supervised orphans.
-	// Safe because: the effect is confined to the initial process's own descendants.
-	if err := s.ptraceSetRegs(hostPID, regs); err != nil {
-		slog.Error("PTRACE_SETREGS for subreaper injection", "pid", hostPID, "err", err)
-		s.wantSubreaper = false
-	} else {
-		s.displaced = &saved
-	}
-	thread.AwaitingPassthroughExit = true
-	s.ptraceSyscall(hostPID, 0) //nolint:errcheck
-}
-
-// finishInjection completes injectSubreaper at its exit stop: the guest's registers go back, rewound onto the syscall instruction.
-func (s *supervisor) finishInjection(hostPID int) {
-	if regs, err := s.ptraceGetRegs(hostPID); err == nil {
-		if regs.Rax == 0 {
-			s.sim.SetInitAdoptsOrphans()
-		} else {
-			slog.Warn("cannot make the initial process a child subreaper; orphans will not reach it", "errno", syscall.Errno(-int64(regs.Rax)))
-		}
-		restored := *s.displaced
-		restored.Rax = restored.Orig_rax
-		restored.Rip -= 2 // the length of the syscall instruction
-		if err := s.ptraceSetRegs(hostPID, &restored); err != nil {
-			slog.Error("PTRACE_SETREGS after subreaper injection", "pid", hostPID, "err", err)
-		}
-	}
-	s.displaced = nil
-	s.wantSubreaper = false
-	s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 }
 
 // umaskMu serializes the changes startWithUmask makes to the process's umask, which other simulations in the same process may be making too.

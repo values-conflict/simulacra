@@ -35,10 +35,9 @@ int main(void) {
 `)
 }
 
-// The guest starts with the umask simulacra was started with, not the supervisor's own 0, so that what it creates is not writable by everyone.  TestMain starts this process with 027.
+// The guest starts with the umask simulacra was started with, not the supervisor's own 0, so that what it creates is not writable by everyone.  TestMain starts this process with 027.  On Phase 1's tree the guest could create a file and the test checked its mode (0640, where 0000 would have made it 0666); from Phase 2 the tree refuses creation, so this checks the umask itself, and Phase 4 brings back a test of what the umask does to a created file.
 func TestGuestStartsWithTheStartupUmask(t *testing.T) {
 	runCGuest(t, `
-#include <fcntl.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -47,15 +46,6 @@ int main(void) {
 	mode_t mask = umask(0);
 	umask(mask);
 	if (mask != 027) { fprintf(stderr, "umask is %04o, want 0027\n", mask); return 10; }
-
-	char path[64];
-	snprintf(path, sizeof path, "/tmp/sim-umask-%d", (int)getpid());
-	int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0666);
-	if (fd < 0) return 12;
-	struct stat st;
-	fstat(fd, &st);
-	unlink(path);
-	if ((st.st_mode & 0777) != 0640) { fprintf(stderr, "created with %04o, want 0640\n", st.st_mode & 0777); return 13; }
 	return 0;
 }
 `)
@@ -212,7 +202,7 @@ int main(void) {
 	snprintf(path, sizeof path, "/proc/%d/mem", parent);
 	int fd = open(path, O_RDWR);
 	if (fd >= 0) { fprintf(stderr, "opened %s read-write\n", path); return 11; }
-	if (errno != EACCES && errno != EPERM) { fprintf(stderr, "open %s: %s\n", path, strerror(errno)); return 12; }
+	if (errno != EACCES && errno != EPERM && errno != EROFS) { fprintf(stderr, "open %s: %s\n", path, strerror(errno)); return 12; } /* EROFS from Phase 2 on: its tree takes no write-open */
 	return 0;
 }
 `)

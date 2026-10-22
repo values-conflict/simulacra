@@ -100,13 +100,8 @@ func (s *Simulation) Unshare(p *Process, flags uint64) {
 	if flags&cloneFiles != 0 {
 		s.UnshareFDs(p)
 	}
-}
-
-// UnshareFDs gives p a descriptor table of its own if it shares one.
-func (s *Simulation) UnshareFDs(p *Process) {
-	if p.fds.refCount > 1 {
-		p.fds.refCount--
-		p.fds = p.fds.clone()
+	if flags&cloneFS != 0 {
+		p.unshareFS()
 	}
 }
 

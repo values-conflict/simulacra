@@ -1,0 +1,407 @@
+//go:build linux
+
+// Running programs.  The kernel looks up two paths of its own accord when it runs a program, a script's interpreter and an ELF program's loader, and would look them up on the host.  The supervisor resolves them in the guest's view instead: it builds a script's argument vector as the kernel would, and where the guest's loader is not the very file the host holds at that path, it runs the guest's loader on the program.
+
+package ptrace
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"syscall"
+
+	"github.com/values-conflict/simulacra/pkg/simulation"
+	"github.com/values-conflict/simulacra/pkg/vfs"
+	"golang.org/x/sys/unix"
+)
+
+// maxInterpreters is the kernel's limit on scripts whose interpreters are scripts.
+const maxInterpreters = 5
+
+// execArg is an argument of a rewritten vector: the guest's own string at guest, or else text.
+type execArg struct {
+	text  string
+	guest uintptr
+}
+
+// execPlan is how the kernel is to be asked to run a program the guest named.
+type execPlan struct {
+	host string    // the file for the kernel to run
+	argv []execArg // replaces the guest's argv[0]; nil leaves the vector as it is
+	exec simulation.PendingExec
+}
+
+// planExec decides how to run target, which the guest named as named.  cwd anchors relative interpreter names.  held is a descriptor of the guest's own with no virtual path, whose permissions are the kernel's business.
+func (s *supervisor) planExec(target *vfs.Resolved, named, cwd string, argv0 execArg, opts vfs.ResolveOpts, held bool) (execPlan, error) {
+	var plan execPlan
+	cur, name := target, named
+	opts.Follow = true
+	lookup := func(interp string) (*vfs.Resolved, error) {
+		r, err := s.sim.VFS.Resolve(joinVPath(cwd, interp), opts)
+		if err != nil {
+			return nil, fmt.Errorf("interpreter %s: %w", interp, vfs.ErrnoOf(err))
+		}
+		return r, nil
+	}
+	var img image
+	for depth := 0; ; depth++ {
+		if depth > maxInterpreters {
+			return plan, syscall.ELOOP
+		}
+		if depth > 0 || !held {
+			if errno := executeErrno(cur, opts.Creds); errno != 0 {
+				return plan, errno
+			}
+		}
+		var err error
+		if img, err = readImage(cur.HostPath); err != nil {
+			return plan, err
+		}
+		if !img.script {
+			break
+		}
+		// the interpreter, its argument, and the script's name take the place of argv[0]
+		head := []execArg{{text: img.interp}}
+		if img.arg != "" {
+			head = append(head, execArg{text: img.arg})
+		}
+		head = append(head, execArg{text: name})
+		if plan.argv != nil {
+			head = append(head, plan.argv[1:]...)
+		}
+		plan.argv, name = head, img.interp
+		if cur, err = lookup(img.interp); err != nil {
+			return plan, err
+		}
+	}
+
+	plan.host = cur.HostPath
+	loaded := false
+	if img.native && img.interp != "" {
+		loader, err := lookup(img.interp)
+		if err != nil {
+			return plan, err
+		}
+		if !sameHostFile(img.interp, loader.HostPath) {
+			if cur.Magic {
+				return plan, fmt.Errorf("the guest's loader %s cannot be run on a program with no path: %w", img.interp, syscall.ENOENT)
+			}
+			if err := checkLoader(loader, opts.Creds); err != nil {
+				return plan, fmt.Errorf("loader %s: %w", img.interp, err)
+			}
+			first, rest := argv0, []execArg(nil)
+			if plan.argv != nil {
+				first, rest = plan.argv[0], plan.argv[1:]
+			}
+			head := []execArg{first}
+			if takesArgv0(loader.HostPath) {
+				head = append(head, execArg{text: "--argv0"}, first)
+			}
+			plan.argv = append(append(head, execArg{text: cur.VPath}), rest...)
+			plan.host, loaded = loader.HostPath, true
+		}
+	}
+
+	plan.exec.Path = cur.VPath
+	if !cur.Magic && (loaded || cur.HostPath != cur.VPath) {
+		plan.exec.Exe = cur.VPath
+	}
+	if comm := path.Base(named); truncateComm(comm) != truncateComm(path.Base(plan.host)) {
+		plan.exec.Comm = comm
+	}
+	return plan, nil
+}
+
+func truncateComm(name string) string { return name[:min(len(name), commLen)] }
+
+// executeErrno is why r may not be executed by creds, if it may not.
+func executeErrno(r *vfs.Resolved, creds *vfs.Creds) syscall.Errno {
+	if r.Mode&unix.S_IFMT != unix.S_IFREG || r.NobodyMayExecute() || !r.HasAccessPerm(creds, 0o111) || r.Mount != nil && r.Mount.NoExec {
+		return syscall.EACCES
+	}
+	return 0
+}
+
+// handleMmap refuses to map a file of a noexec mount as code, as execve refuses to run it.  Other mappings are the kernel's: one that is shared and writable needs a descriptor open for writing.
+func (s *supervisor) handleMmap(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+	if ctx.Args[2]&unix.PROT_EXEC == 0 || ctx.Args[3]&unix.MAP_ANONYMOUS != 0 {
+		return
+	}
+	e, ok := ctx.Process.GetFD(simulation.VirtualFD(int32(ctx.Args[4])))
+	if !ok || e.VFSPath == "" {
+		return
+	}
+	if r, err := s.sim.VFS.Resolve(e.VFSPath, resolveOpts(ctx.Process, true)); err == nil && r.Mount.NoExec {
+		s.intercept(ctx.Thread, regs, negErrno(syscall.EPERM))
+	}
+}
+
+// openProgram opens the host file of a program the guest is about to run.
+func openProgram(host string) (*os.File, error) {
+	// ISOLATION: open of a program file.
+	// Checked against: the supervisor file access rule -- host is what the VFS resolved, or one of the calling task's own descriptors.
+	// Safe because: opened read-only, without blocking, and only a regular file is read.
+	f, err := os.OpenFile(host, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
+	if err != nil {
+		return nil, vfs.ErrnoOf(err) // a program the supervisor cannot read cannot be supervised either
+	}
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		f.Close() //nolint:errcheck // read only
+		return nil, syscall.EACCES
+	}
+	return f, nil
+}
+
+// readImage reads what the program file at host says about how to run it.
+func readImage(host string) (image, error) {
+	f, err := openProgram(host)
+	if err != nil {
+		return image{}, err
+	}
+	defer f.Close() //nolint:errcheck // read only
+	img, errno := parseImage(f)
+	if errno != 0 {
+		return image{}, errno
+	}
+	return img, nil
+}
+
+// checkLoader reports why the guest's file cannot be run as an ELF loader.  Run directly, a script or a program with a loader of its own would have the kernel look names up on the host.
+func checkLoader(r *vfs.Resolved, creds *vfs.Creds) error {
+	if errno := executeErrno(r, creds); errno != 0 {
+		return errno
+	}
+	img, err := readImage(r.HostPath)
+	if err != nil {
+		return err
+	}
+	if !img.native || img.interp != "" {
+		return syscall.ELIBBAD
+	}
+	return nil
+}
+
+// takesArgv0 reports whether the loader at host can be told the program's argv[0] (glibc since 2.33, and musl).  Both spell the option's name out in their binaries.
+func takesArgv0(host string) bool {
+	f, err := openProgram(host)
+	if err != nil {
+		return false
+	}
+	defer f.Close() //nolint:errcheck // read only
+	var content bytes.Buffer
+	if _, err := content.ReadFrom(f); err != nil {
+		return false
+	}
+	return bytes.Contains(content.Bytes(), []byte("argv0"))
+}
+
+// sameHostFile reports whether the kernel, looking name up on the host, would find the file at resolved.
+func sameHostFile(name, resolved string) bool {
+	if !path.IsAbs(name) {
+		return false
+	}
+	// ISOLATION: stat of a host path that a guest program names as its ELF loader.
+	// Checked against: the supervisor file access rule -- nothing is read; the answer only decides whether the kernel's own lookup of the name would reach the file the guest's view holds.
+	// Safe because: when it would not, the kernel is never given that name to look up.
+	named, err := os.Stat(name)
+	if err != nil {
+		return false
+	}
+	// ISOLATION: stat of the resolved loader.
+	// Checked against: the supervisor file access rule -- resolved is what the VFS resolved.
+	// Safe because: only metadata is read.
+	held, err := os.Stat(resolved)
+	return err == nil && os.SameFile(named, held)
+}
+
+// ---- execve ------------------------------------------------------------------
+
+// handleExecve substitutes into execve(2) the program the kernel is to run, with the argument vector that takes, and records what the new image will be for its PTRACE_EVENT_EXEC stop.
+func (s *supervisor) handleExecve(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+	ctx.Thread.Exec = simulation.PendingExec{} // a failed execve must not leave its target to a later one
+	dirfd, pathArg, flags := atFDCWD, 0, uintptr(0)
+	if ctx.Nr == unix.SYS_EXECVEAT {
+		dirfd, pathArg, flags = ctx.Args[0], 1, ctx.Args[4]
+	}
+	vpath, byFD, ok := s.virtualPath(ctx, regs, dirfd, ctx.Args[pathArg], flags&unix.AT_EMPTY_PATH != 0)
+	if !ok {
+		return
+	}
+
+	var target *vfs.Resolved
+	named, held := vpath, false
+	if byFD { // runs the descriptor the guest already holds
+		fd := int32(dirfd)
+		named = fmt.Sprintf("/dev/fd/%d", fd)
+		if e, found := ctx.Process.GetFD(simulation.VirtualFD(fd)); found && e.VFSPath != "" {
+			if target, ok = s.resolve(ctx, regs, e.VFSPath, false); !ok {
+				return
+			}
+		} else if target, ok = heldProgram(ctx.HostPID, fd, named); ok {
+			held = true
+		} else {
+			return // the kernel's to refuse
+		}
+	} else {
+		if target, ok = s.resolve(ctx, regs, vpath, flags&unix.AT_SYMLINK_NOFOLLOW == 0); !ok {
+			return
+		}
+		if target.IsSymlink {
+			s.intercept(ctx.Thread, regs, negErrno(syscall.ELOOP))
+			return
+		}
+		// a script's interpreter is given the name as the guest wrote it, where that means the same to it
+		if raw, errno := readPath(ctx.ReadMem, ctx.Args[pathArg]); errno == 0 && raw != "" && (atCWD(dirfd) || raw[0] == '/') {
+			named = raw
+		}
+	}
+
+	argv0, errno := argvHead(ctx.ReadMem, ctx.Args[pathArg+1])
+	if errno != 0 {
+		s.intercept(ctx.Thread, regs, negErrno(errno))
+		return
+	}
+	plan, err := s.planExec(target, named, ctx.Process.CWD(), argv0, resolveOpts(ctx.Process, true), held)
+	if err != nil {
+		s.intercept(ctx.Thread, regs, negErrno(vfs.ErrnoOf(err)))
+		return
+	}
+	if byFD && plan.argv == nil {
+		plan.exec.Comm = "" // the kernel names it from the descriptor
+		ctx.Thread.Exec = plan.exec
+		return
+	}
+	if plan.argv != nil && !s.redirectArgv(ctx, regs, pathArg+1, plan.argv) {
+		return
+	}
+	if s.redirectPath(ctx, regs, pathArg, plan.host) {
+		ctx.Thread.Exec = plan.exec
+	}
+}
+
+// heldProgram describes the file open as fd in the task hostPID, which the VFS did not open.
+func heldProgram(hostPID int, fd int32, vpath string) (*vfs.Resolved, bool) {
+	host := fmt.Sprintf("/proc/%d/fd/%d", hostPID, fd)
+	// ISOLATION: stat of a guest descriptor through the host's /proc.
+	// Checked against: the supervisor file access rule -- the path is built from a supervised task ID and a number.
+	// Safe because: it leads only to what the guest already holds open.
+	info, err := os.Stat(host)
+	if err != nil {
+		return nil, false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || info.Mode()&fs.ModeDir != 0 {
+		return nil, false
+	}
+	return &vfs.Resolved{VPath: vpath, HostPath: host, Magic: true, Info: info, Mode: st.Mode, UID: st.Uid, GID: st.Gid}, true
+}
+
+// argvHead returns argv[0] of the vector at addr, which may be null or empty.
+func argvHead(read func(uintptr, []byte) error, addr uintptr) (execArg, syscall.Errno) {
+	if addr == 0 {
+		return execArg{}, 0
+	}
+	var word [8]byte
+	if err := read(addr, word[:]); err != nil {
+		return execArg{}, syscall.EFAULT
+	}
+	return execArg{guest: uintptr(binary.LittleEndian.Uint64(word[:]))}, 0
+}
+
+// readPointers reads the null-terminated array of pointers at addr (null itself being empty), E2BIG beyond limit entries.
+func readPointers(read func(uintptr, []byte) error, addr uintptr, limit int) ([]uintptr, syscall.Errno) {
+	var out []uintptr
+	var chunk [512]byte
+	for addr != 0 {
+		at := addr + uintptr(8*len(out))
+		// never past the page the terminator might end in, though one entry may straddle two
+		n := max(8, min(len(chunk), int(pageSize-at%pageSize))&^7)
+		if err := read(at, chunk[:n]); err != nil {
+			return nil, syscall.EFAULT
+		}
+		for b := chunk[:n]; len(b) > 0; b = b[8:] {
+			p := uintptr(binary.LittleEndian.Uint64(b))
+			if p == 0 {
+				return out, 0
+			}
+			if len(out) == limit {
+				return nil, syscall.E2BIG
+			}
+			out = append(out, p)
+		}
+	}
+	return out, 0
+}
+
+// redirectArgv points argument i of the current syscall at a copy of the vector it names, with head in place of the first entry.
+func (s *supervisor) redirectArgv(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, i int, head []execArg) bool {
+	rest, errno := readPointers(ctx.ReadMem, ctx.Args[i], argvSlotSize/8)
+	if errno != 0 {
+		s.intercept(ctx.Thread, regs, negErrno(errno))
+		return false
+	}
+	if len(rest) > 0 {
+		rest = rest[1:]
+	}
+	strings := 8 * (len(head) + len(rest) + 1) // where the new strings start, after the array
+	size := strings
+	for _, a := range head {
+		if a.guest == 0 {
+			size += len(a.text) + 1
+		}
+	}
+	kind := scratchArgv
+	if size <= pathSlotSize { // as nearly all are: spare the few large slots, which many threads spawning at once would exhaust
+		kind = scratchPath
+	}
+	view, addr, ok := s.scratch(ctx, regs, kind, size)
+	if !ok {
+		return false
+	}
+	pointers := make([]byte, 0, strings)
+	for _, a := range head {
+		p := a.guest
+		if p == 0 {
+			p = addr + uintptr(strings)
+			strings += copy(view[strings:], a.text)
+			view[strings] = 0
+			strings++
+		}
+		pointers = binary.LittleEndian.AppendUint64(pointers, uint64(p))
+	}
+	for _, p := range rest {
+		pointers = binary.LittleEndian.AppendUint64(pointers, uint64(p))
+	}
+	copy(view, binary.LittleEndian.AppendUint64(pointers, 0))
+	setArg(ctx.Thread, regs, i, uint64(addr))
+	return true
+}
+
+// applyExecTransition applies what execve does to a process's identity for the program at the virtual path name ("" if it has none): SUID sets euid = suid = file uid; SGID on a regular file sets egid = sgid = file gid; fsuid/fsgid track them.  nosuid mounts suppress the transition.  The new image is dumpable unless its identity changed.
+func (s *supervisor) applyExecTransition(proc *simulation.Process, name string) {
+	dumpable := 1
+	defer func() { proc.SetDumpable(dumpable) }()
+	if name == "" {
+		return
+	}
+	r, err := s.sim.VFS.Resolve(name, resolveOpts(proc, true))
+	if err != nil || r.Mount.NoSUID {
+		return
+	}
+	c := proc.Creds()
+	if r.Mode&unix.S_ISUID != 0 && c.VirtualEUID != r.UID {
+		c.VirtualEUID, dumpable = r.UID, 0
+	}
+	if r.Mode&unix.S_ISUID != 0 {
+		c.VirtualSUID, c.VirtualFsUID = r.UID, r.UID
+	}
+	if r.Mode&unix.S_ISGID != 0 && r.Mode&unix.S_IFMT == unix.S_IFREG {
+		if c.VirtualEGID != r.GID {
+			dumpable = 0
+		}
+		c.VirtualEGID, c.VirtualSGID, c.VirtualFsGID = r.GID, r.GID, r.GID
+	}
+}

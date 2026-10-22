@@ -12,8 +12,10 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -175,6 +177,13 @@ type runFlags struct {
 	envClear bool
 	ulimits  []string
 	pid      string
+
+	root     []string
+	overlay  []string
+	user     string
+	inMemory bool
+	readOnly bool
+	workdir  string
 }
 
 // register declares the run subcommand's flags, bound to f.
@@ -187,7 +196,17 @@ func (f *runFlags) register(flags *pflag.FlagSet) {
 	flags.BoolVar(&f.envClear, "env-clear", false, "start the guest from an empty environment instead of simulacra's")
 	flags.StringArrayVar(&f.ulimits, "ulimit", nil, "initial resource limit as name=soft[:hard], -1 for unlimited (repeatable)")
 	flags.StringVar(&f.pid, "pid", "", "PID namespace: host shows the guest real host PIDs (default: virtual)")
-	singleValued(flags, "unknown-syscall", "pid")
+	flags.StringArrayVar(&f.root, "root", nil,
+		"rootfs base directory (supports :ro/:rw suffix).  Without --root the host / is the base layer")
+	flags.StringArrayVar(&f.overlay, "overlay", nil,
+		"overlay directory layered above the base (repeatable, left-to-right; supports :ro/:rw suffix)")
+	flags.StringVar(&f.user, "user", "", "virtual identity for the guest as UID:GID (default: 0:0, virtual root)")
+	flags.BoolVar(&f.inMemory, "in-memory", false, "add a writable in-memory tmpfs as the topmost / overlay layer")
+	flags.BoolVar(&f.readOnly, "read-only", false, "mount the guest VFS read-only (the phase 2 default for mutations is EROFS regardless)")
+	flags.StringVarP(&f.workdir, "workdir", "w", "", "guest initial working directory (virtual path; resolved through the VFS)")
+	singleValued(flags, "unknown-syscall", "pid", "user", "workdir")
+	// the other tools' name for it: sharing the value makes giving both a duplicate too
+	flags.AddFlag(&pflag.Flag{Name: "chdir", Usage: "alias for --workdir", Value: flags.Lookup("workdir").Value, Hidden: true})
 }
 
 func newRunCmd(global *globalFlags) *cobra.Command {
@@ -242,6 +261,11 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 	}
 
 	// --log-output
+	if out := f.global.logOutput; out != "" && out != "-" {
+		if err := explicitPath(out); err != nil {
+			return fmt.Errorf("--log-output: %w", err)
+		}
+	}
 	handler, closeLog, err := newLogHandler(f.global.logOutput, logLevel)
 	if err != nil {
 		return err
@@ -267,6 +291,34 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 	if err := f.apply(&cfg, os.Environ()); err != nil {
 		return err
 	}
+
+	// --root / --overlay: the rootfs stack.  --overlay flags stack on top, left-to-right, last = topmost.  The "exactly one non-overlay dst=/ mount" rule (DESIGN.md, §CLI and library UX conventions) is enforced by simulation.BuildVFS with the canonical startup error, for any destination and any combination of mount flags -- the CLI does not pre-check it (a flag-count check would only see --root x --root, not e.g. --root + a future --mount colliding at the same dst)
+	var mounts []simulation.MountSpec
+	for _, r := range f.root {
+		ms, err := rootMount("--root", r)
+		if err != nil {
+			return err
+		}
+		mounts = append(mounts, ms)
+	}
+	for i, o := range f.overlay {
+		ms, err := rootMount("--overlay", o)
+		if err != nil {
+			return err
+		}
+		if i < len(f.overlay)-1 && ms.ReadOnly != nil && !*ms.ReadOnly {
+			slog.Info(fmt.Sprintf("overlay %s: :rw has no effect -- writes go to the upper layer, not to this layer", ms.Source))
+		}
+		mounts = append(mounts, ms.AsOverlay())
+	}
+	cfg.Mounts = mounts
+	cfg.ReadOnly = f.readOnly
+	if f.workdir != "" {
+		if err := explicitPath(f.workdir); err != nil {
+			return fmt.Errorf("--workdir: %w", err)
+		}
+	}
+	cfg.Workdir = f.workdir
 
 	signals, stopSignals := proxiedSignals()
 	defer stopSignals()
@@ -336,7 +388,80 @@ func (f *runFlags) apply(cfg *simulation.Config, host []string) error {
 	default:
 		return fmt.Errorf("invalid --pid value '%s'; only 'host' is accepted", f.pid)
 	}
+
+	if f.inMemory {
+		return errors.New("--in-memory is not implemented yet: it arrives with tmpfs mounts (PHASES.md, Phase 3)")
+	}
+
+	// the zero identity is the default: virtual root
+	if f.user != "" {
+		var err error
+		if cfg.VirtualUID, cfg.VirtualGID, err = parseUser(f.user); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// parseUser parses a --user value, which names both IDs numerically.
+func parseUser(v string) (uid, gid uint32, err error) {
+	user, group, found := strings.Cut(v, ":")
+	if !found {
+		return 0, 0, fmt.Errorf("invalid --user value '%s': GID is required; use UID:GID format (e.g. 1000:1000)", v)
+	}
+	var ids [2]uint32
+	for i, part := range []string{user, group} {
+		n, err := strconv.ParseUint(part, 10, 32)
+		switch {
+		case errors.Is(err, strconv.ErrRange):
+			return 0, 0, fmt.Errorf("invalid --user value '%s': UID/GID exceeds uint32 maximum (4294967295)", v)
+		case err == nil:
+			ids[i] = uint32(n)
+		case strings.TrimLeft(part, "-+.0123456789") == "":
+			return 0, 0, fmt.Errorf("invalid --user value '%s': UID and GID must be non-negative integers", v)
+		default:
+			return 0, 0, fmt.Errorf("invalid --user value '%s': username lookup is not yet supported; use numeric UID:GID (e.g. 0:0)", v)
+		}
+	}
+	return ids[0], ids[1], nil
+}
+
+// explicitPath checks that a path-valued flag says what kind of path it holds: a bare name could be meant either way.
+func explicitPath(path string) error {
+	switch {
+	case path == ".", path == "..", strings.HasPrefix(path, "/"), strings.HasPrefix(path, "./"), strings.HasPrefix(path, "../"):
+		return nil
+	}
+	return fmt.Errorf("ambiguous path '%s': use './%s' for relative to workdir or '/%s' for absolute", path, path, path)
+}
+
+// rootMount parses a --root or --overlay value into a bind mount at / of the host directory it names.  A :ro or :rw suffix sets the mount's mode, which otherwise follows --read-only.
+func rootMount(flag, value string) (simulation.MountSpec, error) {
+	path, suffix := value, ""
+	if i := strings.LastIndexByte(value, ':'); i > 0 {
+		path, suffix = value[:i], value[i+1:]
+		if suffix != "ro" && suffix != "rw" {
+			return simulation.MountSpec{}, fmt.Errorf("%s %s: unrecognized suffix %q; valid: :ro, :rw", flag, value, suffix)
+		}
+	}
+	if err := explicitPath(path); err != nil {
+		return simulation.MountSpec{}, fmt.Errorf("%s: %w", flag, err)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return simulation.MountSpec{}, fmt.Errorf("%s %s: %w", flag, path, err)
+	}
+	if fi, err := os.Stat(abs); err != nil || !fi.IsDir() {
+		return simulation.MountSpec{}, fmt.Errorf("%s %s: not a directory", flag, path)
+	}
+	ms := simulation.BindMount(abs, "/")
+	switch suffix {
+	case "ro":
+		ms = ms.RO()
+	case "rw":
+		ms = ms.RW()
+	}
+	return ms, nil
 }
 
 // shimMain is the pre-exec guest shim entry point.  It exists in the binary from Phase 0 (per §The Shim) but is never reached until Phase 5 switches from pure ptrace to seccomp-unotify and activates the re-exec path.

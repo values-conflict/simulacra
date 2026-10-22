@@ -114,15 +114,15 @@ jobs:
         # this exercises load-bearing platform code that can vary by Go version.
         run: go test -tags posix_trap -coverpkg=./... -race -count=1 ./... -args -test.gocoverdir="$GOCOVERDIR"
 
-      # Both smoke steps below are intentionally minimal: they test the simplest
-      # observable correctness property (virtual PID == 1) so they run fast and
-      # have no external dependencies. As more features land, add trivial new
-      # assertions to whichever step is the right home -- keep them one-liners
-      # that are obviously correct and obviously catch a real regression.
+      # All smoke steps below are intentionally minimal: they test the simplest observable correctness properties so they run fast and have no external dependencies.
+      # As more features land, add trivial new assertions to whichever step is the right home -- keep them one-liners that are obviously correct and obviously catch a real regression.
+      # Contract: DESIGN.md §CI/CD §Platform (pass-through-differential, fixture-free); adding a line is part of phase sign-off (PHASES.md).
       - name: simulacra run
         # Built with -cover so the binary contributes to the coverage merge.
         run: |
           go build -cover -covermode=atomic -o /tmp/simulacra .
+
+          # Phase 1 (ptrace): virtual PID == 1 (host pid isn't / can't possibly be)
           pid="$(/tmp/simulacra run sh -c 'echo $$' 2>/dev/null)"
           [ "$pid" = 1 ]
           # shells branch on wait: a broken PID translation takes the wrong branch
@@ -133,6 +133,37 @@ jobs:
           rc=0
           /tmp/simulacra run sh -c 'sleep 60 >/dev/null 2>&1 & exit 3' 2>/dev/null || rc=$?
           [ "$rc" = 3 ]
+
+          # Phase 2 (VFS): the guest's UID is the *virtual* one, in both directions -- 0:0 must not fall through to the host identity, and a non-root identity must not fall through to root (or to the host).
+          [ "$(/tmp/simulacra run id 2>/dev/null)" = 'uid=0(root) gid=0(root) groups=0(root)' ]
+          # the numbers only: a name is whatever the host's name service says of one (on the runners, `id` shows 1234 and 5678 as names, too), which is not the simulation's to decide
+          [ "$(/tmp/simulacra run --user 1234:5678 sh -c 'id -u; id -g; id -G' 2>/dev/null | tr '\n' ' ')" = '1234 5678 5678 ' ]
+
+          # Phase 2 (VFS): /dev is the synthetic devtmpfs, whose listing no host /dev matches, and its devices take writes though the tree is read-only
+          [ "$(/tmp/simulacra run ls /dev 2>/dev/null | tr '\n' ' ')" = 'console fd full kmsg mapper mqueue net null ptmx pts random shm stderr stdin stdout tty urandom zero ' ]
+          [ "$(/tmp/simulacra run sh -c 'echo x >/dev/null && echo through | cat /dev/stdin' 2>/dev/null)" = through ]
+          # the tree cannot be changed, and says so the way a read-only mount does
+          [ "$(/tmp/simulacra run sh -c 'mkdir -p /tmp && ! touch /tmp/new && echo refused' 2>/dev/null)" = refused ]
+
+          # Phase 2 (VFS): an overlay's files are read where the host has none
+          mkdir -p /tmp/smoke-overlay
+          echo overlaid >/tmp/smoke-overlay/simulacra-smoke
+          [ "$(/tmp/simulacra run --overlay /tmp/smoke-overlay:ro cat /simulacra-smoke 2>/dev/null)" = overlaid ]
+          # and a file opened to be read cannot be written by reopening the descriptor through /proc, however often
+          [ "$(/tmp/simulacra run sh -c 'exec 3</tmp/smoke-overlay/simulacra-smoke 4</proc/self/fd/3; echo x 2>/dev/null >>/proc/self/fd/4 || echo refused' 2>/dev/null)" = refused ]
+          [ "$(cat /tmp/smoke-overlay/simulacra-smoke)" = overlaid ]
+
+          # Phase 2 (VFS): the supervisor runs scripts' interpreters itself, and must name the script as the kernel would
+          printf '#!/bin/sh\necho "$0"\n' > /tmp/smoke-script
+          chmod +x /tmp/smoke-script
+          ln -sf smoke-script /tmp/smoke-link
+          [ "$(/tmp/simulacra run /tmp/smoke-link 2>/dev/null)" = /tmp/smoke-link ]
+
+          # Phase 2 (VFS): --root confines the guest, so a command that is only on the host is not found
+          mkdir -p /tmp/empty-root
+          rc=0
+          /tmp/simulacra run --root /tmp/empty-root sh -c true 2>/dev/null || rc=$?
+          [ "$rc" = 127 ]
 
       - name: simulacra-ptrace-run
         # Regression guard: supervisor library must work without Bootstrap().

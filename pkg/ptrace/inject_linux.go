@@ -1,0 +1,175 @@
+//go:build linux
+
+// Syscall injection: setup the supervisor runs inside a new process image, in place of (and before) the image's first syscall.  At that point the task is the only one using its address space and has installed no signal handlers, so nothing of the guest's can observe or interrupt the sequence.
+
+package ptrace
+
+import (
+	"log/slog"
+	"syscall"
+
+	"github.com/values-conflict/simulacra/pkg/simulation"
+	"golang.org/x/sys/unix"
+)
+
+// injectedCall is one syscall of an injection.
+type injectedCall struct {
+	// prepare returns the syscall to run, or ok=false to skip it.  regs are the displaced syscall's.
+	prepare func(regs *syscall.PtraceRegs) (nr uintptr, args [6]uint64, ok bool)
+	// finish receives the kernel's return value
+	finish func(result int64)
+}
+
+// injection is the state of a sequence in progress, owned by the task's B_pid goroutine.
+type injection struct {
+	displaced syscall.PtraceRegs // the guest syscall being stood in for
+	pending   []injectedCall     // the head is in flight
+}
+
+// loadCall points regs at the next call that wants to run, discarding those that do not, and reports whether there is one.
+func (in *injection) loadCall(regs *syscall.PtraceRegs) bool {
+	for ; len(in.pending) > 0; in.pending = in.pending[1:] {
+		nr, args, ok := in.pending[0].prepare(&in.displaced)
+		if !ok {
+			continue
+		}
+		regs.Orig_rax, regs.Rax = uint64(nr), uint64(nr)
+		for i, v := range args {
+			*argReg(regs, i) = v
+		}
+		return true
+	}
+	return false
+}
+
+// startSetup begins the setup of a new image at the entry stop of its first syscall, reporting whether it took the stop over.
+func (s *supervisor) startSetup(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, regs *syscall.PtraceRegs) bool {
+	if _, due := s.needsSetup.LoadAndDelete(hostPID); !due {
+		return false
+	}
+	in := &injection{displaced: *regs}
+	if hostPID == s.initHostPID && s.wantSubreaper {
+		s.wantSubreaper = false
+		in.pending = append(in.pending, s.subreaperCall())
+	}
+	in.pending = append(in.pending, s.scratchCalls(hostPID, proc)...)
+	if name, ok := s.comms.LoadAndDelete(hostPID); ok {
+		in.pending = append(in.pending, s.commCall(hostPID, proc, name.(string)))
+	}
+
+	next := *regs
+	if !in.loadCall(&next) {
+		return false
+	}
+	if err := s.ptraceSetRegs(hostPID, &next); err != nil {
+		slog.Error("PTRACE_SETREGS for injection", "pid", hostPID, "err", err)
+		return false
+	}
+	s.injections.Store(hostPID, in)
+	thread.AwaitingPassthroughExit = true
+	s.ptraceSyscall(hostPID, 0) //nolint:errcheck
+	return true
+}
+
+// injectionEntry resumes the entry stop of an injected call, whose registers are already in place.
+func (s *supervisor) injectionEntry(hostPID int, thread *simulation.TracedThread) bool {
+	if _, ok := s.injections.Load(hostPID); !ok {
+		return false
+	}
+	thread.AwaitingPassthroughExit = true
+	s.ptraceSyscall(hostPID, 0) //nolint:errcheck
+	return true
+}
+
+// injectionExit collects an injected call's result, then rewinds the task onto its syscall instruction: to run the next call, or finally the guest's own.
+func (s *supervisor) injectionExit(hostPID int) bool {
+	v, ok := s.injections.Load(hostPID)
+	if !ok {
+		return false
+	}
+	in := v.(*injection)
+	if regs, err := s.ptraceGetRegs(hostPID); err == nil {
+		in.pending[0].finish(int64(regs.Rax))
+		in.pending = in.pending[1:]
+
+		next := in.displaced
+		if !in.loadCall(&next) {
+			next = in.displaced
+			next.Rax = next.Orig_rax
+			s.injections.Delete(hostPID)
+		}
+		next.Rip -= 2 // the length of the syscall instruction
+		if err := s.ptraceSetRegs(hostPID, &next); err != nil {
+			slog.Error("PTRACE_SETREGS after injection", "pid", hostPID, "err", err)
+		}
+	} else {
+		s.injections.Delete(hostPID)
+	}
+	s.ptraceSyscall(hostPID, 0) //nolint:errcheck
+	return true
+}
+
+// stackString puts str, NUL-terminated, in the unused stack of a new image's only task, returning its address and the function that restores what was there.
+func (s *supervisor) stackString(hostPID int, regs *syscall.PtraceRegs, str string) (addr uintptr, restore func() error, err error) {
+	addr = uintptr(regs.Rsp) - 512
+	saved := make([]byte, len(str)+1)
+	if err := s.readMem(hostPID, addr, saved); err != nil {
+		return 0, nil, err
+	}
+	if err := s.writeMem(hostPID, addr, append([]byte(str), 0)); err != nil {
+		return 0, nil, err
+	}
+	return addr, func() error { return s.writeMem(hostPID, addr, saved) }, nil
+}
+
+// commLen is the longest task name the kernel keeps (TASK_COMM_LEN, less its NUL).
+const commLen = 15
+
+// commCall gives a new image the task name its guest path implies, where the kernel took one from the path the supervisor substituted.
+func (s *supervisor) commCall(hostPID int, proc *simulation.Process, name string) injectedCall {
+	var restore func() error
+	failed := func(err error) {
+		slog.Debug("cannot set the task name", "pid", proc.VirtualPID(), "name", name, "err", err)
+	}
+	return injectedCall{
+		prepare: func(regs *syscall.PtraceRegs) (uintptr, [6]uint64, bool) {
+			addr, undo, err := s.stackString(hostPID, regs, name[:min(len(name), commLen)])
+			if err != nil {
+				failed(err)
+				return 0, [6]uint64{}, false
+			}
+			restore = undo
+			// ISOLATION: native prctl in the guest process.
+			// Checked against: the isolation invariant -- it changes only the calling task's own name.
+			// Safe because: the effect is confined to the supervised task.
+			return unix.SYS_PRCTL, [6]uint64{unix.PR_SET_NAME, uint64(addr)}, true
+		},
+		finish: func(result int64) {
+			if err := restore(); err != nil {
+				failed(err)
+			}
+			if result != 0 {
+				failed(syscall.Errno(-result))
+			}
+		},
+	}
+}
+
+// subreaperCall makes the initial process the kernel's child subreaper, so that it is handed the guest's orphans as a real init would be.
+func (s *supervisor) subreaperCall() injectedCall {
+	return injectedCall{
+		prepare: func(*syscall.PtraceRegs) (uintptr, [6]uint64, bool) {
+			// ISOLATION: native prctl in the initial guest process.
+			// Checked against: the isolation invariant -- it changes only which supervised process adopts supervised orphans.
+			// Safe because: the effect is confined to the initial process's own descendants.
+			return unix.SYS_PRCTL, [6]uint64{unix.PR_SET_CHILD_SUBREAPER, 1}, true
+		},
+		finish: func(result int64) {
+			if result != 0 {
+				slog.Warn("cannot make the initial process a child subreaper; orphans will not reach it", "errno", syscall.Errno(-result))
+				return
+			}
+			s.sim.SetInitAdoptsOrphans()
+		},
+	}
+}

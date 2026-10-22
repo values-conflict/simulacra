@@ -104,5 +104,5 @@ func (rt *Runtime) Run(ctx context.Context, binary string, args ...string) (*sim
 	if err != nil {
 		return nil, err
 	}
-	return runSim(ctx, sim, binary, args)
+	return runSim(ctx, sim, binary, args, false)
 }

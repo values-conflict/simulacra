@@ -29,12 +29,23 @@
 
 - (Phase 11) given the key to env var mapping for plugins, we should probably reject any ambiguous duplicates the same way we reject exact duplicates
 
-- (Phase 2+) should we support a `--verbose` flag as an alias for `--log-level=info`? (the `--debug` alias already shipped in Phase 1; evaluate the pros and cons of an info-level flag)
-
 - (Phase 3) best-effort size quotas for `type=bind` mounts (tmpfs already has `size=`)? is the complexity worth it?
 
-- (Phase 2) if a `.simulacra-residual.json` on disk gets a newer version, gets externally modified, or gets corrupted during a simulation run, what happens to that mount point? decide and spec it
-  - see PHASES.md, Phase 2 → "Blocking decisions"
+- (Phase 4) the Residual is JSON, so it cannot record a path or attribute name that is not UTF-8, and such writes fail EILSEQ -- keep refusing them, or define an encoding for them (a format version bump)?
+
+- (Phase 2) the supervisor is non-dumpable, as on `main`, so that a guest cannot write its memory through `/proc/<pid>/mem` (where the kernel's ptrace scope is 0) or open what it holds through `/proc/<pid>/fd/N`, but path substitution has the guest's own kernel open `/proc/<supervisor pid>/fd/N`, so these fail EACCES: opening `/dev/stdout`, `/dev/stderr` or `/proc/self/fd/N` for writing (`echo hi > /dev/stdout`, `tee /dev/stdout`; reading works), changing the owner, mode or times of a descriptor that is not a file of the tree (a pipe, a memfd, a standard descriptor), and connecting to a unix socket whose host path is longer than an address holds -- accept that until `SECCOMP_IOCTL_NOTIF_ADDFD` replaces the substitution (Phase 8), or make the supervisor dumpable again until then and accept that a guest can write its memory, or substitute some other way sooner (a helper process that holds only the files to be opened, so that the supervisor itself can be non-dumpable)?
+  - a way out of `--root` as well as a memory write, if left dumpable: the descriptors reachable through `/proc/<supervisor pid>/fd/N` include the directory handles of the layer roots, which `..` is not confined from
+  - the cost is not narrow in the target environment: `/dev/stdout` is where container images send logs (the official nginx image links its access log to it)
+  - the tests accept EACCES for those calls (`PINNED` in `TestPathSyscalls` and `TestDescriptorsCannotChangeTheTree`, never EROFS, which is the answer for a file of the tree) and `TestUnixSockets` skips its long-path variant; making the supervisor dumpable is `protectSupervisor()` in `pkg/supervisor/run_linux.go`, and those expectations then tighten to success
+
+- (Phase 3, 5) only `SECCOMP_IOCTL_NOTIF_ADDFD` hands a guest a descriptor that the supervisor holds, and it is scheduled for Phase 8, yet Phase 3 serves in-memory files from such descriptors, and Phase 5 cannot substitute the path of an `open` under `FLAG_CONTINUE` -- bring injection forward to the phase that first needs it, or avoid needing it: for Phase 3, by having the guest's kernel open the supervisor's `memfd` through `/proc` (untried), and for Phase 5, by keeping a `ptrace` stop on syscalls whose paths are substituted?
+  - injection could not serve `chdir`, `statfs`, or the extended attribute calls, whose paths are substituted too
+  - see PHASES.md, Phase 3 and Phase 5 → "Blocking decisions"
+
+- (Phase 5) under `--root` and `--overlay`, a guest can still get the host's ELF loader or `#!` interpreter run by rewriting a `memfd` between the supervisor reading it and the kernel executing it -- leave that to the Landlock backstop planned for this phase, check what was mapped after the `exec` and kill on a mismatch, or refuse to execute files the guest can write?
+  - see PHASES.md, Phase 5 → "Blocking decisions"
+
+- time virtualization (DESIGN §Time Virtualization) and virtual kernel keyrings are specified but no phase delivers them -- where do they go?
 
 - (Phase 2+) 32-bit syscalls are refused (ENOSYS), so 32-bit programs cannot run, because the supervisor knows only the native table -- leave it so, or support i386 guests some day?
 
@@ -42,11 +53,6 @@
 - (Phase 10+) the live-view FUSE subcommand placement is TBD in DESIGN (`simulacra fuse --attach` vs `simulacra mount` vs `simulacractl fuse` vs a daemon API call) -- settle it with daemon mode
 
 - would a flag on `simulacra fuse` to expose only a sub-hierarchy of the simulation's mount set be convenient, or too magical?
-  - (Phase 2) relatedly, if at run time we only want a subdirectory of a given mount (eg a plugin-backed mount), is there a generic way we should handle that?
-    - the `Mount` type lands in Phase 2 -- see PHASES.md, Phase 2 → "Blocking decisions"
-
-- (Phase 2) does `encoding/json/v2` change the Residual forward-compat calculus? (its unknown-field handling might let certain changes land without a version bump, or change how we enforce the existing rules)
-  - see PHASES.md, Phase 2 → "Blocking decisions"
 
 - (Phase 8) confirm and document that DNS needs no special handling -- it's "just" networking, all userspace
 - (Phase 8) the `--network` flag design is TBD in DESIGN (must be defined in terms of the two-tier architecture, not borrowed from Docker) -- specify it when networking lands
@@ -57,13 +63,8 @@
   - relatedly, the daemon-mode subcommand naming is unsettled (`simulacra construct` is a candidate; nothing committed)
 
 - (Phase 4+) should we add a flag for shimming `/etc/passwd` additions directly (format TBD) -- ala `nss_wrapper`, but via simulacra instead of `LD_PRELOAD`?
-  - (Phase 2) what effect would that have on the design of VFS? (the ability to synthesize content completely or partially)
-    - what would be the expected behavior when the file is opened and written?  does that write get blocked?  what gets persisted?
-    - if it's a plugin that provided this behavior, how would that work?  would the plugin decide whether writes are allowed and how that gets persisted?
-    - see PHASES.md, Phase 2 → "Blocking decisions"
 
-- (Phase 2) we're emulating the kernel's limitation mechanisms pretty faithfully (a user with no privileges can't escalate, for example) -- what would a "permissive" mode look like where things like UID escalation just work, bypassing all EPERM checks, as an opt-in feature per-simulation?
-  - (Phase 11) possible future work: a synthetic `sudo`, or an injected permissive `/etc/sudoers`, via a shorthand flag
-  - (Phase 11) synthetic commands might be a good new plugin use case, especially ones that change permissions/privileges before executing, so `sudo` could be fully implemented in terms of a plugin and automatically shadow any in-`PATH` version
-  - (Phase 11) it would also be interesting if "permissive mode" were a plugin instead, so it doesn't even exist in the core binary's codepaths (feels safer for the security model)
-  - see PHASES.md, Phase 2 → "Blocking decisions" (for the Phase 2 hook-shape half of this question)
+- (Phase 11) what would a "permissive" mode look like, where things like UID escalation just work, bypassing all EPERM checks, as an opt-in feature per-simulation?
+  - possible future work: a synthetic `sudo`, or an injected permissive `/etc/sudoers`, via a shorthand flag
+  - synthetic commands might be a good new plugin use case, especially ones that change permissions/privileges before executing, so `sudo` could be fully implemented in terms of a plugin and automatically shadow any in-`PATH` version
+  - it would also be interesting if "permissive mode" were a plugin instead, so it doesn't even exist in the core binary's codepaths (feels safer for the security model)

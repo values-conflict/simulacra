@@ -121,6 +121,32 @@ func TestVersionForms(t *testing.T) {
 	}
 }
 
+func TestUserFlag(t *testing.T) {
+	tests := []struct {
+		args     []string
+		uid, gid uint32
+	}{
+		{nil, 0, 0}, // virtual root, whoever runs simulacra
+		{[]string{"--user", "1000:1001"}, 1000, 1001},
+		{[]string{"--user", "4294967295:0"}, 4294967295, 0},
+	}
+	for _, tt := range tests {
+		var f runFlags
+		flags := pflag.NewFlagSet("run", pflag.ContinueOnError)
+		f.register(flags)
+		var cfg simulation.Config
+		if err := flags.Parse(tt.args); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.apply(&cfg, nil); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.VirtualUID != tt.uid || cfg.VirtualGID != tt.gid {
+			t.Errorf("%q: identity %d:%d, want %d:%d", tt.args, cfg.VirtualUID, cfg.VirtualGID, tt.uid, tt.gid)
+		}
+	}
+}
+
 func TestRunFlags(t *testing.T) {
 	host := []string{"HOME=/h", "TERM=t"}
 	tests := []struct {
@@ -137,6 +163,13 @@ func TestRunFlags(t *testing.T) {
 		{"soft limit above hard", []string{"--ulimit", "nofile=2:1"}, nil},
 		{"unknown pid mode", []string{"--pid", "private"}, nil},
 		{"single-valued flag twice", []string{"--unknown-syscall", "enosys", "--unknown-syscall", "enosys"}, nil},
+		{"workdir twice", []string{"--workdir", "/a", "--workdir", "/b"}, nil},
+		{"workdir under two names", []string{"-w", "/a", "--chdir", "/b"}, nil},
+		{"in-memory before tmpfs exists", []string{"--in-memory"}, nil},
+		{"user without a GID", []string{"--user", "1000"}, nil},
+		{"user by name", []string{"--user", "root:root"}, nil},
+		{"negative user", []string{"--user", "-1:0"}, nil},
+		{"user beyond uint32", []string{"--user", "4294967296:0"}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

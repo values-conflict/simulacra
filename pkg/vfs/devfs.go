@@ -1,0 +1,239 @@
+package vfs
+
+import (
+	"strings"
+	"sync"
+
+	"golang.org/x/sys/unix"
+)
+
+// DevEntryKind is the kind of a guest-visible /dev/ entry.
+type DevEntryKind int
+
+const (
+	DevDir      DevEntryKind = iota // mkdir /dev/foo
+	DevSymlink                      // ln -s target /dev/foo
+	DevRegular                      // regular file created in /dev (e.g. /dev/.containerenv)
+	DevChar                         // mknod /dev/foo c M m
+	DevBlock                        // mknod /dev/foo b M m
+	DevWhiteout                     // rm /dev/foo -- hides the synthetic default below
+)
+
+// DevEntry is one /dev/ entry.  Default (synthetic) entries are static and live in devDefaults; guest modifications live in DevFS.entries and shadow defaults of the same name.
+type DevEntry struct {
+	Kind DevEntryKind
+
+	// Mode/UID/GID: permission and ownership as reported by stat (Mode includes the S_IFMT bits)
+	Mode uint32
+	UID  uint32
+	GID  uint32
+
+	// Ino: inode number reported by stat (defaults allocate from the synthetic range at construction)
+	Ino uint64
+
+	// Symlink: target (DevSymlink only)
+	Symlink string
+
+	// Major/Minor (DevChar/DevBlock only)
+	Major uint32
+	Minor uint32
+
+	// Data: content storage for DevRegular entries (in-memory; lost when the Simulation ends)
+	Data []byte
+}
+
+// DevFS is the in-memory writable state of one devtmpfs superblock: guest modifications to /dev/.  Shared across mount-namespace clones (a shallow mount-table copy must NOT deep-copy this -- both namespaces must see the same /dev/, matching Linux devtmpfs semantics).
+type DevFS struct {
+	mu      sync.RWMutex
+	entries map[string]DevEntry // key = path relative to /dev/, e.g. "mydev" or "snd/pcm0"
+}
+
+// NewDevFS returns an empty devtmpfs state (the synthetic defaults remain visible below it).
+func NewDevFS() *DevFS {
+	return &DevFS{entries: make(map[string]DevEntry)}
+}
+
+// devDefaults is the static synthetic device table visible under /dev/ unless shadowed by a DevFS entry or a more-specific user mount.  HostPath is the real host file a passthrough open() is redirected to (the host's own /dev entry provides the correct read/write behavior for null/zero/full/urandom/random; kmsg and console go to /dev/null).
+type devDefault struct {
+	kind     DevEntryKind
+	mode     uint32
+	major    uint32
+	minor    uint32
+	symlink  string
+	hostPath string
+}
+
+// the table matches a standard container /dev/ (see DESIGN.md §/dev (synthetic devfs))
+var devDefaults = map[string]devDefault{
+	"null":    {kind: DevChar, mode: unix.S_IFCHR | 0o666, major: 1, minor: 3, hostPath: "/dev/null"},
+	"zero":    {kind: DevChar, mode: unix.S_IFCHR | 0o666, major: 1, minor: 5, hostPath: "/dev/zero"},
+	"full":    {kind: DevChar, mode: unix.S_IFCHR | 0o666, major: 1, minor: 7, hostPath: "/dev/full"},
+	"random":  {kind: DevChar, mode: unix.S_IFCHR | 0o666, major: 1, minor: 8, hostPath: "/dev/random"},
+	"urandom": {kind: DevChar, mode: unix.S_IFCHR | 0o666, major: 1, minor: 9, hostPath: "/dev/urandom"},
+	"kmsg":    {kind: DevChar, mode: unix.S_IFCHR | 0o666, major: 1, minor: 11, hostPath: "/dev/null"}, // the host's log is not the guest's: writes are discarded
+	"tty":     {kind: DevChar, mode: unix.S_IFCHR | 0o666, major: 5, minor: 0, hostPath: "/dev/tty"},
+	"console": {kind: DevChar, mode: unix.S_IFCHR | 0o600, major: 5, minor: 1, hostPath: "/dev/null"}, // there is no virtual terminal to be the console until phase 6
+	"ptmx":    {kind: DevChar, mode: unix.S_IFCHR | 0o666, major: 5, minor: 2, hostPath: "/dev/ptmx"},
+	"fd":      {kind: DevSymlink, mode: unix.S_IFLNK | 0o777, symlink: "/proc/self/fd"},
+	"stdin":   {kind: DevSymlink, mode: unix.S_IFLNK | 0o777, symlink: "/proc/self/fd/0"},
+	"stdout":  {kind: DevSymlink, mode: unix.S_IFLNK | 0o777, symlink: "/proc/self/fd/1"},
+	"stderr":  {kind: DevSymlink, mode: unix.S_IFLNK | 0o777, symlink: "/proc/self/fd/2"},
+	"pts":     {kind: DevDir, mode: unix.S_IFDIR | 0o755},
+	"shm":     {kind: DevDir, mode: unix.S_IFDIR | 0o1777},
+	"mqueue":  {kind: DevDir, mode: unix.S_IFDIR | 0o755},
+	"net":     {kind: DevDir, mode: unix.S_IFDIR | 0o755},
+	"mapper":  {kind: DevDir, mode: unix.S_IFDIR | 0o755},
+}
+
+// lookup resolves name (relative to /dev/) against guest state first, then the static defaults.  ok is false when neither has the name.
+func (d *DevFS) lookup(name string) (DevEntry, bool) {
+	d.mu.RLock()
+	if e, ok := d.entries[name]; ok {
+		d.mu.RUnlock()
+		return e, true
+	}
+	d.mu.RUnlock()
+	if def, ok := devDefaults[name]; ok {
+		switch def.kind {
+		case DevSymlink:
+			return DevEntry{Kind: DevSymlink, Mode: def.mode, UID: 0, GID: 0, Symlink: def.symlink}, true
+		case DevDir:
+			return DevEntry{Kind: DevDir, Mode: def.mode, UID: 0, GID: 0}, true
+		default:
+			return DevEntry{Kind: def.kind, Mode: def.mode, UID: 0, GID: 0, Major: def.major, Minor: def.minor}, true
+		}
+	}
+	return DevEntry{}, false
+}
+
+// defaultHostPath returns the real host path a passthrough open() should target for a default device entry (empty for non-device defaults).
+func defaultHostPath(name string) string {
+	if def, ok := devDefaults[name]; ok {
+		return def.hostPath
+	}
+	return ""
+}
+
+// IsDefault reports whether name is a static default (used to decide devfsState whiteout semantics).
+func (d *DevFS) IsDefault(name string) bool {
+	d.mu.RLock()
+	_, has := d.entries[name]
+	d.mu.RUnlock()
+	if has {
+		return false
+	}
+	_, ok := devDefaults[name]
+	return ok
+}
+
+// ---- guest mutation ops (all ephemeral; lost when the Simulation ends) ----
+
+// Set creates or replaces the guest entry for name.
+func (d *DevFS) Set(name string, e DevEntry) {
+	d.mu.Lock()
+	d.entries[name] = e
+	d.mu.Unlock()
+}
+
+// Mkdir adds a DevDir entry.
+func (d *DevFS) Mkdir(name string, mode uint32, uid, gid uint32) {
+	d.Set(name, DevEntry{Kind: DevDir, Mode: mode, UID: uid, GID: gid})
+}
+
+// Symlink adds a DevSymlink entry.
+func (d *DevFS) Symlink(name, target string, uid, gid uint32) {
+	d.Set(name, DevEntry{Kind: DevSymlink, Mode: unix.S_IFLNK | 0o777, UID: uid, GID: gid, Symlink: target})
+}
+
+// Mknod records a guest mknod() under /dev/.  kind comes from the mode's file-type bits: S_IFCHR -> DevChar, S_IFBLK -> DevBlock (NOT always char -- udev creates block nodes).
+func (d *DevFS) Mknod(name string, mode uint32, major, minor, uid, gid uint32) {
+	kind := DevChar
+	if mode&unix.S_IFMT == unix.S_IFBLK {
+		kind = DevBlock
+	}
+	d.Set(name, DevEntry{Kind: kind, Mode: mode, UID: uid, GID: gid, Major: major, Minor: minor})
+}
+
+// Unlink adds a whiteout (hides the default or previous entry for future lookups; phase 4 removes the entry itself).
+func (d *DevFS) Unlink(name string) {
+	d.Set(name, DevEntry{Kind: DevWhiteout})
+}
+
+// Entries returns a snapshot of the guest-state entries (name -> entry).
+func (d *DevFS) Entries() map[string]DevEntry {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	out := make(map[string]DevEntry, len(d.entries))
+	for k, v := range d.entries {
+		out[k] = v
+	}
+	return out
+}
+
+// devListEntry is one name in a merged /dev/ listing (defaults + guest state, whiteouts applied).
+type devListEntry struct {
+	name  string
+	entry DevEntry
+}
+
+// list merges guest-state entries with the static defaults: guest entries win on name collision; DevWhiteout entries hide the name entirely.  Result is name-sorted for deterministic getdents.
+func (d *DevFS) list() []devListEntry {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	type acc struct {
+		entry DevEntry
+		ok    bool
+	}
+	merged := make(map[string]acc, len(devDefaults)+len(d.entries))
+	for name, def := range devDefaults {
+		switch def.kind {
+		case DevSymlink:
+			merged[name] = acc{DevEntry{Kind: DevSymlink, Mode: def.mode, UID: 0, GID: 0, Symlink: def.symlink}, true}
+		case DevDir:
+			merged[name] = acc{DevEntry{Kind: DevDir, Mode: def.mode, UID: 0, GID: 0}, true}
+		default:
+			merged[name] = acc{DevEntry{Kind: def.kind, Mode: def.mode, UID: 0, GID: 0, Major: def.major, Minor: def.minor}, true}
+		}
+	}
+	for name, e := range d.entries {
+		if e.Kind == DevWhiteout {
+			delete(merged, name)
+			continue
+		}
+		merged[name] = acc{e, true}
+	}
+
+	out := make([]devListEntry, 0, len(merged))
+	for name, a := range merged {
+		if a.ok {
+			out = append(out, devListEntry{name: name, entry: a.entry})
+		}
+	}
+	sortDevList(out)
+	return out
+}
+
+// devNameSort sorts a /dev listing by name (the "." and ".." entries are added by the caller, not here).
+func sortDevList(list []devListEntry) {
+	// insertion sort: /dev listings are small (dozens of entries)
+	for i := 1; i < len(list); i++ {
+		for j := i; j > 0 && list[j].name < list[j-1].name; j-- {
+			list[j], list[j-1] = list[j-1], list[j]
+		}
+	}
+}
+
+// DevPath is the guest virtual path prefix of the default devtmpfs mount.
+const DevPath = "/dev"
+
+// splitDevPath splits a virtual path under /dev/ into ("", p=="/dev") or (relative name, true).  ok is false when p is not under /dev/.
+func splitDevPath(p string) (name string, ok bool) {
+	if p == "/dev" {
+		return "", true
+	}
+	if !strings.HasPrefix(p, "/dev/") {
+		return "", false
+	}
+	return p[len("/dev/"):], true
+}

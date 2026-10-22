@@ -1,0 +1,288 @@
+package simulation
+
+import (
+	"fmt"
+	"math"
+	"path/filepath"
+	"sync"
+
+	"github.com/values-conflict/simulacra/pkg/vfs"
+	"github.com/values-conflict/simulacra/pkg/vfs/inode"
+	"github.com/values-conflict/simulacra/pkg/vfs/upper"
+)
+
+// BuildVFS constructs the per-Simulation virtual filesystem from cfg.Mounts:
+//
+//   - bind mounts only (tmpfs/MemBackend land in Phase 3); other types are a startup error
+//   - the single non-overlay mount per destination is the base layer; ,overlay mounts stack on top (declaration order = layer order, last = topmost)
+//   - when no non-overlay dst=/ mount exists, an implicit type=bind,src=/,dst=/ passthrough base is added
+//   - a synthetic devtmpfs is mounted at /dev unconditionally (layer-1 synthetic; guest-visible even when no layer carries a /dev entry)
+//
+// Each bind layer loads its Residual from <src>/.simulacra-residual.json when present; absent files load as in-memory Residuals (no persistence target).
+func BuildVFS(cfg Config) (*vfs.VirtualFS, error) {
+	v := vfs.New()
+
+	type dstMounts struct {
+		base     *MountSpec
+		overlays []*MountSpec
+	}
+	byDst := map[string]*dstMounts{}
+	hasBaseRoot := false
+
+	for i := range cfg.Mounts {
+		ms := &cfg.Mounts[i]
+		if ms.Type != "bind" {
+			return nil, fmt.Errorf("mount type %q is not implemented in this phase (Phase 3)", ms.Type)
+		}
+		d, ok := byDst[ms.Destination]
+		if !ok {
+			d = &dstMounts{}
+			byDst[ms.Destination] = d
+		}
+		if ms.Overlay {
+			d.overlays = append(d.overlays, ms)
+		} else {
+			if d.base != nil {
+				return nil, fmt.Errorf("duplicate base mount at %s: only one non-overlay mount is allowed per destination; declare the additional mount as an overlay", ms.Destination)
+			}
+			d.base = ms
+		}
+		if ms.Destination == "/" && !ms.Overlay {
+			hasBaseRoot = true
+		}
+	}
+
+	// implicit passthrough base: the host root is the lower layer when the user gave no base at /
+	if !hasBaseRoot {
+		d := byDst["/"]
+		if d == nil {
+			byDst["/"] = &dstMounts{base: &MountSpec{Type: "bind", Source: "/", Destination: "/"}}
+		} else if d.base == nil {
+			d.base = &MountSpec{Type: "bind", Source: "/", Destination: "/"}
+		}
+	}
+
+	dsts := make([]string, 0, len(byDst))
+	for dst := range byDst {
+		dsts = append(dsts, dst)
+	}
+	sortStrings(dsts) // deterministic mount ID assignment (longest-prefix wins at lookup regardless of ID; newest wins on target ties)
+
+	for _, dst := range dsts {
+		dm := byDst[dst]
+		if dm.base == nil {
+			continue // overlay-only dst: layers over an empty base (valid: the base is nothing)
+		}
+		// layer stack, topmost first: later-declared overlays are upper (the CLI's --root/--overlay order means "later = upper"), the base is the bottom layer
+		for i, j := 0, len(dm.overlays)-1; i < j; i, j = i+1, j-1 {
+			dm.overlays[i], dm.overlays[j] = dm.overlays[j], dm.overlays[i]
+		}
+		specs := make([]*MountSpec, 0, 1+len(dm.overlays))
+		specs = append(specs, dm.overlays...)
+		specs = append(specs, dm.base)
+		mount := &vfs.Mount{FSType: vfs.FSTypeBind, Target: dst, SupervisorOwned: true}
+		for _, ms := range specs {
+			if ms.NoAtime || ms.NoDirAtime || ms.Relatime {
+				return nil, fmt.Errorf("mount %s -> %s: access time options are for tmpfs mounts; a bind mount keeps the host's", ms.Source, dst)
+			}
+			// the flags of any layer restrict the mount they make up
+			mount.NoSUID, mount.NoExec, mount.NoDev = mount.NoSUID || ms.NoSUID, mount.NoExec || ms.NoExec, mount.NoDev || ms.NoDev
+			layer, err := buildBindLayer(ms, cfg.ReadOnly)
+			if err != nil {
+				return nil, fmt.Errorf("mount %s -> %s: %w", ms.Source, dst, err)
+			}
+			mount.Layers = append(mount.Layers, layer)
+		}
+		v.AddMount(mount)
+	}
+
+	// the synthetic /dev is always present (devtmpfs defaults + guest-state table)
+	v.AddMount(&vfs.Mount{FSType: vfs.FSTypeDevtmpfs, Target: "/dev", DevFS: vfs.NewDevFS()})
+	return v, nil
+}
+
+// buildBindLayer opens one bind-mount layer: the os.Root-confined backend plus its Residual.  residual=off suppresses the Residual entirely (no load, no write target); a present file loads read-only for ro mounts and residual=ro; an absent file becomes an in-memory writable Residual only on writable mounts (writes land in Phase 4).
+func buildBindLayer(ms *MountSpec, cfgReadOnly bool) (vfs.Layer, error) {
+	b, err := upper.New(ms.Source)
+	if err != nil {
+		return vfs.Layer{}, fmt.Errorf("open source: %w", err)
+	}
+	ro := cfgReadOnly
+	if ms.ReadOnly != nil {
+		ro = *ms.ReadOnly
+	}
+	var res *inode.Residual
+	if ms.Residual != ResidualModeOff {
+		writable := !ro && ms.Residual != ResidualModeRO
+		path := filepath.Join(ms.Source, inode.ResidualFileName)
+		res, err = inode.Load(path, writable) // absent file: empty in-memory Residual (no error)
+		if err != nil {
+			b.Close() //nolint:errcheck
+			return vfs.Layer{}, fmt.Errorf("load Residual: %w", err)
+		}
+	}
+	return vfs.Layer{Backend: b, Residual: res, Writable: !ro}, nil
+}
+
+// sortStrings is an insertion sort for the small, unsorted destination-key list (avoids a sort package import for two or three entries).
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}
+
+// dirCursor is one merged/synthetic directory listing with a read position.  entries is materialized at open() time (phase 2 VFS is read-only: the listing cannot change under an open fd); pos advances per getdents64 call and is the d_off→cursor mapping target for lseek.
+type dirCursor struct {
+	mu       sync.Mutex
+	refCount int
+	entries  []vfs.DirEntry
+	pos      int
+}
+
+// DirCursor is the supervisor-facing handle to one materialized directory listing cursor.
+type DirCursor interface {
+	// ServeGetdents64 atomically serializes linux_dirent64 records from the cursor position, advancing the position as far as fits within count bytes, and returns the serialized records (len 0 when exhausted or when the buffer is too small for the next record).  The final entry carries the kernel's INT_MAX d_off sentinel.
+	ServeGetdents64(count int) []byte
+	// ServeGetdents is the legacy linux_dirent variant.
+	ServeGetdents(count int) []byte
+	// Pending reports whether entries remain, which tells a buffer too small for the next one from the end of the listing.
+	Pending() bool
+	// Reposition moves the cursor as lseek(2) does on a directory, to an offset its entries reported, returning the new offset.  ok is false for what it cannot do.
+	Reposition(offset int64, whence int) (int64, bool)
+}
+
+// ServeGetdents64 atomically serializes linux_dirent64 records into buf from the cursor position, advancing the position as far as fits, and returns the number of bytes written (0 when exhausted or when the buffer is too small for the next record).  The final entry carries the kernel's INT_MAX d_off sentinel.
+func (c *dirCursor) ServeGetdents64(count int) []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]byte, 0, count)
+	for c.pos < len(c.entries) {
+		e := c.entries[c.pos]
+		if len(out)+vfs.Dirent64Reclen(len(e.Name)) > count {
+			break
+		}
+		doff := int64(c.pos + 1)
+		if c.pos+1 == len(c.entries) {
+			doff = math.MaxInt32
+		}
+		out = vfs.SerializeDirent64(out, vfs.DirentWire{Ino: e.Ino, Off: doff, Type: vfs.DirentType(e.Mode), Name: e.Name})
+		c.pos++
+	}
+	return out
+}
+
+// ServeGetdents is the legacy linux_dirent variant of ServeGetdents64.
+func (c *dirCursor) ServeGetdents(count int) []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]byte, 0, count)
+	for c.pos < len(c.entries) {
+		e := c.entries[c.pos]
+		if len(out)+vfs.DirentReclen(len(e.Name)) > count {
+			break
+		}
+		doff := int64(c.pos + 1)
+		if c.pos+1 == len(c.entries) {
+			doff = math.MaxInt32
+		}
+		out = vfs.SerializeDirent(out, vfs.DirentWire{Ino: e.Ino, Off: doff, Type: vfs.DirentType(e.Mode), Name: e.Name})
+		c.pos++
+	}
+	return out
+}
+
+// Pending reports whether entries remain.
+func (c *dirCursor) Pending() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pos < len(c.entries)
+}
+
+// Reposition moves the cursor.  Offsets are those in d_off: the index of the next entry, with INT_MAX for the end.
+func (c *dirCursor) Reposition(offset int64, whence int) (int64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case whence == 0 && offset >= 0: // SEEK_SET
+		c.pos = int(min(offset, int64(len(c.entries))))
+	case whence == 1 && offset == 0: // SEEK_CUR, as telldir uses it
+	default:
+		return 0, false
+	}
+	if c.pos == len(c.entries) && c.pos > 0 {
+		return math.MaxInt32, true
+	}
+	return int64(c.pos), true
+}
+
+// AllocateDirCursor registers a fresh cursor (refCount 1) and returns its key.
+func (s *Simulation) AllocateDirCursor(entries []vfs.DirEntry) uint64 {
+	key := s.nextDirCursorKey.Add(1)
+	s.dirCursors.Store(key, &dirCursor{refCount: 1, entries: entries})
+	return key
+}
+
+// DirCursorFor returns the supervisor-facing cursor handle for key (nil when absent or key == 0).
+func (s *Simulation) DirCursorFor(key uint64) DirCursor {
+	if key == 0 {
+		return nil
+	}
+	if c, ok := s.dirCursors.Load(key); ok {
+		return c.(*dirCursor)
+	}
+	return nil
+}
+
+// DirCursorRef increments the cursor's refcount (dup).  Returns false when the cursor was concurrently reclaimed.
+func (s *Simulation) DirCursorRef(key uint64) bool {
+	if key == 0 {
+		return false
+	}
+	for {
+		cAny, ok := s.dirCursors.Load(key)
+		if !ok {
+			return false
+		}
+		c := cAny.(*dirCursor)
+		c.mu.Lock()
+		if c.refCount == 0 {
+			c.mu.Unlock()
+			continue // concurrently deleted; retry
+		}
+		c.refCount++
+		c.mu.Unlock()
+		return true
+	}
+}
+
+// RetainDirCursors takes a reference on every listing cursor in child's fd table when that table is a copy of forker's: each copied descriptor refers to the same open file, and will be released on its own.
+func (s *Simulation) RetainDirCursors(child, forker *Process) {
+	if child.fds == forker.fds {
+		return // CLONE_FILES: one table, one set of references
+	}
+	for _, key := range child.fds.cursorKeys() {
+		s.DirCursorRef(key)
+	}
+}
+
+// ReleaseDirCursor decrements the cursor's refcount and deletes it at zero (close).
+func (s *Simulation) ReleaseDirCursor(key uint64) {
+	if key == 0 {
+		return
+	}
+	cAny, ok := s.dirCursors.Load(key)
+	if !ok {
+		return
+	}
+	c := cAny.(*dirCursor)
+	c.mu.Lock()
+	c.refCount--
+	if c.refCount == 0 {
+		c.mu.Unlock()
+		s.dirCursors.Delete(key)
+	} else {
+		c.mu.Unlock()
+	}
+}
