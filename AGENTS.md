@@ -1,6 +1,8 @@
 # AGENTS.md -- simulacra
 
-Orientation notes for coding agents working in this repo.  This file is a map and a few conventions, not a substitute for the spec.
+Simulacra is a userspace Linux kernel emulator -- it intercepts every guest syscall and services it from userspace.  DESIGN.md is the full story; this file is just the map.
+
+**This file is deliberately small, and stays that way on purpose.**  It is read in full every session, so every line pays rent.  One-line pointers to where things live; a few hard-won conventions.  If an entry needs more than two sentences to be useful, it belongs in DESIGN.md (detail), TODO.md (decisions), or SECURITY.md (security) -- not here.  Prune as you go; the bar for adding a line is that removing its target would actively mislead the next session.
 
 ## Where things live
 
@@ -15,9 +17,26 @@ Orientation notes for coding agents working in this repo.  This file is a map an
 - **TODO.md format:** the header comments at the top of the file specify the layout.
 - **Phase references are load-bearing.**  Renumbering a phase requires the repo-wide reference audit described in PHASES.md ("Renumbering requires a repo-wide reference audit"), not just editing the phase entry.
 - **Don't resolve "operator input" items.**  DESIGN.md §Pending Design Decisions marks certain items (e.g. Daemon transparency gaps) as requiring operator input when their phase's design begins.  Leave them pending; they belong in TODO.md when the time comes.
+- **Vocabulary is load-bearing.**  Use the terms defined in DESIGN.md § Vocabulary.  The one frequent tripwire: say "guest" (or "simulation") for the emulated workload; reserve "container" for actual OCI/Docker workloads running *as* guests.
+- **stdout belongs to the guest.**  All supervisor output goes to stderr via `log/slog` with a `context.Context` and a `virtualPID` field; a stray `log.Printf` to stdout silently breaks every guest that pipes.
+
+## Invariants that bite
+
+The failure patterns most likely to be wrong under context pressure.  Each has full canonical detail in DESIGN.md; the pointer is the load-bearing part of each entry.  These rules govern the **virtual path**: simulacra prefers native implementations where safe (DESIGN.md § Native capability detection and fallback), and the ISOLATION rule below is how a native path earns its exception -- the invariants are the default position native use must be argued against, not an absolute ban on native.
+
+- **Native fallbacks are suspect by default.**  Any code that touches a real kernel resource or syscall rather than the virtual one must carry an adjacent `// ISOLATION: <reason>` comment; `ISOLATION.md` is generated from those comments and the generator fails on an invalid reference.  Also covers the supervisor file-access rule (guest-derived paths go through the VFS, never a host `open`).  The "where safe" test is whether the host resource reaches **beyond the simulation**: per-UID rlimits, hostname/UTS, and the host cgroup tree all do -- for those, native is never-safe, not merely suspect.  DESIGN.md § The Isolation Invariant, § Native capability detection and fallback.
+- **Residual writes are whole-record.**  An upper-layer Residual entry shadows the lower entry entirely -- no field-level merge.  When writing ANY metadata field to the upper Residual for a path that has a lower entry, copy ALL fields from the lower entry first, then modify; partial entries silently leak real-filesystem metadata.  DESIGN.md § The Residual.
+- **PIDs never cross the boundary raw.**  New syscall handlers touching PID arguments (kill, waitpid, ptrace, getpgid, ...) must always translate through the virtual PID table -- never pass a virtualPID to a real syscall, never use a hostPID directly.  The table is an identity map in `--pid=host` mode, which is exactly why the handler contract stays unconditional (and that mode stays correct).
+- **The PID rule generalizes to every guest-visible value.**  Fds handed to the guest are virtual (a `SECCOMP_IOCTL_NOTIF_ADDFD` result is a *guest* fd stored in the virtual fd table -- and ADDFD must happen before `NOTIF_SEND`, or it is too late); credentials and socket peer credentials (SCM_CREDENTIALS) are synthesized; cgroup paths are virtual.  A host value reaching guest memory or registers is an isolation bug, not a shortcut.
+- **The BPF classification is a syscall census.**  Every known Linux syscall must be explicitly classified -- intercepted, ALLOW, or version-gated ENOSYS; the catch-all is a safety net for *future* syscalls, never a gap-filler.  Consequence: adding a syscall to the interception set is a design-review act, because classification forces the virtualization question to be answered.  DESIGN.md § `--unknown-syscall` flag.
+- **PTRACE_SYSEMU stops occur before seccomp.**  With `_TIF_SYSCALL_EMU` set the kernel returns at syscall entry, so seccomp -- the outer Docker profile *and* any guest-installed filter -- never evaluates intercepted syscalls.  Interception has no seccomp fallback: everything in the interception set is handled in the supervisor or classified in the BPF filter.  (The implemented Phase 1 deviates from the spec and uses `PTRACE_SYSCALL` throughout -- PHASES.md Phase 1 records why -- but the kernel fact still constrains the design.)  DESIGN.md § Core Architecture → hybrid approach.
+- **Passthrough exits are disambiguated by a per-thread flag.**  In Phase 1, every `PTRACE_SYSCALL` resume of a passthrough syscall must set `awaitingPassthroughExit=true` *first* -- without it the syscall-exit stop is misread as a new syscall entry and the per-thread state machine (saved registers, cmsg restoration) is silently corrupted.  Phase 5 has no exit stops; never set the flag on a `FLAG_CONTINUE` response.  This recurs in every new passthrough handler.
+- **Never version-compare the host kernel.**  Supervisor code that probes real kernel features (seccomp-unotify, pidfd, ...) uses try-and-fallback on ENOSYS/EINVAL, never version comparison -- patched distro kernels defeat it.  `KernelVersion` / `Since` / `Until` describe the *virtual* kernel presented to guests, exclusively.  DESIGN.md § Kernel Version Virtualization.
+- **`NewSimulation` validates; `Run` acquires.**  Config validation, host-path checks, and plugin validation all happen in `NewSimulation` (pure and discardable -- dry-run must work); all irreversible acquisition (ptrace setup, seccomp install, kernel objects, guest launch) happens in `Run`.  DESIGN.md § The Simulation Abstraction.
 
 ## Quick-start hints
 
 - To find what a given phase owes: read its PHASES.md entry, then follow the "§..." pointers into DESIGN.md.
 - To find what's blocking the current phase: PHASES.md, current phase entry → "Blocking decisions" (back-references into TODO.md).
 - `main.go` + `pkg/` are the implementation; package stubs exist for planned packages (see Phase 0 in PHASES.md).
+- When testing under vanilla `docker run` (the target environment), Moby's default seccomp profile ERRNOs many syscalls (`mount`, `unshare`, `setns`, `sethostname`, ...) *before* they reach the simulation -- a spurious EPERM may be the host's profile, not a simulacra bug.  DESIGN.md § Constraints: Vanilla docker run.

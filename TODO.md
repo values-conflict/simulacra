@@ -33,8 +33,6 @@
 - (Phase 8) the `--network` flag design is TBD in DESIGN (must be defined in terms of the two-tier architecture, not borrowed from Docker) -- specify it when networking lands
   - relatedly, is `--network=none` worth a dedicated flag given the guest can reach the same state via `unshare(CLONE_NEWNET)`? (DESIGN leaves this for Phase 8 design)
 
-- (Phase 0) the "any new native fallback must be explicitly reviewed against it" invariant should be noted in AGENTS.md; inventory what other aspects of the spec should be reflected in AGENTS.md directly
-
 - (Phase 10+) which config options could daemon mode allow updating live (while a simulation is actively running)?
   - DESIGN §Pending Design Decisions → "Daemon transparency gaps" holds the companion operator-input items: the startup-only vs session flag partition (this item is the "session" half of it), PID locality in `oci-runtime state` output, and `--log-output`/`--color` daemon-vs-CLI binding
   - relatedly, the daemon-mode subcommand naming is unsettled (`simulacra construct` is a candidate; nothing committed)
