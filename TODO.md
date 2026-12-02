@@ -3,10 +3,6 @@
 
 <!-- every top-level bullet (and any sub-bullet belonging to a *different* phase) is prefixed "(Phase N)" / "(Phase N, M)" / "(Phase N+)" if the phase is known; the prefix is the locating mechanism, so a bullet only cross-references PHASES.md or DESIGN.md when those files carry their own notes -->
 
-- (Phase 1) `simulacra version`, `--version`, and `-v` should all exist
-- (Phase 1) `simulacra help`, `--help`, `-h`, and `-?` should all show contextual help (`simulacra help run` == `simulacra run --help`)
-  - DESIGN currently marks `-?` as "future wishlist -- not implemented" (non-standard cobra flag registration); settling this item also settles whether that stays deferred
-
 - (Phase 6) we document and emulate PID1 semantics -- maybe instead of encouraging tools like tini and dumb-init we should have a flag for disabling PID1 semantics?
   - separately, this is interesting when simulacra itself is PID1 because it can capture and forward *more* signals to the simulation
 

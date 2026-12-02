@@ -12,11 +12,15 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"syscall"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
+	"github.com/values-conflict/simulacra/pkg/envs"
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"github.com/values-conflict/simulacra/pkg/supervisor"
 )
@@ -46,19 +50,65 @@ func main() {
 
 // runCLI initialises the cobra command tree and runs it with the given context.
 func runCLI(ctx context.Context) {
+	if err := newRootCmd().ExecuteContext(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "simulacra:", err)
+		os.Exit(125)
+	}
+}
+
+// newRootCmd builds the complete command tree.
+func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:               "simulacra",
 		Short:             "userspace Linux kernel emulator",
+		Version:           buildVersion(), // provides --version and -v
 		SilenceUsage:      true,
 		SilenceErrors:     true,
 		DisableAutoGenTag: true,
 	}
 
-	root.AddCommand(newRunCmd())
+	root.AddCommand(newRunCmd(), newVersionCmd())
 
-	if err := root.ExecuteContext(ctx); err != nil {
-		fmt.Fprintln(os.Stderr, "simulacra:", err)
-		os.Exit(125)
+	// generated commands must exist before the -? alias is applied to the tree
+	root.InitDefaultHelpCmd()
+	root.InitDefaultCompletionCmd()
+	addQuestionHelp(root)
+
+	return root
+}
+
+// addQuestionHelp makes -? a hidden alias of --help on cmd and every command below it: sharing the flag value means the framework handles both identically.
+func addQuestionHelp(cmd *cobra.Command) {
+	cmd.InitDefaultHelpFlag()
+	cmd.Flags().AddFlag(&pflag.Flag{
+		Name:        "help-question",
+		Shorthand:   "?",
+		Value:       cmd.Flags().Lookup("help").Value,
+		NoOptDefVal: "true",
+		Hidden:      true,
+	})
+	for _, sub := range cmd.Commands() {
+		addQuestionHelp(sub)
+	}
+}
+
+// buildVersion describes this binary from the build information the Go toolchain embeds.
+func buildVersion() string {
+	version := "(unknown)"
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+		version = info.Main.Version
+	}
+	return fmt.Sprintf("%s (%s %s/%s)", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+}
+
+func newVersionCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "version",
+		Short: "print the simulacra version",
+		Args:  cobra.NoArgs,
+		Run: func(cmd *cobra.Command, _ []string) {
+			fmt.Fprintf(cmd.OutOrStdout(), "%s version %s\n", cmd.Root().Name(), cmd.Root().Version)
+		},
 	}
 }
 
@@ -68,6 +118,23 @@ type runFlags struct {
 	logOutput      string
 	unknownSyscall string
 	debug          bool
+
+	env      []envs.Change
+	envClear bool
+}
+
+// register declares the run subcommand's flags, bound to f.
+func (f *runFlags) register(flags *pflag.FlagSet) {
+	flags.StringVar(&f.logLevel, "log-level", "warn", "log verbosity: warn|info|debug")
+	flags.BoolVar(&f.debug, "debug", false, "shorthand for --log-level=debug")
+	flags.StringVar(&f.logOutput, "log-output", "", "redirect simulacra log output to PATH (default: stderr); - is stdout, /dev/null discards")
+	flags.StringVar(&f.unknownSyscall, "unknown-syscall", "passthrough+log",
+		"policy for unhandled syscalls: passthrough+log|enosys+log|enosys|passthrough")
+
+	flags.Var(envFlag{&f.env, envs.ParseSet}, "env", "set a guest environment variable, or copy it from simulacra's environment (repeatable)")
+	flags.Var(envFlag{&f.env, envs.ParseUnset}, "env-unset", "remove a guest environment variable (repeatable)")
+	flags.BoolVar(&f.envClear, "env-clear", false, "start the guest from an empty environment instead of simulacra's")
+	singleValued(flags, "log-level", "log-output", "unknown-syscall")
 }
 
 func newRunCmd() *cobra.Command {
@@ -95,11 +162,7 @@ Exit codes:
 		},
 	}
 
-	cmd.Flags().StringVar(&f.logLevel, "log-level", "warn", "log verbosity: warn|info|debug")
-	cmd.Flags().BoolVar(&f.debug, "debug", false, "shorthand for --log-level=debug")
-	cmd.Flags().StringVar(&f.logOutput, "log-output", "", "redirect simulacra log output to PATH (default: stderr); use - for stderr")
-	cmd.Flags().StringVar(&f.unknownSyscall, "unknown-syscall", "passthrough+log",
-		"policy for unhandled syscalls: passthrough+log|enosys+log|enosys|passthrough")
+	f.register(cmd.Flags())
 
 	// stop flag parsing at the first non-flag argument (the guest binary name); without this, `simulacra run ls -la /` fails because -l is not a simulacra flag
 	cmd.Flags().SetInterspersed(false)
@@ -125,16 +188,12 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 	}
 
 	// --log-output
-	logDst := os.Stderr
-	if f.logOutput != "" && f.logOutput != "-" {
-		lf, err := os.Create(f.logOutput)
-		if err != nil {
-			return fmt.Errorf("open log output: %w", err)
-		}
-		defer lf.Close()
-		logDst = lf
+	handler, closeLog, err := newLogHandler(f.logOutput, logLevel)
+	if err != nil {
+		return err
 	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(logDst, &slog.HandlerOptions{Level: logLevel})))
+	defer closeLog()
+	slog.SetDefault(slog.New(handler))
 
 	// --unknown-syscall
 	var cfg simulation.Config
@@ -151,7 +210,7 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 		return fmt.Errorf("invalid --unknown-syscall value %q; valid: passthrough+log, enosys+log, enosys, passthrough", f.unknownSyscall)
 	}
 
-	cfg.Environ = os.Environ()
+	f.apply(&cfg, os.Environ())
 
 	rt := supervisor.New(cfg)
 	defer rt.Close()
@@ -181,8 +240,18 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 		return err
 	}
 
+	closeLog()
 	os.Exit(result.ExitCode)
 	return nil
+}
+
+// apply sets the guest environment from the flags.  host is simulacra's own environment.
+func (f *runFlags) apply(cfg *simulation.Config, host []string) {
+	var base []string
+	if !f.envClear {
+		base = host
+	}
+	cfg.Environ = envs.Apply(base, f.env, host)
 }
 
 // shimMain is the pre-exec guest shim entry point.  It exists in the binary from Phase 0 (per §The Shim) but is never reached until Phase 5 switches from pure ptrace to seccomp-unotify and activates the re-exec path.

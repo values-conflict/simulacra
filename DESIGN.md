@@ -706,7 +706,7 @@ This is distinct from the Sentry-style tight self-seccomp (deferred in §Securit
 
 **Command and flag aliases in the help tree:** aliases MUST NOT appear as independent entries in the custom help tree or in any flag listing.  The canonical name is the only entry shown.  Aliases are surfaced only in the individual command's own `--help` output (cobra default behavior -- the aliases line in UsageString).  This applies to both command aliases (`migrate` for `upgrade`) and flag aliases (`--chdir`, `-w` for `--workdir`).  The effect: `simulacra residual --help` shows only `upgrade` in the subcommand tree; the `upgrade --help` output shows "Aliases: migrate" via cobra's standard formatting.
 
-**`-?` as a help alias:** conventional in some shells and tools but requires non-standard cobra flag registration (cobra does not support single-character flags beginning with `?`).  Future wishlist -- not implemented.
+**`-?` as a help alias:** accepted by `simulacra` and every subcommand, exactly like `--help`, and kept out of flag listings (see `addQuestionHelp` in `main.go`).  An unquoted `-?` is a shell glob, so it can match a two-character file name such as `-x` in the current directory.
 
 **`simulacra fuse DEST [flags]`**: Mounts a FUSE filesystem at DEST exposing the simulation's virtual VFS, with writability determined by the VFS-configuration flags (same rules as `simulacra run`; full write op support is Phase N+ work).  DEST is the only positional argument; cobra flag parsing works normally for all flags (unlike `simulacra run`, there is no "stop at the first non-flag positional argument" boundary -- DEST is consumed as the subcommand's single positional argument and all remaining tokens are flags).
 
