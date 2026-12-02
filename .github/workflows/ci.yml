@@ -135,6 +135,8 @@ jobs:
           go build -cover -covermode=atomic -o /tmp/simulacra-ptrace-run ./contrib/simulacra-ptrace-run/
           pid="$(/tmp/simulacra-ptrace-run sh -c 'echo $$' 2>/dev/null)"
           [ "$pid" = 1 ]
+          # without Bootstrap() the guest must still inherit real resource limits
+          [ "$(/tmp/simulacra-ptrace-run sh -c 'ulimit -n' 2>/dev/null)" -gt 0 ]
 
       - name: go tool covdata percent
         run: go tool covdata percent -i "$GOCOVERDIR"

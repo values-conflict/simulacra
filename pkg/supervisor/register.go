@@ -41,5 +41,5 @@ func (rt *Runtime) RunRegisteredFunc(ctx context.Context, fn Func) (*simulation.
 	if err != nil {
 		return nil, err
 	}
-	return runSim(ctx, sim, preRaiseRlimits, os.Args[0], []string{"-test.run=^$", "-test.v=false"})
+	return runSim(ctx, sim, os.Args[0], []string{"-test.run=^$", "-test.v=false"})
 }
