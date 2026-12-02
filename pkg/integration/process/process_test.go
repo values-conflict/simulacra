@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -26,6 +27,9 @@ import (
 type rlimitBuf struct{ Cur, Max uint64 }
 
 const rlimitNofile = 7 // matches unix.RLIMIT_NOFILE on linux/amd64
+
+// guest functions that look at thread IDs expect to run on their process's first thread, where the main goroutine is only sure to stay if locked to it during init
+func init() { runtime.LockOSThread() }
 
 func TestMain(m *testing.M) {
 	// Bootstrap must be the first call: if _SIMULACRA_FUNC is set this process
@@ -116,26 +120,25 @@ var fnVirtualTIDIsOne = supervisor.RegisterFunc("proc/virtual_tid_is_one", func(
 	return nil
 })
 
-// fnForkReturnsVirtualChildPID verifies that fork() returns the child's virtualPID (2) to the parent.
-// The child exits immediately via syscall.Exit to avoid Go-runtime goroutine creation in the child (which would require wait4 virtualPID translation -- a Phase 6 deliverable).
+// fnForkReturnsVirtualChildPID verifies that fork() returns to the parent the same virtual PID the child sees as its own.
+// The child exits immediately via syscall.Exit: a forked copy of the multithreaded Go runtime must not keep running.
 var fnForkReturnsVirtualChildPID = supervisor.RegisterFunc("proc/fork_returns_virtual_child_pid", func() error {
 	childPID, _, errno := syscall.RawSyscall(syscall.SYS_FORK, 0, 0, 0)
 	if errno != 0 {
 		return fmt.Errorf("fork: %v", errno)
 	}
 	if childPID == 0 {
-		// Child: exit immediately via raw syscall before the Go runtime can spawn goroutines.
-		// syscall.Exit calls exit_group without any Go cleanup.
-		syscall.Exit(0)
+		// Child: report its own PID as the exit status, via raw syscalls before the Go runtime can spawn goroutines.
+		pid, _, _ := syscall.RawSyscall(syscall.SYS_GETPID, 0, 0, 0)
+		syscall.Exit(int(pid))
 	}
-	// Parent: fork should have returned the child's virtualPID=2.
-	if childPID != 2 {
-		return fmt.Errorf("expected fork to return virtualChildPID=2, got %d", childPID)
-	}
-	// Reap the child (passthrough; kernel tracks real child PID).
 	var wstatus syscall.WaitStatus
 	if _, err := syscall.Wait4(-1, &wstatus, 0, nil); err != nil {
 		return fmt.Errorf("wait4: %v", err)
+	}
+	// virtual PIDs are small: the parent's threads and the child are numbered from 1
+	if childPID < 2 || childPID > 255 || wstatus.ExitStatus() != int(childPID) {
+		return fmt.Errorf("fork returned %d, child saw getpid() = %d; want matching virtual PIDs", childPID, wstatus.ExitStatus())
 	}
 	return nil
 })
@@ -295,9 +298,6 @@ var fnGetppidReturnsVirtualParentPID = supervisor.RegisterFunc("proc/getppid_ret
 		syscall.RawSyscall(syscall.SYS_WRITE, wfd, uintptr(unsafe.Pointer(&mismatch)), 1)
 		syscall.Exit(0)
 	}
-	if childPID != 2 {
-		return fmt.Errorf("expected fork to return virtualChildPID=2, got %d", childPID)
-	}
 
 	var mismatch [1]byte
 	if _, err := r.Read(mismatch[:]); err != nil {
@@ -320,8 +320,8 @@ var fnGetppidReturnsVirtualParentPID = supervisor.RegisterFunc("proc/getppid_ret
 // other test reaches.
 var fnDumpableRoundTrip = supervisor.RegisterFunc("proc/dumpable_round_trip", func() error {
 	const (
-		prSetDumpable = 4
-		prGetDumpable = 5
+		prGetDumpable = unix.PR_GET_DUMPABLE
+		prSetDumpable = unix.PR_SET_DUMPABLE
 	)
 	got, _, e := syscall.Syscall(syscall.SYS_PRCTL, prGetDumpable, 0, 0)
 	if e != 0 {
@@ -516,17 +516,16 @@ var fnPrlimit64SetOtherVpidNoQuery = supervisor.RegisterFunc("proc/prlimit64_set
 		// fnForkReturnsVirtualChildPID above.
 		var scratch [1]byte
 		syscall.RawSyscall(syscall.SYS_READ, rfd, uintptr(unsafe.Pointer(&scratch[0])), 1)
-		syscall.Exit(0)
-	}
-	if childPID != 2 {
-		return fmt.Errorf("expected fork to return virtualChildPID=2, got %d", childPID)
+		// the new limit must be really enforced on this process, not merely recorded
+		_, _, e := syscall.RawSyscall(syscall.SYS_DUP2, 0, 200, 0)
+		syscall.Exit(int(e))
 	}
 
 	newLim := rlimitBuf{Cur: 100, Max: origMax}
-	_, _, errno = syscall.RawSyscall6(syscall.SYS_PRLIMIT64, 2, rlimitNofile,
+	_, _, errno = syscall.RawSyscall6(syscall.SYS_PRLIMIT64, childPID, rlimitNofile,
 		uintptr(unsafe.Pointer(&newLim)), 0, 0, 0)
 	if errno != 0 {
-		return fmt.Errorf("prlimit64(vpid=2, set-only, no query): %v (raw virtual PID likely leaked into the real syscall)", errno)
+		return fmt.Errorf("prlimit64(vpid=%d, set-only, no query): %v", childPID, errno)
 	}
 
 	if _, err := w.Write([]byte{0}); err != nil {
@@ -535,6 +534,9 @@ var fnPrlimit64SetOtherVpidNoQuery = supervisor.RegisterFunc("proc/prlimit64_set
 	var wstatus syscall.WaitStatus
 	if _, err := syscall.Wait4(-1, &wstatus, 0, nil); err != nil {
 		return fmt.Errorf("wait4: %v", err)
+	}
+	if got := syscall.Errno(wstatus.ExitStatus()); got != syscall.EBADF {
+		return fmt.Errorf("child dup2 past its new limit: errno %d, want EBADF", got)
 	}
 	return nil
 })
@@ -832,61 +834,8 @@ func TestPrlimit64BadVpidESRCH(t *testing.T) {
 	}
 }
 
-// readMaxOpenFilesLine reads the "Max open files" line from a real, live
-// /proc/<pid>/limits.  Used to prove a syscall did (or did not) touch a
-// specific real process's actual kernel-enforced limits -- ordinary file
-// I/O, unrelated to process_vm_readv/writev.
-func readMaxOpenFilesLine(t *testing.T, pid int) string {
-	t.Helper()
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/limits", pid))
-	if err != nil {
-		t.Fatalf("read /proc/%d/limits: %v", pid, err)
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "Max open files") {
-			return line
-		}
-	}
-	t.Fatalf("no \"Max open files\" line in /proc/%d/limits", pid)
-	return ""
-}
-
 func TestPrlimit64SetOtherVpidNoQuery(t *testing.T) {
-	// Real PID 2 exists on essentially every live Linux host (kthreadd, or
-	// -- as observed in some sandboxes -- an unrelated same-UID supervisor
-	// process) and is never this test's own child.  If the fix regresses
-	// and the raw virtual PID leaks into the real prlimit64 syscall, a
-	// same-UID PID 2 can have ITS real limit silently changed instead of
-	// the intended child's.  Assert that does not happen, in addition to
-	// the guest itself observing success.
-	//
-	// Some sandboxes run with no real PID 2 at all (only PID 1 alive); when
-	// that's the case there is no unrelated process for a leaked raw PID to
-	// clobber, so the cross-check is unobservable -- run the guest (the
-	// vpid->hostPID translation check) and skip the host-side comparison.
-	_, statErr := os.Stat("/proc/2/limits")
-	guarded := statErr == nil
-	before := ""
-	if guarded {
-		before = readMaxOpenFilesLine(t, 2)
-	}
-
-	rt := newRT()
-	defer rt.Close()
-	result, err := rt.RunRegisteredFunc(context.Background(), fnPrlimit64SetOtherVpidNoQuery)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.ExitCode != 0 {
-		t.Fatalf("guest exited %d (prlimit64 set-only on another vpid did not translate to the real hostPID)", result.ExitCode)
-	}
-
-	if guarded {
-		after := readMaxOpenFilesLine(t, 2)
-		if before != after {
-			t.Fatalf("real PID 2's limits changed (%q -> %q): the virtual PID likely leaked into the real prlimit64 syscall and clobbered an unrelated process", before, after)
-		}
-	}
+	assertGuestSucceeds(t, fnPrlimit64SetOtherVpidNoQuery)
 }
 
 func TestSchedGetaffinitySelfSucceeds(t *testing.T) {

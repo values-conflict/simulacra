@@ -34,11 +34,17 @@ Practical rules learned while splitting:
 
 ### ~~Phase 1: Basic ptrace interception~~
 
-`pkg/ptrace`: three-goroutine `PTRACE_SYSCALL` supervisor (T_ptrace/waitCollect/B_pid); startup invariants (umask, `RLIMIT_NOFILE`); virtual PID table + VirtualFD table (inherited 0/1/2); `prctl(pdeathsig)`, `SIGCHLD` synthesis, `clone` namespace rejection; cobra CLI; `posix_trap` ucontext64 skeleton.
+`pkg/ptrace`: three-goroutine `PTRACE_SYSCALL` supervisor (T_ptrace/waitCollect/B_pid); startup invariants (umask, `RLIMIT_NOFILE`); virtual PID table + VirtualFD table (inherited 0/1/2); `prctl(pdeathsig)`, signal routing, `clone` namespace rejection; cobra CLI; `posix_trap` ucontext64 skeleton.
 
 **Deviation from spec:** `PTRACE_SYSEMU` for bootstrap then `PTRACE_SYSCALL` for passthrough fails on Linux 6.6 (`PTRACE_SYSCALL` from a `PTRACE_SYSEMU` stop does not execute the syscall; see `kernel/entry/common.c`).  Phase 1 uses `PTRACE_SYSCALL` throughout; intercepted syscalls redirect `ORIG_RAX` to `SYS_GETPID` at entry and rewrite `RAX` at exit.  Phase 5 switches to seccomp-unotify.
 
-**CLI-surface gaps carried by TODO.md:** `simulacra version` / `--version` / `-v` and the full contextual-help set (`simulacra help`, `--help`, `-h`, `-?`) were part of the CLI surface this phase ships but are not yet implemented; `-?` is separately marked "future wishlist" in DESIGN (non-standard cobra registration).  Tracked as `(Phase 1)` items in TODO.md.
+**Deviation from spec:** the guest's parent is its kernel parent, so the kernel does what the spec had the supervisor do.  `wait4`/`waitid` and single-target signals pass through with IDs translated (`pkg/ptrace/wait_linux.go`, `signals_linux.go`) instead of the supervisor-owned wait protocol and supervisor-sent signals; `SIGCHLD` and parent-death signals are not synthesized.  Orphans reach virtual PID 1 because it is made the kernel's child subreaper.
+
+**Delivered:** per-thread virtual TIDs (including `CLONE_PARENT_SETTID`/`CLONE_CHILD_SETTID` words and `execve` from a non-leader thread); fork copies credentials and resource limits (shared only across `CLONE_THREAD`) and shares the fd table only under `CLONE_FILES`; PID translation for PID-taking syscalls outside process groups (including the PIDs in `capget`/`capset` headers and `fcntl` owners and lock holders), signal sender PIDs, and `SCM_CREDENTIALS`; resource limits applied by the supervisor, with per-user ones virtual only; the initial process's exit ends the Simulation and gives its status; concurrent Simulations in one process through a shared wait collector; CLI `--env`, `--env-unset`, `--env-clear`, `--ulimit`, `--pid=host`.  The explicit passthrough table in `pkg/seccomp` exempts its entries from `--unknown-syscall` and seeds the Phase 5 census.
+
+**Stopgaps, each with its successor:** `PRIO_USER` and `PRIO_PGRP` selectors (and the `ioprio` equivalents) fail EPERM until Phases 4 and 6, as do process group `fcntl` owners until Phase 6; priority-inheritance futexes fail ENOSYS pending a Phase 9 decision.  Robust mutexes work by swapping the host TID into held lock words just before the kernel releases them (`pkg/ptrace/robust_linux.go`).
+
+**Entry/exit pairing invariant:** `PTRACE_EVENT_EXEC` must not clear `AwaitingPassthroughExit`.  The `execve` exit stop still arrives and must pair with its entry; clearing it swaps every later entry and exit stop on the thread.
 
 ### Phase 2: Residual + read-only VFS
 
@@ -111,27 +117,35 @@ Implementation -- see DESIGN.md for full specification:
 
 - COW on write: atomic (temp+rename), dedup lock keyed by the lower-layer `(dev, ino)`, virtual inode-number stability (real `ino` from `fstat`; changes on COW, matching overlayfs): §Virtual Filesystem → Overlay filesystem
 - `mkdirat`/`rmdir`, `unlinkat` (whiteout created in the upper Residual for cross-layer deletes), `rename`/`renameat` (file renames COW + rename -- never EXDEV; directory renames across layers return EXDEV in this phase, recursive tree COW is Phase 11+ work), `symlinkat`, `mknod` (regular file + Residual device record; nodes under `/dev/` route to `devfsState`), `truncate` (path-mangling): §Virtual Filesystem
+- Identity in messages and selectors: UID/GID in `SCM_CREDENTIALS` (Phase 1 translates only the PID); `getpriority`/`setpriority` `PRIO_USER` and `ioprio_get`/`ioprio_set` `IOPRIO_WHO_USER` select over virtual processes by virtual real UID, replacing the Phase 1 EPERM refusal
 - `chmod`/`fchmod` + `chown`/`lchown`/`fchown`: the full Linux two-check rules (preliminary `CAP_FOWNER` ownership check, secondary `CAP_CHOWN`/group-membership check, GID-only changes to the caller's own groups), chown-vs-lchown Residual key distinction (symlink itself vs resolved target), whole-record copy-up on metadata write: §fakeroot and Permission Virtualization
 - Residual writes on creation: attempt real-FS metadata writes first (always chmod; lchown only with the capability), record a Residual entry only for fields that still diverge -- a stale Residual entry is worse than none: §fakeroot and Permission Virtualization → The Residual
 - xattr set/get/list/remove (Residual-authoritative; namespace-specific write-through policy; `security.*` never falls through): §fakeroot and Permission Virtualization
 - setuid family: `setuid`/`setgid`/`setreuid`/`setregid`/`setresuid`/`setresgid` (virtual state transitions with the Linux euid/suid rules; no real-UID change ever), `umask` (virtual umask applied at creation): §fakeroot and Permission Virtualization
 
-**Key note:** when this phase's work makes multi-threaded guest VFS workloads common (pthreads + file I/O), `CLONE_CHILD_SETTID`/`CLONE_PARENT_SETTID` virtualTID overwriting at `PTRACE_EVENT_CLONE` time MUST be implemented -- without it, `pthread_join` deadlocks.  See §Virtual Process Model for the protocol.
-
 **Test coverage targets:**
 
 - `pkg/vfs` (implemented surface, incl. COW + Residual write paths): 100%
 - Tier 2: `touch` + `stat` in the overlay (ownership correct under `--user 0:0`), cross-layer file rename, `rm` of a lower-only file (whiteout), opaque directory, `chown` by non-owner → EPERM, `chmod` by non-owner → EPERM, xattr round-trip incl. `security.capability`, `setresuid` drop and re-`id`
-- CI backends: HostNative; add UML 5.15 at end of phase
+- Tier 2: `setpriority(PRIO_USER)` changes guest processes of that virtual UID and nothing else
+- CI backends: HostNative; add UML 5.15 at end of phase.  The Phase 1 robust-mutex test must pass there: releasing a SIGKILLed owner's locks relies on an exit stop that `ptrace` does not promise
 
 ### Phase 5: Interception v2 (seccomp-unotify)
 
 **Goal:** `simulacra run --there-is-no-spoon ls -la /` behaves identically to Phase 4, faster -- USER_NOTIF passthrough replaces per-syscall `PTRACE_SYSCALL` stops.
 
+**Blocking decisions (must be settled before implementing this phase; each is tracked in TODO.md as its canonical open question):**
+
+1. **Guest seccomp filters.**  This phase installs the supervisor's own filter, so what happens to a guest's must be settled.
+2. **Host kernel version check.**  The spec's startup check conflicts with the rule against version-comparing the host kernel, and this phase raises the minimum kernel.
+
 Implementation -- see DESIGN.md for full specification:
 
 - `--there-is-no-spoon` shim (re-exec, filter install before execve, bootstrap window; the `shimFlag`/`shimMain` stub already exists in `main.go`): §The Shim → Phase 5 shim sequence
 - seccomp-unotify fast path (BPF classification USER_NOTIF/ALLOW, notifier loop, `PTRACE_O_TRACESECCOMP`): §The Shim, §Security Model
+- Syscall census: every known Linux syscall explicitly classified (intercepted, ALLOW, or version-gated ENOSYS), extending the passthrough table in `pkg/seccomp`; the filter's default action routes anything unclassified to the supervisor: §`--unknown-syscall` flag
+- `--unknown-syscall` default becomes `enosys+log`, for the CLI and for the library zero value (`UnknownSyscallPolicy` ordering): §`--unknown-syscall` flag
+- PID translation keeps working: `wait4`/`waitid`, signals, every PID-taking syscall, `clone` results, and credential messages rewrite arguments or results around the real syscall (as does robust-lock release on `execve` entry), which `FLAG_CONTINUE` passthrough cannot do.  Each needs a ptrace stop alongside unotify, or supervisor emulation; verify the former before relying on it.  The child-subreaper injection needs a ptrace stop too: §Virtual Process Model
 
 **Seccomp terminology note:** Phase 5 uses `SECCOMP_RET_USER_NOTIF`, NOT `SCMP_ACT_TRACE`.  They are different: `SCMP_ACT_TRACE` generates a ptrace stop (still slow); `SECCOMP_RET_USER_NOTIF` uses the notifier fd (faster, decoupled from ptrace).  Phase 5 uses USER_NOTIF for intercepted syscalls and `SCMP_ACT_ALLOW` for passthrough.
 
@@ -140,6 +154,7 @@ Implementation -- see DESIGN.md for full specification:
 **Test coverage targets:**
 
 - Tier 2: every existing Tier 2 target (Phases 1–4) still passes under `--there-is-no-spoon`; performance benchmark (Phases 1–4 ptrace vs Phase 5 unotify) per §Performance benchmarking
+- Syscall census completeness: a test fails when any known syscall number lacks a classification
 - CI backends: HostNative + UML 5.15
 
 ### Phase 6: Process environment
@@ -148,15 +163,22 @@ Implementation -- see DESIGN.md for full specification:
 
 **Outer-seccomp caveat (vanilla `docker run`):** `sethostname`, `mount`, `umount`, `unshare`, and `setns` are blocked by Moby's default seccomp profile with ERRNO before USER_NOTIF fires.  Interactive bash works fine; bash scripts calling `hostname -b` or `mount` will fail in vanilla mode.  Requires `--security-opt seccomp=<(simulacra operator seccomp-profile)` or `--security-opt seccomp=unconfined` for full Phase 6 syscall coverage.
 
+**Blocking decisions (must be settled before implementing this phase; each is tracked in TODO.md as its canonical open question):**
+
+1. **Supervisor-owned wait protocol.**  Still needed, or does the Phase 1 translate-and-passthrough stand?
+
 Implementation -- see DESIGN.md for full specification:
 
 - `uname()`, virtual kernel version, hostname: §Kernel Version Virtualization
 - `clone(CLONE_NEWUTS)` / `unshare(CLONE_NEWUTS)` / `setns(fd, CLONE_NEWUTS)`: graduate Phase 6 per graduation table (§Virtual Process Model).  **Phase 6-specific:** implement minimal CLONE_NEWUTS flag-stripping (`regs.RDI &^= CLONE_NEWUTS` at clone() entry, resume PTRACE_SYSCALL) before Phase 9's generic CLONE_NEW* stripping exists.
 - Module registry (`finit_module`/`init_module`): §Module System
 - `capget()`/`capset()`: §fakeroot and Permission Virtualization
-- `prctl()`, `PR_SET_PDEATHSIG` delivery: §Virtual Process Model.  Note: the `Process.pdeathsig` field is a Phase 1 addition (see Phase 1); Phase 6 completes the DELIVERY logic.
+- `prctl()`, `PR_SET_PDEATHSIG` delivery: §Virtual Process Model.  Note: Phase 1 records the setting and the kernel delivers it; Phase 6 takes over delivery only where the kernel's parent differs from the virtual one.
 - Seccomp BPF rewriting (TSYNC flag stripping, KILL_THREAD rewrite, ERRNO→ALLOW downgrade): §Security Model
 - Sessions/process groups (`setsid`, `setpgid`, `tcsetpgrp`): §Virtual Process Model
+- Supervisor-owned `wait4`/`waitid` protocol (exit queues, blocking wakeups, option filtering), replacing the Phase 1 translate-and-passthrough, if still wanted (TODO.md): §Virtual Process Model
+- Process group IDs virtualized wherever they appear: `kill`/`wait4`/`waitid` group targets, terminal ioctls, and `getpriority`/`setpriority` `PRIO_PGRP` with `ioprio_*` `IOPRIO_WHO_PGRP` and `fcntl` `F_SETOWN`/`F_SETOWN_EX` group owners (replacing the Phase 1 EPERM refusals): §Virtual Process Model
+- `signalfd` sender PIDs (Phase 1 translates delivered signals and `rt_sigtimedwait`): §Virtual Process Model
 - PTY allocation (per-devpts-instance counter, `posix_openpt`, routing via devpts mount scan): §/sys and /dev Virtualization
 - `/proc/self/status`, `/proc/self/mountinfo`, `/proc/PID/maps` path-rewriting: §/proc Virtualization
 - `/proc/self/cgroup` placeholder (Phase 6: return minimal cgroup stub; full paths Phase 7): §Cgroup Virtualization.  cgroupV1HierarchyIDs canonical table MUST be consistent between `/proc/self/cgroup` and `/proc/self/mountinfo`.
@@ -223,6 +245,10 @@ Implementation -- see DESIGN.md for full specification:
 - glibc-based images work under vanilla `docker run`; Alpine (musl) works without clone3 emulation.  runc 1.2+ CLONE_INTO_CGROUP requires clone3 emulation AND either `--security-opt seccomp=<(simulacra operator seccomp-profile)` or `seccomp=unconfined` (outer Moby seccomp returns ENOSYS for clone3 before USER_NOTIF fires under vanilla docker run).
 - **Per-netNS socket dispatch required:** `socket()` handler must route by `Process.netNS` (root netNS → passthrough, nested netNS → gVisor).  See §Networking → Per-netNS socket dispatch.
 
+**Blocking decisions (must be settled before implementing this phase; each is tracked in TODO.md as its canonical open question):**
+
+1. **Priority-inheritance futexes.**  Refused since Phase 1.  This is the first phase running large third-party workloads: decide whether they stay unsupported or how to support them.
+
 Implementation -- see DESIGN.md for full specification:
 
 - Unified iptables/nftables rule engine (`Rule`/`Match`/`Target` model): §Packet Filtering
@@ -265,6 +291,10 @@ Implementation -- see DESIGN.md §OCI Runtime Interface for full specification:
 ### Phase 11: Plugin system
 
 **Goal:** first external filesystem plugin (ext4) working; built-in plugins refactored to use the same interface.
+
+**Blocking decisions (must be settled before implementing this phase; each is tracked in TODO.md as its canonical open question):**
+
+1. **Exit statuses of processes the supervisor does not own.**  Plugin subprocesses are the first thing simulacra itself starts that the shared wait collector could reap out from under their owner.
 
 Implementation -- see DESIGN.md §Plugin System for full specification:
 

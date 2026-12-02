@@ -948,8 +948,8 @@ Controls isolation of abstract Unix domain sockets (names beginning with \0).  S
 
 Controls behaviour when the guest executes a syscall that is neither in the interception set (USER_NOTIF) nor in the explicit ALLOW list.  Valid values (case-sensitive):
 
-- **`passthrough+log`**: log the syscall number and pass through to the real kernel
-- **`enosys+log`**: log the syscall number and return ENOSYS (DEFAULT)
+- **`passthrough+log`**: log the syscall number and pass through to the real kernel (DEFAULT through Phase 4)
+- **`enosys+log`**: log the syscall number and return ENOSYS (DEFAULT from Phase 5)
 - **`enosys`**: return ENOSYS without logging
 - **`passthrough`**: pass through silently (no log)
 
@@ -962,7 +962,9 @@ Controls behaviour when the guest executes a syscall that is neither in the inte
 1. It makes the catch-all a genuine safety net rather than a gap-filler.
 2. The classification process forces a design review of each syscall to determine whether it requires virtualization behavior.
 
-`enosys+log` is the DEFAULT because it makes classification gaps visible AND fails safely -- unknown syscalls return ENOSYS rather than silently reaching the real kernel.  `passthrough+log` remains available as an explicit opt-in for compatibility exploration where isolation is not required.  Log at `debug` level a BPF filter compile summary: total entries, count per action (USER_NOTIF / ALLOW / ENOSYS-version-gated / ENOSYS-removed).  Useful for verifying the filter matches expectations, especially when debugging `--kernel-version` gating behavior.
+Until the census is complete the default is `passthrough+log`: much of the interception set is not implemented yet, and failing everything unclassified would break every guest.  The census grows from the explicit passthrough table in `pkg/seccomp` (`Allowed`), whose entries are already exempt from this policy.
+
+`enosys+log` is the DEFAULT from Phase 5, when the census lands, because it makes classification gaps visible AND fails safely -- unknown syscalls return ENOSYS rather than silently reaching the real kernel.  `passthrough+log` remains available as an explicit opt-in for compatibility exploration where isolation is not required.  Log at `debug` level a BPF filter compile summary: total entries, count per action (USER_NOTIF / ALLOW / ENOSYS-version-gated / ENOSYS-removed).  Useful for verifying the filter matches expectations, especially when debugging `--kernel-version` gating behavior.
 
 **This is an ordinary debug-level log, NOT a gap entry**: it is subject to `--log-level` filtering and is suppressed at `--log-level=warn` or `--log-level=info`.
 
@@ -1092,11 +1094,13 @@ docker run --read-only \
 
 - **`PTHREAD_MUTEX_ROBUST` is silently broken in Phase 5 `set_tid_address` synthesis.** In Phase 5, `set_tid_address(tidptr)` is intercepted via USER_NOTIF synthesis (no kernel execution), so the kernel's `clear_child_tid` pointer is NOT updated.  glibc stores the returned virtualTID in `pd->tid` and in `mutex.__data.__owner`.  On thread exit, the kernel compares `current->pid` (hostTID) against `__owner & FUTEX_TID_MASK` (virtualTID) -- they do NOT match, so the kernel fails to write `FUTEX_OWNER_DIED` and does not wake waiters.
 
+  Every thread has a virtual TID from Phase 1, so on the ptrace path the supervisor closes this gap: just before the kernel walks a robust list (at a task's exit stop, or on entry to `execve`) it swaps the host TID into the lock words the task owns (`pkg/ptrace/robust_linux.go`).  Priority-inheritance futex operations, where the kernel resolves the TID in the lock word as a host TID, fail ENOSYS outside `--pid=host`, so the C library refuses to create such mutexes (TODO.md).
+
   **`pthread_join` is NOT affected**: it depends on `CLONE_CHILD_CLEARTID` at clone time, which is correctly registered.  The robust list itself IS correctly registered; it is the owner-TID mismatch that breaks cleanup.  Affects PostgreSQL crash recovery and any server daemon using POSIX robust mutexes.  Redis is NOT affected (single-threaded event loop).  P2 known limitation: the `set_tid_address` handler section describes the fix architecture; the Phase 5+ hybrid model (PTRACE_SYSEMU active alongside seccomp) or PTRACE_SYSEMU can address this.
 
 - **`/proc/PID/limits` not virtualized**: passthrough returns the supervisor's real rlimits, not the guest's virtual rlimits.  Tools like `prlimit`, `docker inspect`, and Kubernetes resource accounting may see supervisor limits.  P3 deferred: add `/proc/PID/limits` virtualization reading from `Process.virtualRlimits`.
 
-- **`rt_sigtimedwait` / `sigwaitinfo` (syscall 128) not intercepted.** Passthrough means the guest blocks waiting for real signals that may never arrive; the supervisor synthesizes `SIGCHLD` and other signals into the virtual queue, not the real kernel queue.  `sd_event_add_signal` and security daemons using synchronous signal collection miss virtually-synthesized signals.  P3 deferred: drain from the virtual `pendingSignals` queue; required for systemd-based workloads.
+- **`rt_sigtimedwait` / `sigwaitinfo` (syscall 128) pass through** apart from sender PID translation.  Once the supervisor synthesizes signals into a virtual queue (Phase 6), a guest blocking here would wait for real signals that never arrive.
 
 - **`rt_sigpending` (syscall 127) is intercepted and correctly returns virtual pending signals -- resolved.** The handler returns `thread.pendingSignals | (pendingSIGCHLDSynthesis ? SIGCHLD_BIT : 0)` with no mask filtering.  See the interception set section for the full formula.
 
@@ -1189,7 +1193,7 @@ Every syscall is classified into one of three categories:
 
 - **Intercept**: handled entirely by the supervisor (USER_NOTIF or PTRACE_SYSEMU path)
 - **Allow**: passed through to the real kernel without a supervisor stop (`SCMP_ACT_ALLOW`)
-- **Unknown**: not explicitly classified; handled by the `--unknown-syscall` policy (default: `enosys+log` -- return ENOSYS and log, for safe failure and visibility)
+- **Unknown**: not explicitly classified; handled by the `--unknown-syscall` policy (default from Phase 5: `enosys+log` -- return ENOSYS and log, for safe failure and visibility; `passthrough+log` until then)
 
 The exhaustive classification requirement (every known Linux syscall must have an explicit entry in the BPF filter) means the unknown catch-all fires only for syscalls added to Linux after the classification table was last updated -- genuinely rare in practice.
 
@@ -1445,7 +1449,7 @@ Phase 1 uses the pure ptrace path (no `--there-is-no-spoon` re-exec).  The shim 
 
 Phase 5 notes: add `PTRACE_O_TRACESECCOMP`; at `PTRACE_EVENT_SECCOMP` stops resume with `PTRACE_CONT`.  The `AwaitingPassthroughExit` flag still applies on Phase 5 intermediate `PTRACE_SYSCALL` paths (sendto address restoration, bind/connect mangling, etc.).
 
-**Orphan reaping:** the supervisor is the real kernel parent of all guest processes (via ptrace).  When a guest process exits without reaping its children, those children become orphans at the virtual process model level.  At the real kernel level, the supervisor (as their kernel parent) receives `SIGCHLD` and reaps them via `wait4`.  The supervisor removes the orphaned processes from the virtual process table and synthesizes any required `SIGCHLD` to the virtual grandparent.  No user action is required -- the supervisor handles all orphan cleanup transparently, regardless of whether virtual PID 1 of the namespace has exited.  For short-lived commands like `simulacra run tar ...`, this means the supervisor correctly cleans up any subprocesses that tar spawned, with no tini/dumb-init required.
+**Orphan reaping:** the initial process is made the host kernel's child subreaper (`prctl(PR_SET_CHILD_SUBREAPER)`, injected in place of its first syscall), so the kernel hands it every orphan, as it would a real init: it receives their `SIGCHLD` and can wait for them, and their `getppid` reports it.  A subreaper the guest declares itself adopts its own descendants.  The supervisor, which is the tracer of every guest process but the kernel parent only of the first, mirrors this in the virtual process tree (`pkg/simulation/ops.go`).  When the initial process exits, everything left is killed, so no tini/dumb-init is needed to avoid leaking processes.
 
 ### Phase 5 shim sequence (seccomp-unotify optimization)
 
@@ -1692,7 +1696,7 @@ Test binaries without `TestMain` still work -- they get the ptrace fallback auto
 
 **Default (virtual PID namespace):** every simulation has its own `Simulation.RootPIDNS`.  Guest processes are assigned virtual PIDs independent of host PIDs.  This is the normal mode and the only one that supports full PID virtualization.
 
-**`--pid=host` (passthrough PID namespace):** `Simulation.RootPIDNS` is nil.  Virtual PID allocation is skipped; `Process.virtualPIDs` maps directly to hostPID.  `getpid()` returns the real host PID; `/proc` serves real host PIDs.  Equivalent to Docker `--pid=host`.  Useful for debugging tools that need to see real host PIDs.  No PID translation anywhere in the supervisor.
+**`--pid=host` (passthrough PID namespace):** `Simulation.RootPIDNS` is an *identity* namespace: a virtual ID is the host ID, so every handler translates unconditionally and the translation changes nothing.  `getpid()` returns the real host PID; `/proc` serves real host PIDs.  Equivalent to Docker `--pid=host`.  Useful for debugging tools that need to see real host PIDs.  Orphans keep the host's reaping, and `kill()` with pid 0, -1, or -pgrp still reaches only supervised processes.
 
 **Using real kernel PID namespaces as substrate (near-term option):** if the simulation runs inside a real `CLONE_NEWPID` kernel namespace (created by the shim at startup), the kernel provides PID isolation by construction -- no guest process can see outside the namespace, PIDs within it start from 1 and are kernel-assigned, and `/proc` inside the namespace only shows in-namespace processes.  This **eliminates the need for PID translation entirely**: the supervisor's hostPID and the guest's virtualPID are the same number.  Orphan reaping, zombie cleanup, and PID recycling are handled by the kernel.  The supervisor still needs to track guest processes for signal forwarding, `SIGCHLD` synthesis, and resource accounting, but the translation layer disappears.  This also allows `/proc` mounts to be relaxed -- since the kernel namespace ensures containment, virtual `/proc` synthesis can be reduced to only the fields that need simulacra-specific values (PID namespace membership, capability set, etc.). Worth evaluating as a near-term implementation approach rather than treating as future work.
 
@@ -2215,6 +2219,7 @@ type Process struct {
     // This is the ONLY code path that triggers the populated→0 wakeup; without it, `runc delete`
     // hangs forever. Walk all ancestor nodes up to the cgroup root (v2) or controller root (v1)
     // because Linux cgroupv2 propagates populated status up the hierarchy.
+    // Phases 1-5: the kernel delivers parent-death signals itself; see Signal routing.
     // **PR_SET_PDEATHSIG delivery in WIFEXITED handler:** ALSO, at WIFEXITED time for a process,
     // iterate all of that process's CHILDREN and deliver pdeathsig to each child that has
     // `Process.pdeathsig != 0`. **Use `kill(child.hostTGID, pdeathsig)`** (thread-group targeted).
@@ -2433,11 +2438,18 @@ All of the following are intercepted via PTRACE_SYSEMU and handled in our virtua
 
 ### Signal routing
 
+**Implementation, Phases 1-5** (`pkg/ptrace/signals_linux.go`, `pids_linux.go`).  The guest's parent is its kernel parent and the kernel does the waiting, so most delivery is the kernel's own; the supervisor translates around it.  This supersedes, until the supervisor owns waiting (Phase 6), the supervisor-sent signals described below and under `SIGCHLD` synthesis and `PR_SET_PDEATHSIG` delivery:
+
+- A signal to one task (`kill` with a positive PID, `tkill`, `tgkill`, `rt_sigqueueinfo`) passes through with the target translated, which keeps the kernel's permission checks, zombie behaviour, and synchronous self-delivery.
+- `kill()` with pid 0, -1, or -pgrp is expanded by the supervisor over supervised processes only; the host's groups reach outside the Simulation.  Process group IDs are not virtualized yet.
+- `SIGCHLD` and parent-death signals come from the kernel.  The supervisor synthesizes neither.
+- Sender PIDs are made virtual at the signal-delivery stop, and for `rt_sigtimedwait` in the returned `siginfo_t`.  A sender outside the Simulation reads as PID 0.  `signalfd` reads are not yet translated.
+
 Signals between guest processes must be translated through the virtual PID table.  `kill()` IS in the interception set -- when a guest calls `kill(virtual_pid, sig)`, simulacra:
 
 1. Intercepts via PTRACE_SYSEMU; reads virtual_pid and sig from guest registers
 2. Translates virtual_pid through the calling process's PID namespace to find the host PID (cross-namespace: if the virtual_pid is from a different namespace, look up via the appropriate ancestor namespace chain -- find the Process with the matching VirtualPID in the target namespace, then get its hostPID)
-3. Calls real `kill(host_pid, sig)` from the supervisor process to deliver the signal
+3. Calls real `kill(host_pid, sig)` from the supervisor process to deliver the signal (from Phase 6; see the implementation note above)
 4. Sets PTRACE_SYSEMU return value to 0 (success) or -errno if no such process
 
 For cross-namespace kills (process A in namespace X tries to kill process B visible in X's ancestor namespace), simulacra finds the VirtualPID in the ancestor namespace's procs map, extracts hostPID, and delivers.  If the VirtualPID is not visible from A's namespace chain, return ESRCH.
@@ -4594,7 +4606,7 @@ This invariant must be re-evaluated at every implementation step, especially as 
 
 - **Abstract Unix socket namespace**: shared by all processes in the same outer container's network namespace.  Must be virtual (or isolated via `--abstract-sockets`).
 
-- **Kernel keyring** (session/user/group keyrings) -- shared beyond process boundary; `keyctl`/`add_key`/`request_key` are not yet in the interception set.  With the default `--unknown-syscall=enosys+log` policy, these syscalls return ENOSYS and do NOT leak.
+- **Kernel keyring** (session/user/group keyrings) -- shared beyond process boundary; `keyctl`/`add_key`/`request_key` are not yet in the interception set.  With `--unknown-syscall=enosys+log` (the default from Phase 5), these syscalls return ENOSYS and do NOT leak.
 
   **This isolation gap is policy-dependent:** with `--unknown-syscall=passthrough+log`, guest calls land directly on the host's user/session keyring and leak across simulacra instances.  Virtual keyring implementation is planned -- see § Side Quests / Future Work.
 
@@ -4641,7 +4653,7 @@ See §Core Architecture -- Progressive enhancement for the design principle.  Ap
 
 | Gap | Severity | Status |
 |---|---|---|
-| `ptrace`/`process_vm_readv` between Simulations | High | **In-scope, Phase 1**: policy check on guest ptrace calls, default: `isolate` (EPERM, no log -- intra-Simulation ptrace is normal debugging, not suspicious) |
+| `ptrace`/`process_vm_readv` between Simulations | High | **Phase 1**: targets are translated through the virtual PID table, so a task outside the Simulation cannot be named (ESRCH, as across a PID namespace).  A second tracer on a guest task gets the kernel's own EPERM: intra-guest ptrace is not yet virtualized |
 | Abstract Unix sockets shared across Simulations | Medium | **In-scope, Phase 8**: per-Simulation name mangling, default: `isolate+log` (matches `--abstract-sockets` flag default) |
 | SysV IPC shared across Simulations | Medium | Future work -- virtualize per-Simulation (same pattern as PID namespaces) |
 | Network passthrough shares outer container's network namespace | Medium | Intentional in passthrough mode; virtual networking mode (Phase 8) provides supervisor-enforced isolation via a userspace TCP/IP stack -- not kernel-enforced (`CLONE_NEWNET` requires CAP_SYS_ADMIN, which enables real kernel netns isolation -- see § Progressive enhancement security model) |
@@ -4786,6 +4798,8 @@ Without this retry, a single `SIGCHLD` (which arrives constantly in a running Si
 
 **Netlink goroutine lifecycle:** when the guest closes a netlink socket (intercepted `close()`), the supervisor's end of the socketpair receives EOF.  The netlink goroutine must detect this (read returns 0 or error) and exit.  If the goroutine is mid-processing at close time, it should finish the current request, then exit on the next read.  All goroutines must be tracked for graceful shutdown when the Simulation ends.  Missing goroutine cleanup = goroutine leaks.
 
+**Waiting, by phase:** Phases 1-5 let the real kernel wait and translate PIDs in both directions (see `pkg/ptrace/wait_linux.go`).  The supervisor-owned protocol below is planned for Phase 6; whether it is still needed is an open question in TODO.md.  The translation rewrites results at the syscall-exit stop, which Phase 5 must preserve for `wait4` and `waitid`.
+
 **Blocking `wait4()` from guest:** if the guest calls `wait4(-1)` (blocking, no WNOHANG) and no children have exited, the supervisor must stall the GUEST THREAD without blocking goroutine B_pid (which must remain available for other ptrace events from that thread).  Implementation: B_pid suspends the guest thread (does not call PTRACE_SYSEMU to resume it) and registers a "wake me when any child of PID X exits" callback on a channel.  When the DYING CHILD's B_pid goroutine processes the child's WIFEXITED event (removes Process entry, accumulates rusage), it fires the callback, waking the WAITING PARENT's B_pid to resume the guest with the exit status.
 
 **WUNTRACED (stopped events) specification:** when `options & WUNTRACED` is set and a child receives a stop signal (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`), enqueue a stop event to the parent's exitQueue with `wstatus = 0x7F | (signo << 8)` (the Linux wait4 stopped-process encoding: low byte = 0x7F makes `WIFSTOPPED(wstatus)` return true; high byte = signal number.  Do NOT use `WIFSTOPPED` as a constant -- it is a predicate macro returning bool, not the 0x7F value).  Trigger the stop event when the supervisor's PTRACE_SYSEMU(signo) forward of the stop signal causes the child to stop (T_STOPPED).  In ptrace mode: the child's stop signal generates a ptrace signal-delivery stop; the supervisor forwards it.  The supervisor can detect the resulting group-stop via WIFSTOPPED on the child's subsequent ptrace stop and enqueue the event.
@@ -4882,7 +4896,7 @@ The buffered channel (capacity 1) ensures that even if a child exits between Loc
 
 - Phase 5: `--there-is-no-spoon` shim installs OUR seccomp filter before execving the guest.  This filter classifies syscalls as USER_NOTIF (intercepted) or ALLOW (passthrough), enabling the fast path.
 
-  **Classification specification:** syscalls in the interception set (the list in Security Model → "The interception set") are classified as `SECCOMP_RET_USER_NOTIF`.  All others receive `SCMP_ACT_ALLOW` (passthrough).  A syscall classified as USER_NOTIF in this filter will NOT produce a PTRACE_SYSEMU stop -- it goes to the notifier fd.  A syscall classified as ALLOW runs without any supervisor stop.  The interception set list is the authoritative source for which classification each syscall receives.
+  **Classification specification:** syscalls in the interception set (the list in Security Model → "The interception set") are classified as `SECCOMP_RET_USER_NOTIF`.  Syscalls explicitly classified as passthrough receive `SCMP_ACT_ALLOW`.  Any syscall in neither group is routed to the supervisor by the filter's default action and handled per `--unknown-syscall` (§ `--unknown-syscall` flag).  A syscall classified as USER_NOTIF in this filter will NOT produce a PTRACE_SYSEMU stop -- it goes to the notifier fd.  A syscall classified as ALLOW runs without any supervisor stop.  The interception set and the explicit passthrough table are together the authoritative census.
 
 - Phase 6+: Guest calls to `seccomp()` are intercepted, rewritten, and installed on top of ours.
 
@@ -4945,26 +4959,18 @@ Implications:
 
 ### Unknown syscall policy
 
-When a guest makes a syscall we have not implemented:
+When a guest makes a syscall we have neither implemented nor explicitly classified as passthrough:
 
 ```text
---unknown-syscall=passthrough+log  (default)
+--unknown-syscall=passthrough+log  (default through Phase 4)
   → pass through to real kernel
   → log with structured fields: PID, comm, syscall number, arguments
   → enables gap discovery during development and deployment
-  Note: in Phase 1 (pure PTRACE_SYSEMU), ALL syscalls are intercepted so every unknown syscall
-  can be logged. In Phase 5+ (seccomp-unotify fast path), syscalls outside the interception set
-  receive SCMP_ACT_ALLOW in the seccomp filter and pass through WITHOUT a supervisor stop --
-  logging is unavailable for those in Phase 5+. **Startup warning required (Phase 5+ only):**
-  if `--unknown-syscall=passthrough+log` is active AND the supervisor is running in Phase 5+,
-  emit a `warn`-level log at startup: "warning: --unknown-syscall=passthrough+log cannot log
-  unknown syscalls in Phase 5 seccomp-unotify mode; unknown syscalls pass through the BPF filter
-  without a supervisor stop. Use enosys+log to log unknown syscalls at the cost of breaking them,
-  or accept that passthrough+log is effectively passthrough in Phase 5+." This warning is
-  suppressed in Phase 1-4. If logging unknown syscalls is required in Phase 5+, classify them
-  as USER_NOTIF in the filter (at performance cost).
+  Note: explicitly passed-through syscalls are never "unknown". In Phase 5+ the BPF filter's
+  default action routes unclassified syscalls to the supervisor, so logging keeps working;
+  syscalls classified ALLOW get no supervisor stop and are not logged.
 
---unknown-syscall=enosys+log
+--unknown-syscall=enosys+log  (default from Phase 5)
   → return ENOSYS
   → log with structured fields: PID, comm, syscall number, arguments
   → used for strict environments where passthrough is undesirable but logging is still needed
@@ -4979,7 +4985,7 @@ When a guest makes a syscall we have not implemented:
   → for performance-critical workloads where logging overhead is unacceptable
 ```
 
-The Wine model (passthrough + log) is the right default for a compatibility tool.  It lets programs run further before hitting a gap, revealing multiple gaps in one run rather than one at a time.
+The Wine model (passthrough + log) is the right default while the interception set is still being built: programs run further before hitting a gap, revealing multiple gaps in one run rather than one at a time.  Once the Phase 5 census exists, unclassified syscalls are genuinely rare, and failing safely wins.
 
 ### Abstract Unix sockets
 
@@ -5192,7 +5198,7 @@ Standard BPF programs from libseccomp emit a compact form: one `BPF_JEQ` per sys
 
       **POSIX lock exception (F_SETLK/F_SETLKW/F_GETLK):** traditional POSIX record locks identify ownership by the calling process's PID, NOT by the OFD.  In Phase 1-7, passthrough fds have VirtualFD == guestKernelFD and the guest executes F_SETLK via PTRACE_SYSCALL in its OWN process context -- the lock owner is the guest's hostPID, so cross-process POSIX lock contention works correctly in Phase 1-7.  Starting at Phase 8+, the supervisor holds hostFDs and calls fcntl(F_SETLK) from its own process context; ALL guest processes' POSIX lock calls then appear to come from the same supervisor PID, so two different guest processes' F_SETLK locks do NOT contend -- the kernel sees them as from the same process.  Cross-process POSIX record lock contention is broken in **Phase 8+** (not Phase 2-8).
 
-      **Phase 9 note:** the Phase 9 virtual lock table (keyed by virtual inode) provides correct cross-process POSIX lock semantics.  Package managers (apt, dpkg, rpm, yum) use flock()-based locks and are NOT affected; their locking works correctly.), `getrusage` (**required for ALL variants since it's in the interception set**: RUSAGE_CHILDREN (-1): return from Process.childRusage (supervisor accumulated; real kernel is 0 since ptrace consumed all exits)  RUSAGE_SELF (0): pass through via PTRACE_SYSCALL (**set `awaitingPassthroughExit=true` BEFORE calling PTRACE_SYSCALL**) OR read from /proc/hostPID/stat; the supervisor's self-usage numbers are correct for the guest process since it IS the guest process's usage RUSAGE_THREAD (1): same as RUSAGE_SELF but per-thread; pass through via PTRACE_SYSCALL (**set `awaitingPassthroughExit=true` BEFORE calling PTRACE_SYSCALL**)), `times` (syscall 100, **must be intercepted**: same reason as getrusage(RUSAGE_CHILDREN): the real kernel accumulates `tms_cutime`/`tms_cstime` from wait4() reaping, but simulacra's wait4 loop drains child accounting via ptrace, so the real kernel's values are always 0.  Return a synthesized `struct tms` using `Process.childRusage` for cutime/cstime and `/proc/hostPID/stat` fields for utime/stime.  Without interception, shells using `time`, make's resource accounting, and language runtimes that call `times()` see zero child CPU usage), `ioctl` (**required**: loop devices, TUN, FUSE, PTY, netlink, seccomp notifier all use ioctl), `umask` (required -- VFSMount.Create applies mode 0666 before umask; must track guest umask; **return value is the PREVIOUS umask** (Linux semantics: rax = old_umask after setting new); programs that use `old = umask(022); ... umask(old)` for restoration require correct old value), `access`, `faccessat`, `faccessat2` (required for fakeroot -- check against virtual credentials).
+      **Phase 9 note:** the Phase 9 virtual lock table (keyed by virtual inode) provides correct cross-process POSIX lock semantics.  Package managers (apt, dpkg, rpm, yum) use flock()-based locks and are NOT affected; their locking works correctly.), `getrusage` (**required for ALL variants since it's in the interception set**: RUSAGE_CHILDREN (-1): pass through until Phase 6 (the guest parent reaps its own children, so the real kernel's figures are correct); once the supervisor owns waiting, return from Process.childRusage (supervisor accumulated)  RUSAGE_SELF (0): pass through via PTRACE_SYSCALL (**set `awaitingPassthroughExit=true` BEFORE calling PTRACE_SYSCALL**) OR read from /proc/hostPID/stat; the supervisor's self-usage numbers are correct for the guest process since it IS the guest process's usage RUSAGE_THREAD (1): same as RUSAGE_SELF but per-thread; pass through via PTRACE_SYSCALL (**set `awaitingPassthroughExit=true` BEFORE calling PTRACE_SYSCALL**)), `times` (syscall 100, **must be intercepted**: same reason as getrusage(RUSAGE_CHILDREN): the real kernel accumulates `tms_cutime`/`tms_cstime` from wait4() reaping, but simulacra's wait4 loop drains child accounting via ptrace, so the real kernel's values are always 0.  Return a synthesized `struct tms` using `Process.childRusage` for cutime/cstime and `/proc/hostPID/stat` fields for utime/stime.  Without interception, shells using `time`, make's resource accounting, and language runtimes that call `times()` see zero child CPU usage), `ioctl` (**required**: loop devices, TUN, FUSE, PTY, netlink, seccomp notifier all use ioctl), `umask` (required -- VFSMount.Create applies mode 0666 before umask; must track guest umask; **return value is the PREVIOUS umask** (Linux semantics: rax = old_umask after setting new); programs that use `old = umask(022); ... umask(old)` for restoration require correct old value), `access`, `faccessat`, `faccessat2` (required for fakeroot -- check against virtual credentials).
 
       **`faccessat2` `AT_EACCESS` flag:** when `flags & AT_EACCESS`, use **effective** credentials (virtualEUID/virtualEGID) for the access check, NOT real credentials (virtualRUID/virtualRGID).  Without `AT_EACCESS`, use real credentials.  runc and containerd use `faccessat2(AT_EACCESS)` to verify binary executability as the container's effective user.  Using real credentials instead would produce wrong access check results for containers with different real and effective UIDs (e.g., after `seteuid(0)` without `setuid(0)`).  `getdents64` (syscall 217), `getdents` (syscall 78 -- **ALSO required**: older static binaries, older musl, and busybox use `getdents` not `getdents64`; without interception it gets `SCMP_ACT_ALLOW` in Phase 5, bypassing the overlay/synthetic-mount logic and returning real host directory contents; implement with the same merge algorithm as getdents64 but using the older `linux_dirent` struct layout, which differs from `linux_dirent64`: `d_ino` is `unsigned long` (8 bytes on 64-bit), `d_off` is `long`  (8 bytes), `d_reclen` is `unsigned short`, `d_name` is variable-length NUL-terminated, `d_type` is appended after the NUL of d_name (1 byte, used on Linux despite not being in POSIX dirent).
 
@@ -5528,6 +5534,8 @@ Standard BPF programs from libseccomp emit a compact form: one `BPF_JEQ` per sys
   pendingSignalRewrites []pendingSiginfo  // guarded by leaderProcess.mu; accessed via Simulation.Processes[hostTGID]
   ```
 
+  (Phases 1-5: the kernel raises `SIGCHLD` itself and only its sender is translated; see Signal routing.)
+
   **B_child (at WIFEXITED):** before calling `kill(hostParentTGID, SIGCHLD)`, acquire `leaderProcess.mu` (where leaderProcess = Simulation.Processes[parentHostTGID]), append a `pendingSiginfo{SIGCHLD, CLD_EXITED, virtualChildPID, virtualChildUID, exitStatus}` to `leaderProcess.pendingSignalRewrites`, release mu, then call kill().
 
   **B_pid (at signal-delivery stop for `SIGCHLD` or other `SA_SIGINFO` signal):** look up the leader's Process struct via `Simulation.Processes[receivingThread.hostTGID]`, call PTRACE_GETSIGINFO to get the kernel's siginfo.  If `si_pid == supervisor's own hostPID` (meaning: the supervisor sent this signal via kill()), check if `leaderProcess.pendingSignalRewrites` is non-empty; if so, dequeue the first entry and call PTRACE_SETSIGINFO with the virtual fields.  If the queue is empty (race: stop arrived before B_child enqueued -- should not happen given the enqueue-then-kill ordering), use PTRACE_GETSIGINFO values as-is.  The same queue mechanism applies to inter-guest kill()/tgkill(): B_sender enqueues to the receiver's LEADER before calling real kill(), B_recipient dequeues from the leader at the signal-delivery stop.
@@ -5576,6 +5584,9 @@ Standard BPF programs from libseccomp emit a compact form: one `BPF_JEQ` per sys
   **CRITICAL return-value semantics:** `setfsuid`/`setfsgid` ALWAYS return the PREVIOUS fsuid/fsgid value (not 0 on success, not -errno on failure -- they have no error path).  Read the current `creds.virtualFsUID` (or virtualFsGID) BEFORE updating it, then `SetReturn(previousValue, 0)`.  The standard idiom is `old = setfsuid(target); ...; setfsuid(old);` -- if the call returns 0 instead of `previousValue`, the restore call sets fsuid to 0 (root) instead of restoring the original value, corrupting the virtual credential state.  VFS operations done by the supervisor use the supervisor's real effective uid, not the guest's virtual fsuid -- inherent limitation; for fakeroot purposes the overlay VFS layer handles most permission scenarios), `capget`, `capset`, `prctl`
 
 - **`getpriority` (syscall 140) / `setpriority` (syscall 141):** **must be intercepted**: both take a `(which, who)` argument where `which` can be PRIO_PROCESS (0), PRIO_PGRP (1), or PRIO_USER (2), and `who` is a PID/PGID/UID.  Translation per `which`:
+
+  **Until selection over virtual processes exists** (`PRIO_USER`: Phase 4; `PRIO_PGRP`: Phase 6), group and user selectors fail EPERM, as do their `ioprio_get`/`ioprio_set` equivalents: passed through, they would reach host processes outside the Simulation.
+
 
   - `PRIO_PROCESS (0)`: translate virtualPID → hostPID, call real setpriority(PRIO_PROCESS, hostPID, prio).  `who=0` = calling thread's hostPID.
 
@@ -5649,7 +5660,7 @@ Standard BPF programs from libseccomp emit a compact form: one `BPF_JEQ` per sys
 
   **`SECBIT_NO_SETUID_FIXUP` suppresses capability adjustments on uid transitions:** when `(Process.securebits & SECBIT_NO_SETUID_FIXUP) != 0`, the capability transition logic at setuid/setresuid/setresgid time must NOT apply the normal "fixup" rules (i.e., do not clear the effective+permitted sets when leaving UID 0, and do not gain permitted capabilities when transitioning TO UID 0 via setuid).  runc sets `SECBIT_NO_SETUID_FIXUP` alongside `SECBIT_KEEP_CAPS` and `SECBIT_NOROOT` in its container init; omitting this check causes the virtual capability set to be modified incorrectly on any setuid() call inside the container.
 
-- **`prctl(PR_SET_PDEATHSIG, sig)` / `prctl(PR_GET_PDEATHSIG, &sig)`:** both must be intercepted.  `PR_SET_PDEATHSIG` stores in `Process.pdeathsig`.
+- **`prctl(PR_SET_PDEATHSIG, sig)` / `prctl(PR_GET_PDEATHSIG, &sig)`:** both must be intercepted.  `PR_SET_PDEATHSIG` stores in `Process.pdeathsig` and, in Phases 1-5, passes through so that the kernel validates and delivers it.  `PR_SET_DUMPABLE` is the opposite: virtual only, because a really non-dumpable guest would lock the supervisor out of its memory.
 
   **`PR_GET_PDEATHSIG` MUST also be intercepted**: without interception, the real kernel returns 0 (the supervisor never set anything in the real kernel for the guest).  Programs that round-trip SET/GET (container init scripts, service supervisors that probe pdeathsig state) will see 0 instead of the value just set.  Write `Process.pdeathsig` value to the guest's output pointer via process_vm_writev.
 
@@ -6232,6 +6243,8 @@ The calling thread immediately sees the new private UTS namespace; other threads
 
   **`get_robust_list(pid, ...)` / `set_robust_list(head, len)`:** `set_robust_list` is passthrough (the head_ptr is a guest-memory address; kernel stores it per-thread).  However, `get_robust_list(pid, head_out, len_out)` takes a `pid` argument requiring virtualTID→hostTID translation -- without it, Phase 9 (nested PID namespace, virtualTID ≠ hostTID) gets ESRCH for cross-process robust-mutex queries.  Add to interception set with virtualPID→hostTID translation.  Used by PostgreSQL and some database drivers for PTHREAD_MUTEX_ROBUST.
 
+  (On the ptrace path this is handled from Phase 1: see `pkg/ptrace/robust_linux.go`.  What follows applies where no exit stop exists.)
+
   **Known limitation -- robust mutex cleanup with virtualTID divergence**: glibc (2.34+) stores the return value of `set_tid_address` in `pd->tid` (overwriting the hostTID previously written by `CLONE_CHILD_SETTID`).  Since the spec intercepts `set_tid_address` (Phase 5) and returns virtualTID without kernel execution, `pd->tid = virtualTID`.  glibc's `pthread_mutex_lock` then stores `virtualTID` in the mutex's `__data.__owner` field.  On thread exit, the kernel walks the robust list and checks `current->pid == __owner & FUTEX_TID_MASK` -- since `current->pid` is hostTID and `__owner` is virtualTID, they do NOT match, and robust mutex cleanup (marking the mutex as owner-died and waking waiters) silently fails.  Workloads using `PTHREAD_MUTEX_ROBUST` (PostgreSQL, some database drivers) will see stuck mutexes after thread crashes.
 
   **Mitigation options:** (a) use the Phase 5 hybrid PTRACE_SYSEMU mode for `set_tid_address` -- classify as `SCMP_ACT_ALLOW` in the BPF filter, intercept via PTRACE_SYSEMU at entry, **set `awaitingPassthroughExit=true` BEFORE calling PTRACE_SYSCALL** (same requirement as all other PTRACE_SYSCALL passthrough paths), use PTRACE_SYSCALL passthrough to let the kernel register clear_child_tid, then rewrite RAX to virtualTID at the exit stop.  This achieves both correct tgkill routing AND robust mutex cleanup.  (b) during robust-list cleanup (intercepted via the thread's WIFEXITED path), synthesize the futex wakeup and owner-died mark for the robust list entries.  Option (a) is cleaner.
@@ -6250,7 +6263,7 @@ The calling thread immediately sees the new private UTS namespace; other threads
 
 - Uname: `uname`
 
-Any syscall not in the set passes through to the real kernel.
+Syscalls explicitly classified as passthrough (`pkg/seccomp`) reach the real kernel; any other syscall outside the set is unknown and handled per `--unknown-syscall`.
 
 **Struct serialization:** every syscall that returns data via a pointer argument (uname, stat, statx, getrlimit, clock_gettime, getsockname, etc.) requires:
 
@@ -7015,7 +7028,7 @@ These are potential future additions.  The architecture is designed to support t
 
 ### Virtual Keyring
 
-Kernel keyring syscalls (`add_key` / syscall 248, `request_key` / 249, `keyctl` / 250) are not yet in the interception set.  Under the default `--unknown-syscall=enosys+log` policy they return ENOSYS and do not leak.  Under `--unknown-syscall=passthrough+log` they reach the real kernel and leak across simulation instances.
+Kernel keyring syscalls (`add_key` / syscall 248, `request_key` / 249, `keyctl` / 250) are not yet in the interception set.  Under `--unknown-syscall=enosys+log` (the default from Phase 5) they return ENOSYS and do not leak.  Under `--unknown-syscall=passthrough+log` they reach the real kernel and leak across simulation instances.
 
 **Context: what Docker itself provides.** runc creates a fresh session keyring per container by default (`KEYCTL_JOIN_SESSION_KEYRING` in `standard_init_linux.go`; skipped only with `--no-new-keyring`).  This isolates `@s` (session keyring) per container.  However, the `@u` (user keyring) is keyed to UID, not session -- it is shared across all same-UID processes in the same user namespace, including across Docker containers.  Without `CLONE_NEWUSER`, Docker provides no user keyring isolation.  simulacra's default (`enosys+log`) is strictly better than Docker's passthrough for keyring safety; the virtual keyring implementation will provide full per-simulation isolation including `@u`, which Docker's default does not provide.
 
@@ -8190,10 +8203,10 @@ type Simulation struct {
     RootUTSNS   *UTSNamespace           // root UTS namespace; root process's utsNS points here
 
     // Process model
-    RootPIDNS   *PIDNamespace           // nil means --pid=host passthrough mode (no virtual PID
+    RootPIDNS   *PIDNamespace           // an identity namespace under --pid=host (no PID
                                         // namespace; guest PIDs pass through to real kernel PIDs).
                                         // Non-nil = virtual PID namespace is active. Every path that
-                                        // handles virtual PIDs MUST check RootPIDNS == nil first.
+                                        // translation); handlers translate unconditionally.
     Processes   map[int]*Process   // host PID → Process; **protected by Simulation.mu**
                                    // (NOT a sync.Map -- complex lifecycle semantics require
                                    // atomically testing + modifying process state under a lock;
@@ -8340,8 +8353,8 @@ const (
 
 type UnknownSyscallPolicy int
 const (
-    UnknownSyscallPassthroughLog UnknownSyscallPolicy = iota  // log + passthrough (DEFAULT; zero value)
-    UnknownSyscallEnosysLog                                   // log + ENOSYS
+    UnknownSyscallPassthroughLog UnknownSyscallPolicy = iota  // log + passthrough (DEFAULT through Phase 4; zero value)
+    UnknownSyscallEnosysLog                                   // log + ENOSYS (DEFAULT from Phase 5, when it becomes the zero value)
     UnknownSyscallEnosys                                      // ENOSYS without logging
     UnknownSyscallPassthrough                                 // passthrough silently
 )

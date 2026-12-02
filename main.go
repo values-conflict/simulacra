@@ -42,11 +42,19 @@ func main() {
 		return
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	go func() { cancel(interrupted{(<-signals).(syscall.Signal)}) }()
 
 	runCLI(ctx)
 }
+
+// interrupted is the cancellation cause when simulacra itself is signalled.
+type interrupted struct{ signal syscall.Signal }
+
+func (i interrupted) Error() string { return "interrupted: " + i.signal.String() }
 
 // runCLI initialises the cobra command tree and runs it with the given context.
 func runCLI(ctx context.Context) {
@@ -121,6 +129,8 @@ type runFlags struct {
 
 	env      []envs.Change
 	envClear bool
+	ulimits  []string
+	pid      string
 }
 
 // register declares the run subcommand's flags, bound to f.
@@ -134,7 +144,9 @@ func (f *runFlags) register(flags *pflag.FlagSet) {
 	flags.Var(envFlag{&f.env, envs.ParseSet}, "env", "set a guest environment variable, or copy it from simulacra's environment (repeatable)")
 	flags.Var(envFlag{&f.env, envs.ParseUnset}, "env-unset", "remove a guest environment variable (repeatable)")
 	flags.BoolVar(&f.envClear, "env-clear", false, "start the guest from an empty environment instead of simulacra's")
-	singleValued(flags, "log-level", "log-output", "unknown-syscall")
+	flags.StringArrayVar(&f.ulimits, "ulimit", nil, "initial resource limit as name=soft[:hard], -1 for unlimited (repeatable)")
+	flags.StringVar(&f.pid, "pid", "", "PID namespace: host shows the guest real host PIDs (default: virtual)")
+	singleValued(flags, "log-level", "log-output", "unknown-syscall", "pid")
 }
 
 func newRunCmd() *cobra.Command {
@@ -210,7 +222,9 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 		return fmt.Errorf("invalid --unknown-syscall value %q; valid: passthrough+log, enosys+log, enosys, passthrough", f.unknownSyscall)
 	}
 
-	f.apply(&cfg, os.Environ())
+	if err := f.apply(&cfg, os.Environ()); err != nil {
+		return err
+	}
 
 	rt := supervisor.New(cfg)
 	defer rt.Close()
@@ -219,6 +233,12 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 	guestArgs := args[1:]
 
 	result, err := rt.Run(ctx, binary, guestArgs...)
+	var stopped interrupted
+	if errors.As(context.Cause(ctx), &stopped) {
+		closeLog()
+		dieBySignal(stopped.signal)
+		os.Exit(128 + int(stopped.signal))
+	}
 	if err != nil {
 		if errors.Is(err, simulation.ErrSupervisorCrashed) {
 			fmt.Fprintln(os.Stderr, "simulacra:", err)
@@ -241,17 +261,42 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 	}
 
 	closeLog()
+	if result.Signal != 0 {
+		dieBySignal(result.Signal)
+	}
 	os.Exit(result.ExitCode)
 	return nil
 }
 
-// apply sets the guest environment from the flags.  host is simulacra's own environment.
-func (f *runFlags) apply(cfg *simulation.Config, host []string) {
+// apply sets the guest environment, resource limits, and PID namespace from the flags.  host is simulacra's own environment.
+func (f *runFlags) apply(cfg *simulation.Config, host []string) error {
 	var base []string
 	if !f.envClear {
 		base = host
 	}
 	cfg.Environ = envs.Apply(base, f.env, host)
+
+	seen := map[simulation.UlimitResource]bool{}
+	for _, arg := range f.ulimits {
+		u, err := simulation.ParseUlimit(arg)
+		if err != nil {
+			return fmt.Errorf("invalid --ulimit: %w", err)
+		}
+		if seen[u.Resource] {
+			return fmt.Errorf("duplicate --ulimit resource '%s': specified more than once; use a single --ulimit %s=soft:hard to set the value", u.Resource, u.Resource)
+		}
+		seen[u.Resource] = true
+		cfg.Ulimits = append(cfg.Ulimits, u)
+	}
+
+	switch f.pid {
+	case "":
+	case "host":
+		cfg.PIDHost = true
+	default:
+		return fmt.Errorf("invalid --pid value '%s'; only 'host' is accepted", f.pid)
+	}
+	return nil
 }
 
 // shimMain is the pre-exec guest shim entry point.  It exists in the binary from Phase 0 (per §The Shim) but is never reached until Phase 5 switches from pure ptrace to seccomp-unotify and activates the re-exec path.

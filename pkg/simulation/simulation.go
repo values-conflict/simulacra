@@ -5,6 +5,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 // VirtualPID is a PID as seen by processes inside a virtual PID namespace. The same real process has a different VirtualPID in each ancestor namespace.  Typed as int32 to match Linux pid_t.
@@ -163,7 +164,7 @@ type Simulation struct {
 	// RootUTSNS is the root UTS namespace for this Simulation.
 	RootUTSNS *UTSNamespace
 
-	// RootPIDNS is the root virtual PID namespace. nil means --pid=host passthrough (no virtual PID namespace).
+	// RootPIDNS is the root PID namespace; an identity namespace under --pid=host.
 	RootPIDNS *PIDNamespace
 
 	// Processes maps host PID to Process. Protected by mu.
@@ -221,6 +222,13 @@ type Simulation struct {
 	// MemAccessBackend selects how the supervisor reads/writes guest process memory. Read-only after init.
 	MemAccessBackend MemAccessBackend
 
+	// Ulimits are the initial guest resource limits (Config.Ulimits). Read-only after init.
+	Ulimits []UlimitEntry
+
+	// init is the initial guest process; initAdoptsOrphans is set once it is the host kernel's child subreaper. Protected by mu.
+	init              *Process
+	initAdoptsOrphans bool
+
 	// GapLog records unhandled syscalls and other gaps for operator review.
 	GapLog *GapLogger
 
@@ -239,6 +247,11 @@ func NewSimulation(cfg Config) (*Simulation, error) {
 	if cfg.CgroupMode == CgroupVirtual {
 		return nil, &invalidOptionError{msg: "CgroupVirtual is not user-selectable; use CgroupV2"}
 	}
+	for _, u := range cfg.Ulimits {
+		if err := u.validate(); err != nil {
+			return nil, &invalidOptionError{msg: err.Error()}
+		}
+	}
 	sim := &Simulation{
 		Processes:           make(map[int]*Process),
 		LoadedModules:       make(map[string]struct{}),
@@ -254,11 +267,11 @@ func NewSimulation(cfg Config) (*Simulation, error) {
 		Plugins:             cfg.Plugins,
 		MemAccessBackend:    cfg.MemAccessBackend,
 		Environ:             cfg.Environ,
+		Ulimits:             cfg.Ulimits,
 	}
 	sim.nextNSID.Store(1)
-	if !cfg.PIDHost {
-		sim.RootPIDNS = newPIDNamespace(sim.nextNSID.Add(1))
-	}
+	sim.RootPIDNS = newPIDNamespace(sim.nextNSID.Add(1))
+	sim.RootPIDNS.identity = cfg.PIDHost
 	return sim, nil
 }
 
@@ -271,6 +284,8 @@ type RunResult struct {
 	Stdout   string
 	Stderr   string
 	ExitCode int
+	// Signal is the signal that killed the initial guest process (zero if it exited); ExitCode is then 128+Signal.
+	Signal syscall.Signal
 }
 
 // SyscallCtx carries the context for one guest syscall interception. Handlers set Thread.HasPendingRaxRewrite + Thread.PendingRax to override the return value; leave those clear for pure passthrough.  Set Passthrough = true for unknown syscalls that should reach the real kernel unmodified.

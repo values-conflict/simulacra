@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -54,13 +55,26 @@ type supervisor struct {
 	sim *simulation.Simulation
 
 	ptraceReqCh chan ptraceReq
-	waitCh      chan stop
+
+	// wait events queued by the process-wide collector for T_ptrace
+	stopsMu    sync.Mutex
+	stops      []stop
+	stopsReady chan struct{}
 
 	dispatchCh   sync.Map // int → chan ptraceEvent
 	doneCh       sync.Map // int → chan struct{}
 	pendingStops sync.Map // int → chan ptraceEvent (pre-birth)
 
-	exitCode   int
+	statusMu   sync.Mutex
+	exitCode   int            // initial process status (guarded by statusMu)
+	exitSignal syscall.Signal // signal that killed the initial process (guarded by statusMu)
+	initExited atomic.Bool    // the initial process is gone: nothing may outlive it
+
+	// child subreaper injection into the initial process, touched only by its own B_pid goroutine after startup
+	initHostPID   int
+	wantSubreaper bool
+	displaced     *syscall.PtraceRegs // the guest syscall the injection is standing in for
+
 	done       chan struct{} // closed when all guest processes have exited
 	doneOnce   sync.Once
 	runnerDone chan struct{} // closed when T_ptrace goroutine exits
@@ -71,29 +85,32 @@ type supervisor struct {
 	// pendingForkVirtualPID stores the virtual child PID at PTRACE_EVENT_CLONE so the parent's exit stop can rewrite RAX -- key: parentHostPID (int)
 	pendingForkVirtualPID sync.Map
 
-	// threadPIDs marks CLONE_THREAD child hostPIDs -- threads share the parent's virtualPID (no PID allocation) and do not affect ProcessCount on exit -- key: childHostPID (int); value: struct{}
-	threadPIDs sync.Map
+	// threads holds CLONE_THREAD tasks, which do not count as processes -- key: host TID (int); value: *simulation.Process
+	threads sync.Map
 }
 
-// Run forks and traces binary under the supervisor's ptrace control.  The context controls the simulation's lifetime: cancelling ctx sends SIGKILL to all guest processes via PTRACE_O_EXITKILL and causes Run to return.
-func Run(ctx context.Context, sim *simulation.Simulation, preRaiseRlimits [16]unix.Rlimit, binary string, args []string) (int, error) {
+// Run forks and traces binary under the supervisor's ptrace control, returning once the initial process has exited and everything else with it.  The context controls the simulation's lifetime: cancelling ctx sends SIGKILL to all guest processes via PTRACE_O_EXITKILL and causes Run to return.
+func Run(ctx context.Context, sim *simulation.Simulation, preRaiseRlimits [16]unix.Rlimit, binary string, args []string) (*simulation.RunResult, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	s := &supervisor{
 		sim:             sim,
 		ptraceReqCh:     make(chan ptraceReq, 1024),
-		waitCh:          make(chan stop, 256),
+		stopsReady:      make(chan struct{}, 1),
 		done:            make(chan struct{}),
 		runnerDone:      make(chan struct{}),
 		fatalCh:         make(chan error, 1),
 		preRaiseRlimits: preRaiseRlimits,
 	}
 
+	waits.join()
+	defer waits.leave()
+
 	startErrCh := make(chan error, 1)
 	go s.runTPtrace(ctx, binary, args, startErrCh)
 	if err := <-startErrCh; err != nil {
-		return 0, err
+		return nil, err
 	}
 
 	// wait for natural completion, context cancellation, or a fatal error (T_ptrace panic / watchdog stall)
@@ -108,9 +125,22 @@ func Run(ctx context.Context, sim *simulation.Simulation, preRaiseRlimits [16]un
 	cancel()
 	<-s.runnerDone // wait for T_ptrace's OS thread to exit before returning
 	if fatalErr != nil {
-		return 0, fatalErr
+		return nil, fatalErr
 	}
-	return s.exitCode, nil
+	if !s.initExited.Load() {
+		// cancelled with the initial process still running: it dies with the tracer
+		return &simulation.RunResult{ExitCode: 128 + int(syscall.SIGKILL), Signal: syscall.SIGKILL}, nil
+	}
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	return &simulation.RunResult{ExitCode: s.exitCode, Signal: s.exitSignal}, nil
+}
+
+// setStatus records the initial process's status as the simulation's.
+func (s *supervisor) setStatus(exitCode int, sig syscall.Signal) {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	s.exitCode, s.exitSignal = exitCode, sig
 }
 
 // runTPtrace is the OS-locked goroutine that owns all ptrace() calls.  When its goroutine exits (normally, via panic recovery, or via ctx cancellation), the locked OS thread terminates, triggering PTRACE_O_EXITKILL on all remaining guests -- see runtime.LockOSThread's documented behavior. Never calls os.Exit/syscall.Exit: this is library code and must not terminate a process that may be running unrelated work (e.g. other Simulations in the same test binary).
@@ -144,16 +174,22 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 	hostPID := cmd.Process.Pid
 	cmd = nil //nolint:ineffassign
 
-	vpid, err := s.sim.RootPIDNS.AllocPID()
+	vpid, err := s.sim.RootPIDNS.Assign(hostPID)
 	if err != nil {
 		slog.Error("PID allocation", "err", err)
-		syscall.Kill(hostPID, syscall.SIGKILL) //nolint:errcheck
+		abortStart(hostPID)
 		startErrCh <- err
 		return
 	}
 
+	limits, err := s.applyInitialRlimits(hostPID)
+	if err != nil {
+		abortStart(hostPID)
+		startErrCh <- err
+		return
+	}
 	initRlimits := &simulation.SharedRlimits{}
-	initRlimits.Init(s.preRaiseRlimits)
+	initRlimits.Init(limits)
 	initCreds := &simulation.SharedCreds{
 		VirtualRUID:  s.sim.VirtualUID,
 		VirtualEUID:  s.sim.VirtualUID,
@@ -172,7 +208,10 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 	s.dispatchCh.Store(hostPID, eventCh)
 	s.doneCh.Store(hostPID, doneC)
 
-	go s.waitCollect()
+	s.initHostPID = hostPID
+	s.wantSubreaper = !s.sim.RootPIDNS.Identity() // under --pid=host the guest keeps the host's reaping
+
+	waits.claim(hostPID, s)
 	go s.runBPid(ctx, hostPID, proc)
 	go s.watchdog(ctx)
 
@@ -180,8 +219,10 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 
 	for {
 		select {
-		case ev := <-s.waitCh:
-			s.dispatchStop(ev)
+		case <-s.stopsReady:
+			for _, ev := range s.takeStops() {
+				s.dispatchStop(ev)
+			}
 		case req := <-s.ptraceReqCh:
 			s.execPtraceReq(req)
 		case <-s.done:
@@ -190,6 +231,41 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 			return
 		}
 	}
+}
+
+// applyInitialRlimits puts the guest's starting limits on the freshly started (still stopped) initial process and returns its virtual view of them: the limits simulacra itself inherited, overridden by Config.Ulimits.
+func (s *supervisor) applyInitialRlimits(hostPID int) ([16]unix.Rlimit, error) {
+	limits := s.preRaiseRlimits
+	apply := map[int]bool{}
+	for _, u := range s.sim.Ulimits {
+		limits[u.Resource] = unix.Rlimit{Cur: u.Soft, Max: u.Hard}
+		apply[int(u.Resource)] = !u.Resource.VirtualOnly()
+	}
+	for resource, enforce := range apply {
+		if !enforce {
+			continue
+		}
+		// ISOLATION: native prlimit on the initial guest process.
+		// Checked against: the isolation invariant -- per-process limits reach nothing outside that process (per-user ones are virtual only).
+		// Safe because: hostPID is the guest process just started.
+		if err := unix.Prlimit(hostPID, resource, &limits[resource], nil); err != nil {
+			return limits, fmt.Errorf("apply ulimit %s: %w", simulation.UlimitResource(resource), err)
+		}
+	}
+	if _, overridden := apply[unix.RLIMIT_NOFILE]; !overridden {
+		// the guest inherited the supervisor's raised soft limit: give it back the one simulacra started with
+		if err := unix.Prlimit(hostPID, unix.RLIMIT_NOFILE, &limits[unix.RLIMIT_NOFILE], nil); err != nil {
+			slog.Debug("restore guest RLIMIT_NOFILE", "err", err)
+		}
+	}
+	return limits, nil
+}
+
+// abortStart destroys an initial process whose startup failed.
+func abortStart(hostPID int) {
+	syscall.Kill(hostPID, syscall.SIGKILL) //nolint:errcheck // already failing
+	var ws syscall.WaitStatus
+	syscall.Wait4(hostPID, &ws, syscall.WALL, nil) //nolint:errcheck // reap if possible
 }
 
 // execPtraceReq runs one ptrace request.  Must only be called from T_ptrace.
@@ -297,21 +373,6 @@ func (s *supervisor) dispatchStop(ev stop) {
 	}
 }
 
-func (s *supervisor) waitCollect() {
-	for {
-		var wstatus syscall.WaitStatus
-		var ru syscall.Rusage
-		pid, err := syscall.Wait4(-1, &wstatus, syscall.WALL, &ru)
-		if err == syscall.EINTR {
-			continue
-		}
-		if err != nil {
-			return
-		}
-		s.waitCh <- stop{pid, wstatus, ru}
-	}
-}
-
 func (s *supervisor) watchdog(ctx context.Context) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
@@ -390,7 +451,7 @@ func (s *supervisor) runBPid(ctx context.Context, hostPID int, proc *simulation.
 		s.dispatchCh.Delete(hostPID)
 		s.doneCh.Delete(hostPID)
 		s.pendingForkVirtualPID.Delete(hostPID)
-		s.threadPIDs.Delete(hostPID)
+		s.threads.Delete(hostPID)
 	}()
 
 	if ch, ok := s.pendingStops.LoadAndDelete(hostPID); ok {
@@ -426,6 +487,11 @@ func (s *supervisor) runBPid(ctx context.Context, hostPID int, proc *simulation.
 func (s *supervisor) handleEvent(ctx context.Context, hostPID int, proc *simulation.Process, thread *simulation.TracedThread, ev ptraceEvent) {
 	wstatus := ev.wstatus
 
+	if ev.pid == 0 {
+		thread.SetExitRequested() // retired: this thread ID no longer exists (see adoptExecThread)
+		return
+	}
+
 	if !thread.BootstrapComplete {
 		s.handleBootstrap(hostPID, proc, thread, wstatus)
 		return
@@ -433,9 +499,9 @@ func (s *supervisor) handleEvent(ctx context.Context, hostPID int, proc *simulat
 
 	switch {
 	case wstatus.Exited():
-		s.handleWIFEXITED(hostPID, proc, thread, wstatus, ev.rusage)
+		s.handleExit(hostPID, proc, thread, wstatus.ExitStatus(), 0, ev.rusage)
 	case wstatus.Signaled():
-		s.handleWIFSIGNALED(hostPID, proc, thread, wstatus)
+		s.handleExit(hostPID, proc, thread, 128+int(wstatus.Signal()), wstatus.Signal(), ev.rusage)
 	case wstatus.Stopped():
 		sig := wstatus.StopSignal()
 		ptEvent := int(wstatus) >> 16
@@ -467,6 +533,13 @@ func (s *supervisor) handleBootstrap(hostPID int, proc *simulation.Process, thre
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 
 	case sig == syscall.SIGSTOP && int(wstatus)>>16 == 0:
+		if thread.ChildTID != 0 {
+			// CLONE_CHILD_SETTID: the kernel has stored the host TID by now
+			if err := s.writeMem(hostPID, thread.ChildTID, tidBytes(proc.VirtualTID())); err != nil {
+				slog.Debug("CLONE_CHILD_SETTID rewrite", "pid", hostPID, "err", err)
+			}
+			thread.ChildTID = 0
+		}
 		thread.BootstrapComplete = true
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 
@@ -477,71 +550,28 @@ func (s *supervisor) handleBootstrap(hostPID int, proc *simulation.Process, thre
 	}
 }
 
-func (s *supervisor) handleWIFEXITED(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, wstatus syscall.WaitStatus, rusage syscall.Rusage) {
-	// CLONE_THREAD sibling exit: just mark done; no ProcessCount change, no SIGCHLD
-	if _, isThread := s.threadPIDs.LoadAndDelete(hostPID); isThread {
-		thread.SetExitRequested()
-		return
-	}
-
-	exitCode := wstatus.ExitStatus()
-
-	// deliver pdeathsig to children before removing this process
-	if ps := proc.Pdeathsig(); ps != 0 {
-		for _, child := range proc.Children() {
-			syscall.Kill(child.HostTGID(), ps) //nolint:errcheck
-		}
-	}
-
-	// synthesize SIGCHLD to the parent
-	// - Phase 1 limitation: si_pid reflects the supervisor's hostPID, not the virtual child PID
-	// - Phase 6 adds PTRACE_SETSIGINFO-based si_pid rewriting
-	if parentTGID := proc.ParentHostTGID(); parentTGID != 0 {
-		syscall.Kill(parentTGID, syscall.SIGCHLD) //nolint:errcheck
-	}
-
-	s.sim.RemoveProcess(hostPID, proc, rusage)
-	if s.sim.ProcessCount() == 0 {
-		thread.SetExitRequested()
-		s.doneOnce.Do(func() {
-			s.exitCode = exitCode
-			close(s.done)
-		})
-	}
-}
-
-func (s *supervisor) handleWIFSIGNALED(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, wstatus syscall.WaitStatus) {
-	if _, isThread := s.threadPIDs.LoadAndDelete(hostPID); isThread {
-		thread.SetExitRequested()
-		return
-	}
-	sig := wstatus.Signal()
-	s.sim.RemoveProcess(hostPID, proc, syscall.Rusage{})
-	if s.sim.ProcessCount() == 0 {
-		thread.SetExitRequested()
-		s.doneOnce.Do(func() {
-			s.exitCode = 128 + int(sig)
-			close(s.done)
-		})
-	}
-}
-
 func (s *supervisor) handlePtraceEvent(ctx context.Context, hostPID int, proc *simulation.Process, thread *simulation.TracedThread, wstatus syscall.WaitStatus, event int) {
 	switch event {
 	case unix.PTRACE_EVENT_FORK, unix.PTRACE_EVENT_CLONE, unix.PTRACE_EVENT_VFORK:
-		s.handleForkClone(ctx, hostPID, proc, thread, event)
+		s.handleForkClone(ctx, hostPID, proc)
 
 	case unix.PTRACE_EVENT_EXEC:
+		// the message is the caller's previous thread ID, which differs when a non-leader thread execs
+		if former, err := s.ptraceGetEventMsg(hostPID); err == nil && int(former) != hostPID && former != 0 {
+			s.adoptExecThread(hostPID, int(former), thread)
+		}
 		regs, err := s.ptraceGetRegs(hostPID)
 		if err == nil {
 			s.zeroAuxvSysinfoEhdr(hostPID, regs)
 		}
 		// NB: AwaitingPassthroughExit is deliberately NOT cleared: the execve's exit stop still arrives and must pair with its entry, or every later stop on this thread is entry/exit-swapped
-		thread.HasPendingRaxRewrite = false
+		clearPending(thread) // the old image, and any buffers in it, are gone
+		s.pendingForkVirtualPID.Delete(hostPID)
 		proc.SetHasExeced(true)
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 
 	case unix.PTRACE_EVENT_EXIT:
+		s.releaseRobustOnExit(hostPID, proc)
 		s.ptraceCont(hostPID, 0) //nolint:errcheck
 
 	case unix.PTRACE_EVENT_VFORK_DONE:
@@ -550,62 +580,6 @@ func (s *supervisor) handlePtraceEvent(ctx context.Context, hostPID int, proc *s
 	default:
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 	}
-}
-
-func (s *supervisor) handleForkClone(ctx context.Context, parentHostPID int, proc *simulation.Process, thread *simulation.TracedThread, event int) {
-	childHostPIDRaw, err := s.ptraceGetEventMsg(parentHostPID)
-	if err != nil {
-		slog.Error("PTRACE_GETEVENTMSG", "pid", parentHostPID, "err", err)
-		s.ptraceSyscall(parentHostPID, 0) //nolint:errcheck
-		return
-	}
-	childHostPID := int(childHostPIDRaw)
-
-	// for PTRACE_EVENT_CLONE: check whether this is a new thread (CLONE_THREAD) or a new process -- threads share the parent's virtualPID and do NOT consume a PID counter slot or appear in the virtual PID namespace
-	if event == unix.PTRACE_EVENT_CLONE {
-		if regs, regErr := s.ptraceGetRegs(parentHostPID); regErr == nil {
-			if regs.Rdi&unix.CLONE_THREAD != 0 {
-				s.handleNewThread(ctx, parentHostPID, childHostPID, proc)
-				return
-			}
-		}
-	}
-
-	vpid, err := s.sim.RootPIDNS.AllocPID()
-	if err != nil {
-		slog.Error("PID exhausted at fork", "err", err)
-		s.ptraceSyscall(parentHostPID, 0) //nolint:errcheck
-		return
-	}
-
-	childProc := simulation.NewChildProcess(childHostPID, proc, vpid)
-	s.sim.AddProcess(childHostPID, childProc)
-
-	s.pendingForkVirtualPID.Store(parentHostPID, vpid)
-
-	childEventCh := make(chan ptraceEvent, 1024)
-	childDoneC := make(chan struct{})
-	s.dispatchCh.Store(childHostPID, childEventCh)
-	s.doneCh.Store(childHostPID, childDoneC)
-
-	go s.runBPid(ctx, childHostPID, childProc)
-
-	// resume parent with PTRACE_SYSCALL to get the fork syscall-exit stop where we rewrite RAX to the virtual child PID
-	s.ptraceSyscall(parentHostPID, 0) //nolint:errcheck
-}
-
-// handleNewThread handles PTRACE_EVENT_CLONE with CLONE_THREAD set.  The new thread shares the parent's virtualPID and is tracked separately so its ptrace events are dispatched, but it does not consume a virtual PID slot and its exit does not affect ProcessCount or trigger SIGCHLD.
-func (s *supervisor) handleNewThread(ctx context.Context, parentHostPID, childHostPID int, leader *simulation.Process) {
-	threadProc := simulation.NewThreadEntry(childHostPID, leader)
-
-	childEventCh := make(chan ptraceEvent, 1024)
-	childDoneC := make(chan struct{})
-	s.dispatchCh.Store(childHostPID, childEventCh)
-	s.doneCh.Store(childHostPID, childDoneC)
-	s.threadPIDs.Store(childHostPID, struct{}{})
-
-	go s.runBPid(ctx, childHostPID, threadProc)
-	s.ptraceSyscall(parentHostPID, 0) //nolint:errcheck
 }
 
 func (s *supervisor) handleSyscallStop(ctx context.Context, hostPID int, proc *simulation.Process, thread *simulation.TracedThread) {
@@ -623,6 +597,12 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 		// process may have exited before we could read registers (benign race)
 		slog.Debug("PTRACE_GETREGS at entry", "pid", hostPID, "err", err)
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
+		return
+	}
+
+	// before the initial process's first syscall: make it the orphans' reaper
+	if hostPID == s.initHostPID && s.wantSubreaper {
+		s.injectSubreaper(hostPID, thread, regs)
 		return
 	}
 
@@ -655,7 +635,7 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 	}
 
 	// write back any register changes (ORIG_RAX redirect, etc)
-	if err := s.ptraceSetRegs(hostPID, regs); err != nil {
+	if err := s.ptraceSetRegs(hostPID, regs); err != nil && err != syscall.ESRCH { // ESRCH: killed while stopped
 		slog.Error("PTRACE_SETREGS at entry", "pid", hostPID, "err", err)
 	}
 	thread.AwaitingPassthroughExit = true
@@ -663,35 +643,73 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 }
 
 func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, thread *simulation.TracedThread) {
-	// rewrite fork/clone RAX from host child PID to virtual child PID
-	if vpidAny, ok := s.pendingForkVirtualPID.LoadAndDelete(hostPID); ok {
-		regs, err := s.ptraceGetRegs(hostPID)
-		if err == nil && int64(regs.Rax) > 0 {
-			regs.Rax = uint64(vpidAny.(simulation.VirtualPID))
-			s.ptraceSetRegs(hostPID, regs) //nolint:errcheck
-		}
+	if hostPID == s.initHostPID && s.displaced != nil {
+		s.finishInjection(hostPID)
+		return
+	}
+
+	regs, err := s.ptraceGetRegs(hostPID)
+	if err != nil {
+		// process may have exited before we could read registers (benign race); the pending state must not leak into a later syscall
+		clearPending(thread)
+		s.pendingForkVirtualPID.Delete(hostPID)
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 		return
+	}
+
+	dirty := s.restoreRewrites(hostPID, thread, regs)
+
+	if wait := thread.PendingWait; wait != nil {
+		thread.PendingWait = nil
+		s.finishWait(hostPID, s.sim.RootPIDNS, wait, regs)
+		dirty = true
+	}
+
+	if addr := thread.PendingSiginfo; addr != 0 {
+		thread.PendingSiginfo = 0
+		if int64(regs.Rax) > 0 { // the signal number collected
+			s.translateCollected(hostPID, proc, addr)
+		}
+	}
+
+	if pending := thread.PendingPID; pending != nil {
+		thread.PendingPID = nil
+		s.finishPID(hostPID, s.sim.RootPIDNS, pending, regs)
+		dirty = true
+	}
+
+	if addrs := thread.PendingRecv; addrs != nil {
+		thread.PendingRecv = nil
+		s.finishRecv(hostPID, s.sim.RootPIDNS, addrs, regs)
+		dirty = true
+	}
+
+	// rewrite fork/clone RAX from host child ID to virtual child ID
+	if vidAny, ok := s.pendingForkVirtualPID.LoadAndDelete(hostPID); ok && int64(regs.Rax) > 0 {
+		regs.Rax = uint64(vidAny.(simulation.VirtualPID))
+		dirty = true
 	}
 
 	// apply pending supervisor-computed return value (intercepted syscalls)
 	if thread.HasPendingRaxRewrite {
 		thread.HasPendingRaxRewrite = false
-		regs, err := s.ptraceGetRegs(hostPID)
-		if err == nil {
-			// write any pending guest memory (prctl PR_GET_PDEATHSIG, getrlimit, etc) -- if the write fails, the guest must see EFAULT, not the cached success value from a write that never landed
-			if thread.PendingWriteData != nil {
-				if werr := s.writeMem(hostPID, thread.PendingWriteAddr, thread.PendingWriteData); werr != nil {
-					slog.Debug("writeMem at syscall exit", "pid", hostPID, "err", werr)
-					thread.PendingRax = negErrno(syscall.EFAULT)
-				}
-				thread.PendingWriteData = nil
+		// write any pending guest memory (prctl PR_GET_PDEATHSIG, getrlimit, etc) -- if the write fails, the guest must see EFAULT, not the cached success value from a write that never landed
+		if thread.PendingWriteData != nil {
+			if werr := s.writeMem(hostPID, thread.PendingWriteAddr, thread.PendingWriteData); werr != nil {
+				slog.Debug("writeMem at syscall exit", "pid", hostPID, "err", werr)
+				thread.PendingRax = negErrno(syscall.EFAULT)
 			}
-			regs.Rax = thread.PendingRax
-			s.ptraceSetRegs(hostPID, regs) //nolint:errcheck
+			thread.PendingWriteData = nil
 		}
+		regs.Rax = thread.PendingRax
+		dirty = true
 	}
 
+	if dirty {
+		if err := s.ptraceSetRegs(hostPID, regs); err != nil {
+			slog.Error("PTRACE_SETREGS at exit", "pid", hostPID, "err", err)
+		}
+	}
 	s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 }
 
@@ -703,6 +721,7 @@ func (s *supervisor) handlePlainSIGTRAP(hostPID int, proc *simulation.Process, t
 	}
 	switch info.Code {
 	case 1 /*TRAP_BRKPT*/, 0 /*SI_USER*/, 2 /*TRAP_TRACE*/ :
+		s.translateSender(hostPID, proc, syscall.SIGTRAP)
 		s.ptraceSyscall(hostPID, int(syscall.SIGTRAP)) //nolint:errcheck
 	default:
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
@@ -714,6 +733,7 @@ func (s *supervisor) handleSignalDelivery(hostPID int, proc *simulation.Process,
 	if handler == simulation.SigIgn {
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 	} else {
+		s.translateSender(hostPID, proc, syscall.Signal(sig))
 		s.ptraceSyscall(hostPID, sig) //nolint:errcheck
 	}
 }
@@ -741,7 +761,9 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *syscall.P
 		s.intercept(ctx.Thread, regs, uint64(ctx.Process.VirtualPID()))
 
 	case unix.SYS_GETPPID:
-		s.intercept(ctx.Thread, regs, uint64(ctx.Process.VirtualPPID()))
+		if !ctx.Sim.RootPIDNS.Identity() { // under --pid=host the kernel's answer is the right one
+			s.intercept(ctx.Thread, regs, uint64(ctx.Process.VirtualPPID()))
+		}
 
 	case unix.SYS_GETTID:
 		s.intercept(ctx.Thread, regs, uint64(ctx.Process.VirtualTID()))
@@ -757,11 +779,38 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *syscall.P
 	case unix.SYS_KILL:
 		s.handleKill(ctx, regs)
 
-	case unix.SYS_TGKILL:
-		s.handleTgkill(ctx, regs)
+	case unix.SYS_RT_SIGTIMEDWAIT:
+		ctx.Thread.PendingSiginfo = ctx.Args[1] // collected signals never reach a delivery stop
 
-	case unix.SYS_TKILL:
-		s.handleTkill(ctx, regs)
+	case unix.SYS_CAPGET, unix.SYS_CAPSET:
+		s.handleCapability(ctx, regs)
+
+	case unix.SYS_SENDMSG, unix.SYS_SENDMMSG:
+		s.handleSend(ctx, regs)
+
+	case unix.SYS_RECVMSG, unix.SYS_RECVMMSG:
+		s.handleRecv(ctx)
+
+	case unix.SYS_FUTEX:
+		// priority-inheritance lock words hold virtual TIDs, which the kernel would resolve as host threads: report the operations as unsupported (the C library then refuses to create such mutexes)
+		if !ctx.Sim.RootPIDNS.Identity() && seccomp.IsPriorityInheritanceFutex(ctx.Args) {
+			s.intercept(ctx.Thread, regs, negErrno(syscall.ENOSYS))
+		}
+
+	case unix.SYS_EXECVE, unix.SYS_EXECVEAT:
+		s.releaseRobustOnExec(ctx)
+
+	case unix.SYS_GETPRIORITY, unix.SYS_SETPRIORITY:
+		s.handlePriority(ctx, regs, prioSelectors)
+
+	case unix.SYS_IOPRIO_GET, unix.SYS_IOPRIO_SET:
+		s.handlePriority(ctx, regs, ioprioSelectors)
+
+	case unix.SYS_PIDFD_GETFD:
+		s.intercept(ctx.Thread, regs, negErrno(syscall.EPERM)) // needs fd injection (Phase 8)
+
+	case unix.SYS_WAIT4, unix.SYS_WAITID:
+		s.handleWait(ctx, regs)
 
 	case unix.SYS_CLONE:
 		s.handleClone(ctx, regs)
@@ -775,15 +824,19 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *syscall.P
 		s.handleGetrlimit(ctx, regs)
 
 	case unix.SYS_SETRLIMIT:
-		s.handleSetrlimit(ctx)
+		s.handleSetrlimit(ctx, regs)
 
 	case unix.SYS_PRLIMIT64:
 		s.handlePrlimit64(ctx, regs)
 
-	case unix.SYS_SCHED_GETAFFINITY, unix.SYS_SCHED_SETAFFINITY:
-		s.handleSchedAffinity(ctx, regs)
-
 	default:
+		if which, ok := pidSyscalls[ctx.Nr]; ok {
+			s.translatePIDs(ctx, regs, which)
+			break
+		}
+		if ctx.Nr == unix.SYS_FCNTL && s.handleFcntlPIDs(ctx, regs) {
+			break // other fcntl commands are not yet classified
+		}
 		if seccomp.Allowed(ctx.Nr, ctx.Args) {
 			break // explicitly classified as passthrough: not subject to the unknown-syscall policy
 		}
@@ -817,133 +870,50 @@ func negErrno(e syscall.Errno) uint64 { return uint64(-int64(e)) }
 // ---- Syscall handlers -----------------------------------------------------
 
 func (s *supervisor) handlePrctl(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
-	const (
-		prSetPdeathsig = 1
-		prGetPdeathsig = 2
-		prSetDumpable  = 4
-		prGetDumpable  = 5
-	)
-	switch int(ctx.Args[0]) {
-	case prSetPdeathsig:
-		ctx.Process.SetPdeathsig(syscall.Signal(ctx.Args[1]))
-		// Passthrough: let kernel also store it (harmless for Phase 1).
-		ctx.Thread.HasPendingRaxRewrite = true
-		ctx.Thread.PendingRax = 0 // success
+	switch int(int32(ctx.Args[0])) {
+	case unix.PR_SET_PDEATHSIG:
+		// passthrough: the kernel validates and delivers it (a guest's parent is its kernel parent); the supervisor only remembers it
+		if sig := ctx.Args[1]; sig <= signalMax {
+			ctx.Process.SetPdeathsig(syscall.Signal(sig))
+		}
 
-	case prGetPdeathsig:
-		sig := int32(ctx.Process.Pdeathsig())
+	case unix.PR_GET_PDEATHSIG:
 		buf := make([]byte, 4)
-		binary.LittleEndian.PutUint32(buf, uint32(sig))
-		s.redirectHarmless(regs)
+		binary.LittleEndian.PutUint32(buf, uint32(ctx.Process.Pdeathsig()))
+		s.intercept(ctx.Thread, regs, 0)
 		ctx.Thread.PendingWriteAddr = ctx.Args[1]
 		ctx.Thread.PendingWriteData = buf
-		ctx.Thread.HasPendingRaxRewrite = true
-		ctx.Thread.PendingRax = 0
 
-	case prSetDumpable:
+	case unix.PR_SET_DUMPABLE:
+		// virtual only: a really non-dumpable guest would lock the supervisor out of its memory
+		if ctx.Args[1] > 1 {
+			s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
+			return
+		}
 		ctx.Process.SetDumpable(int(ctx.Args[1]))
-		ctx.Thread.HasPendingRaxRewrite = true
-		ctx.Thread.PendingRax = 0
+		s.intercept(ctx.Thread, regs, 0)
 
-	case prGetDumpable:
-		s.redirectHarmless(regs)
-		ctx.Thread.HasPendingRaxRewrite = true
-		ctx.Thread.PendingRax = uint64(ctx.Process.Dumpable())
+	case unix.PR_GET_DUMPABLE:
+		s.intercept(ctx.Thread, regs, uint64(ctx.Process.Dumpable()))
+
+	case unix.PR_SET_CHILD_SUBREAPER:
+		ctx.Process.SetSubreaper(ctx.Args[1] != 0)
+		// the initial process must stay the kernel's subreaper whatever it declares; others pass through
+		if ctx.Process.IsInit() && !ctx.Sim.RootPIDNS.Identity() {
+			s.intercept(ctx.Thread, regs, 0)
+		}
+
+	case unix.PR_GET_CHILD_SUBREAPER:
+		var v uint32
+		if ctx.Process.Subreaper() {
+			v = 1
+		}
+		s.intercept(ctx.Thread, regs, 0)
+		ctx.Thread.PendingWriteAddr = ctx.Args[1]
+		ctx.Thread.PendingWriteData = binary.LittleEndian.AppendUint32(nil, v)
 
 	default:
-		// Unknown prctl: passthrough.
-	}
-}
-
-func (s *supervisor) handleKill(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
-	vpid := simulation.VirtualPID(int32(ctx.Args[0]))
-	sig := syscall.Signal(ctx.Args[1])
-
-	s.redirectHarmless(regs)
-	ctx.Thread.HasPendingRaxRewrite = true
-
-	if sig == 0 {
-		_, ok := ctx.Sim.RootPIDNS.Lookup(vpid)
-		if ok {
-			ctx.Thread.PendingRax = 0
-		} else {
-			ctx.Thread.PendingRax = negErrno(syscall.ESRCH)
-		}
-		return
-	}
-	if vpid == 0 {
-		// kill(0): signal own process group -- passthrough ok
-		ctx.Thread.HasPendingRaxRewrite = false
-		regs.Orig_rax = unix.SYS_KILL
-		regs.Rax = unix.SYS_KILL
-		return
-	}
-	target, ok := ctx.Sim.RootPIDNS.Lookup(vpid)
-	if !ok {
-		ctx.Thread.PendingRax = negErrno(syscall.ESRCH)
-		return
-	}
-	if err := syscall.Kill(target.HostTGID(), sig); err != nil {
-		ctx.Thread.PendingRax = negErrno(err.(syscall.Errno))
-	} else {
-		ctx.Thread.PendingRax = 0
-	}
-}
-
-func (s *supervisor) handleTgkill(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
-	vTGID := simulation.VirtualPID(int32(ctx.Args[0]))
-	vTID := simulation.VirtualPID(int32(ctx.Args[1]))
-	sig := syscall.Signal(ctx.Args[2])
-
-	s.redirectHarmless(regs)
-	ctx.Thread.HasPendingRaxRewrite = true
-
-	if vTGID <= 0 || vTID <= 0 {
-		ctx.Thread.PendingRax = negErrno(syscall.EINVAL)
-		return
-	}
-	leader, ok := ctx.Sim.RootPIDNS.Lookup(vTGID)
-	if !ok {
-		ctx.Thread.PendingRax = negErrno(syscall.ESRCH)
-		return
-	}
-	if sig == 0 {
-		ctx.Thread.PendingRax = 0
-		return
-	}
-	target := leader
-	if vTID != vTGID {
-		if t := ctx.Sim.LookupByVirtualTID(vTID); t != nil {
-			target = t
-		}
-	}
-	if err := unix.Tgkill(target.HostTGID(), target.HostPID(), sig); err != nil {
-		ctx.Thread.PendingRax = negErrno(err.(syscall.Errno))
-	} else {
-		ctx.Thread.PendingRax = 0
-	}
-}
-
-func (s *supervisor) handleTkill(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
-	vTID := simulation.VirtualPID(int32(ctx.Args[0]))
-	sig := syscall.Signal(ctx.Args[1])
-
-	s.redirectHarmless(regs)
-	ctx.Thread.HasPendingRaxRewrite = true
-
-	target := ctx.Sim.LookupByVirtualTID(vTID)
-	if target == nil {
-		ctx.Thread.PendingRax = negErrno(syscall.ESRCH)
-		return
-	}
-	if sig == 0 {
-		ctx.Thread.PendingRax = 0
-		return
-	}
-	if err := unix.Tgkill(target.HostTGID(), target.HostPID(), sig); err != nil {
-		ctx.Thread.PendingRax = negErrno(err.(syscall.Errno))
-	} else {
-		ctx.Thread.PendingRax = 0
+		// other prctl operations: passthrough
 	}
 }
 
@@ -965,116 +935,4 @@ func (s *supervisor) handleClone(ctx *simulation.SyscallCtx, regs *syscall.Ptrac
 		return
 	}
 	// no namespace flags: passthrough (PTRACE_EVENT_CLONE will handle child setup)
-}
-
-func (s *supervisor) handleGetrlimit(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
-	resource := int(ctx.Args[0])
-	if resource < 0 || resource >= 16 {
-		s.redirectHarmless(regs)
-		ctx.Thread.HasPendingRaxRewrite = true
-		ctx.Thread.PendingRax = negErrno(syscall.EINVAL)
-		return
-	}
-	rl := ctx.Process.GetRlimit(resource)
-	buf := make([]byte, 16)
-	binary.LittleEndian.PutUint64(buf[0:8], rl.Cur)
-	binary.LittleEndian.PutUint64(buf[8:16], rl.Max)
-	s.redirectHarmless(regs)
-	ctx.Thread.PendingWriteAddr = ctx.Args[1]
-	ctx.Thread.PendingWriteData = buf
-	ctx.Thread.HasPendingRaxRewrite = true
-	ctx.Thread.PendingRax = 0
-}
-
-func (s *supervisor) handleSetrlimit(ctx *simulation.SyscallCtx) {
-	resource := int(ctx.Args[0])
-	if resource < 0 || resource >= 16 {
-		return // passthrough; kernel validates
-	}
-	var buf [16]byte
-	if err := ctx.ReadMem(ctx.Args[1], buf[:]); err != nil {
-		return // passthrough; kernel will return EFAULT
-	}
-	rl := unix.Rlimit{
-		Cur: binary.LittleEndian.Uint64(buf[0:8]),
-		Max: binary.LittleEndian.Uint64(buf[8:16]),
-	}
-	ctx.Process.SetRlimit(resource, rl)
-	// passthrough to kernel for real enforcement
-}
-
-func (s *supervisor) handlePrlimit64(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
-	vpid := simulation.VirtualPID(int32(ctx.Args[0]))
-	resource := int(ctx.Args[1])
-	newLimPtr := ctx.Args[2]
-	oldLimPtr := ctx.Args[3]
-
-	if resource < 0 || resource >= 16 {
-		return // kernel will return EINVAL
-	}
-
-	var target *simulation.Process
-	if vpid == 0 {
-		target = ctx.Process
-	} else {
-		t, ok := ctx.Sim.RootPIDNS.Lookup(vpid)
-		if !ok {
-			s.redirectHarmless(regs)
-			ctx.Thread.HasPendingRaxRewrite = true
-			ctx.Thread.PendingRax = negErrno(syscall.ESRCH)
-			return
-		}
-		target = t
-		// translate the pid argument now so a pure-set call (newLimPtr set,
-		// oldLimPtr==0, which falls through to unmodified passthrough below
-		// with no redirectHarmless) doesn't leak the raw virtual PID into
-		// the real prlimit64 syscall.
-		regs.Rdi = uint64(target.HostPID())
-	}
-
-	var pendingBuf []byte
-	if oldLimPtr != 0 {
-		rl := target.GetRlimit(resource)
-		buf := make([]byte, 16)
-		binary.LittleEndian.PutUint64(buf[0:8], rl.Cur)
-		binary.LittleEndian.PutUint64(buf[8:16], rl.Max)
-		pendingBuf = buf
-	}
-	if newLimPtr != 0 {
-		var buf [16]byte
-		if err := ctx.ReadMem(newLimPtr, buf[:]); err == nil {
-			rl := unix.Rlimit{
-				Cur: binary.LittleEndian.Uint64(buf[0:8]),
-				Max: binary.LittleEndian.Uint64(buf[8:16]),
-			}
-			target.SetRlimit(resource, rl)
-			if resource != unix.RLIMIT_NPROC {
-				unix.Prlimit(target.HostPID(), resource, &rl, nil) //nolint:errcheck
-			}
-		}
-	}
-
-	if pendingBuf != nil {
-		s.redirectHarmless(regs)
-		ctx.Thread.PendingWriteAddr = oldLimPtr
-		ctx.Thread.PendingWriteData = pendingBuf
-		ctx.Thread.HasPendingRaxRewrite = true
-		ctx.Thread.PendingRax = 0
-	}
-}
-
-func (s *supervisor) handleSchedAffinity(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
-	vpid := simulation.VirtualPID(int32(ctx.Args[0]))
-	if vpid == 0 {
-		return // pid=0: calling thread, passthrough
-	}
-	target, ok := ctx.Sim.RootPIDNS.Lookup(vpid)
-	if !ok {
-		s.redirectHarmless(regs)
-		ctx.Thread.HasPendingRaxRewrite = true
-		ctx.Thread.PendingRax = negErrno(syscall.ESRCH)
-		return
-	}
-	// rewrite RDI (pid argument) to the host PID and let kernel execute
-	regs.Rdi = uint64(target.HostPID())
 }

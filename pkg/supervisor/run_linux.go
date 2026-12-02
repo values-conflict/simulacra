@@ -4,6 +4,7 @@ package supervisor
 
 import (
 	"context"
+	"log/slog"
 
 	"golang.org/x/sys/unix"
 
@@ -18,9 +19,6 @@ func runSim(ctx context.Context, sim *simulation.Simulation, binary string, args
 	captureRlimits()
 	unix.Umask(0)
 
-	exitCode, err := ptrace.Run(ctx, sim, preRaiseRlimits, binary, args) // read only after captureRlimits
-	if err != nil {
-		return nil, err
-	}
-	return &simulation.RunResult{ExitCode: exitCode}, nil
+	slog.InfoContext(ctx, "execution mode: ptrace (every syscall stops in the supervisor)")
+	return ptrace.Run(ctx, sim, preRaiseRlimits, binary, args) // read only after captureRlimits
 }

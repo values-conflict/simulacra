@@ -125,8 +125,14 @@ jobs:
           go build -cover -covermode=atomic -o /tmp/simulacra .
           pid="$(/tmp/simulacra run sh -c 'echo $$' 2>/dev/null)"
           [ "$pid" = 1 ]
+          # shells branch on wait: a broken PID translation takes the wrong branch
+          [ "$(/tmp/simulacra run sh -c '/bin/true && echo ok' 2>/dev/null)" = ok ]
           # interception must survive an exec: the new image still sees virtual PIDs
           [ "$(/tmp/simulacra run sh -c 'exec sh -c "echo \$\$"' 2>/dev/null)" = 1 ]
+          # the initial process ends the simulation, background jobs included, and gives its status
+          rc=0
+          /tmp/simulacra run sh -c 'sleep 60 >/dev/null 2>&1 & exit 3' 2>/dev/null || rc=$?
+          [ "$rc" = 3 ]
 
       - name: simulacra-ptrace-run
         # Regression guard: supervisor library must work without Bootstrap().

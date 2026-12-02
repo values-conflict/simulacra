@@ -2,6 +2,7 @@ package simulation
 
 import (
 	"errors"
+	"maps"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -63,6 +64,31 @@ func newVirtualFDTable() *virtualFDTable {
 	return t
 }
 
+// share returns t itself with its reference count raised (CLONE_FILES).
+func (t *virtualFDTable) share() *virtualFDTable {
+	t.refCount++
+	return t
+}
+
+// clone returns an independent copy of the table (fork, or clone without CLONE_FILES).
+func (t *virtualFDTable) clone() *virtualFDTable {
+	return &virtualFDTable{entries: maps.Clone(t.entries), refCount: 1}
+}
+
+// guest clone(2) flags the process model acts on: Linux ABI values, whatever the host
+const (
+	cloneFiles  = 0x00000400 // CLONE_FILES
+	cloneParent = 0x00008000 // CLONE_PARENT
+)
+
+// inheritFDs applies the kernel's fd-table inheritance rule, which depends on CLONE_FILES alone (independent of CLONE_THREAD).
+func inheritFDs(parent *virtualFDTable, cloneFlags uint64) *virtualFDTable {
+	if cloneFlags&cloneFiles != 0 {
+		return parent.share()
+	}
+	return parent.clone()
+}
+
 // SharedRlimits holds virtual resource limits shared across CLONE_THREAD.
 type SharedRlimits struct {
 	limits [16]unix.Rlimit
@@ -90,6 +116,16 @@ func (r *SharedRlimits) Set(resource int, rl unix.Rlimit) {
 	r.limits[resource] = rl
 }
 
+// clone returns an independent copy of the limits (a new thread group).
+func (r *SharedRlimits) clone() *SharedRlimits {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return &SharedRlimits{limits: r.limits}
+}
+
 // SharedCreds holds virtual process credentials shared across CLONE_THREAD. Fields expanded in Phase 2 (getgroups/virtualGroups), Phase 4 (setuid family), and Phase 6 (capability virtualization).
 type SharedCreds struct {
 	VirtualRUID  uint32
@@ -102,6 +138,15 @@ type SharedCreds struct {
 	VirtualFsGID uint32
 }
 
+// clone returns an independent copy of the credentials (a new thread group).
+func (c *SharedCreds) clone() *SharedCreds {
+	if c == nil {
+		return nil
+	}
+	out := *c // a reference-typed field added to SharedCreds needs its own copy here
+	return &out
+}
+
 // PIDNamespace represents a virtual Linux PID namespace.
 type PIDNamespace struct {
 	VirtualNSInode uint64
@@ -110,14 +155,26 @@ type PIDNamespace struct {
 	procs   map[VirtualPID]*Process
 	nextPID VirtualPID
 	mu      sync.RWMutex
+
+	identity bool // --pid=host: virtual and host IDs coincide
+
+	// every task ever registered, host TID to virtual ID: outlives procs, so that late signals still translate
+	seen map[int]VirtualPID
+
+	// forked children the guest may still wait for, in both directions -- outlives procs, because a zombie leaves procs before its parent reaps it
+	waitByHost    map[int]waitableChild
+	waitByVirtual map[VirtualPID]int
 }
 
 // newPIDNamespace creates a root PID namespace (nextPID starts at 1).
 func newPIDNamespace(id uint64) *PIDNamespace {
 	return &PIDNamespace{
-		id:      id,
-		procs:   make(map[VirtualPID]*Process),
-		nextPID: 1,
+		id:            id,
+		procs:         make(map[VirtualPID]*Process),
+		nextPID:       1,
+		seen:          make(map[int]VirtualPID),
+		waitByHost:    make(map[int]waitableChild),
+		waitByVirtual: make(map[VirtualPID]int),
 	}
 }
 
@@ -146,6 +203,7 @@ func (ns *PIDNamespace) register(pid VirtualPID, proc *Process) {
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	ns.procs[pid] = proc
+	ns.seen[proc.hostPID] = pid
 }
 
 // unregister removes a process from this namespace.
@@ -170,6 +228,25 @@ type TracedThread struct {
 	PendingWriteAddr uintptr
 	PendingWriteData []byte
 
+	// PendingWait is set while a wait4 or waitid passthrough is in flight (nil otherwise).
+	PendingWait *PendingWait
+
+	// SavedArgs and SavedMem hold the guest's original argument registers and memory where the supervisor rewrote them for the duration of one syscall.
+	SavedArgs []SavedArg
+	SavedMem  []SavedMem
+
+	// PendingSiginfo is the guest siginfo_t that an rt_sigtimedwait in flight will fill in (zero otherwise).
+	PendingSiginfo uintptr
+
+	// PendingPID is set while a syscall that reports a task ID somewhere the supervisor must translate is in flight (nil otherwise).
+	PendingPID *PendingPID
+
+	// PendingRecv lists the guest msghdr addresses of a receive in flight, whose credential messages are translated at the exit stop.
+	PendingRecv []uintptr
+
+	// ChildTID, when set, is the CLONE_CHILD_SETTID word to overwrite with the virtual TID at this new task's first stop.
+	ChildTID uintptr
+
 	exitRequested bool
 	WatchdogTs    atomic.Int64
 }
@@ -179,6 +256,21 @@ func (t *TracedThread) SetExitRequested() { t.exitRequested = true }
 
 // ExitRequested reports whether B_pid should stop.
 func (t *TracedThread) ExitRequested() bool { return t.exitRequested }
+
+// PendingPID locates a task ID the kernel is about to report: at Addr in guest memory, or in the return value when Addr is zero.
+type PendingPID struct{ Addr uintptr }
+
+// SavedArg is one syscall argument register as the guest set it.
+type SavedArg struct {
+	Index int // 0-5
+	Value uint64
+}
+
+// SavedMem is a span of guest memory as the guest wrote it.
+type SavedMem struct {
+	Addr uintptr
+	Data []byte
+}
 
 // Process represents one guest thread in the supervisor's virtual process model.  Additional fields (namespaces, credentials, signal masks, cgroups) are added in later phases as the corresponding subsystems are implemented.
 type Process struct {
@@ -193,10 +285,17 @@ type Process struct {
 	creds   *SharedCreds
 	fds     *virtualFDTable
 
-	parent   *Process
+	leader   *Process // thread group leader; nil when this is the leader
+	parent   *Process // leaders only; changes when the parent exits (guarded by mu)
 	children []*Process
 
 	thread *TracedThread
+
+	isInit    bool // the initial guest process (leaders only)
+	subreaper bool // guest-set PR_SET_CHILD_SUBREAPER (leaders only)
+
+	// virtual sender of each signal the supervisor delivers on a guest's behalf, by signal number (leaders only)
+	senders map[int]VirtualPID
 
 	pdeathsig syscall.Signal
 
@@ -221,28 +320,36 @@ func NewProcess(hostPID, hostTGID int, vpid VirtualPID, ns *PIDNamespace, rlimit
 		fds:         newVirtualFDTable(),
 		thread:      &TracedThread{},
 		dumpable:    1,
+		isInit:      true,
 	}
 	ns.register(vpid, p)
 	return p
 }
 
-// NewChildProcess creates a forked/cloned child process.
-func NewChildProcess(hostPID int, parent *Process, vpid VirtualPID) *Process {
-	ns := parent.pidNS
+// NewChildProcess creates a forked or cloned child process (a new thread group).  forker is the task that called; cloneFlags are the guest's clone(2) flags, or zero for fork and vfork.  The child gets its own copy of the credentials and resource limits; the fd table is shared only under CLONE_FILES.
+func NewChildProcess(hostPID int, forker *Process, vpid VirtualPID, cloneFlags uint64) *Process {
+	parent := forker.Leader()
+	if cloneFlags&cloneParent != 0 {
+		if grandparent := parent.Parent(); grandparent != nil {
+			parent = grandparent
+		}
+	}
+	ns := forker.pidNS
 	p := &Process{
 		hostPID:     hostPID,
 		hostTGID:    hostPID,
 		pidNS:       ns,
 		virtualPIDs: map[*PIDNamespace]VirtualPID{ns: vpid},
 		virtualTID:  vpid,
-		rlimits:     parent.rlimits,
-		creds:       parent.creds,
-		fds:         newVirtualFDTable(),
+		rlimits:     forker.rlimits.clone(),
+		creds:       forker.creds.clone(),
+		fds:         inheritFDs(forker.fds, cloneFlags),
 		thread:      &TracedThread{},
 		parent:      parent,
-		dumpable:    parent.dumpable,
+		dumpable:    forker.Dumpable(),
 	}
 	ns.register(vpid, p)
+	ns.addWaitable(hostPID, vpid, parent.hostTGID)
 	parent.mu.Lock()
 	parent.children = append(parent.children, p)
 	parent.mu.Unlock()
@@ -261,16 +368,69 @@ func (p *Process) VirtualPID() VirtualPID { return p.virtualPIDs[p.pidNS] }
 // VirtualTID returns this thread's virtual TID.
 func (p *Process) VirtualTID() VirtualPID { return p.virtualTID }
 
+// Leader returns the thread group leader: p itself unless p is a CLONE_THREAD sibling.
+func (p *Process) Leader() *Process {
+	if p.leader != nil {
+		return p.leader
+	}
+	return p
+}
+
+// Parent returns the parent of p's process (nil if none).
+func (p *Process) Parent() *Process {
+	l := p.Leader()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.parent
+}
+
 // VirtualPPID returns the virtual PID of the parent (or 0 if none).
 func (p *Process) VirtualPPID() VirtualPID {
-	if p.parent == nil {
+	parent := p.Parent()
+	if parent == nil {
 		return 0
 	}
-	ppid, ok := p.parent.virtualPIDs[p.pidNS]
-	if !ok {
-		return 0
+	return parent.virtualPIDs[p.pidNS]
+}
+
+// IsInit reports whether p belongs to the initial guest process.
+func (p *Process) IsInit() bool { return p.Leader().isInit }
+
+// Subreaper reports whether the guest declared p's process a child subreaper.
+func (p *Process) Subreaper() bool {
+	l := p.Leader()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.subreaper
+}
+
+// SetSubreaper records PR_SET_CHILD_SUBREAPER for p's process.
+func (p *Process) SetSubreaper(v bool) {
+	l := p.Leader()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.subreaper = v
+}
+
+// QueueSender records which virtual PID is sending sig, ahead of the supervisor delivering it to p's process on that sender's behalf.
+func (p *Process) QueueSender(sig int, sender VirtualPID) {
+	l := p.Leader()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.senders == nil {
+		l.senders = make(map[int]VirtualPID)
 	}
-	return ppid
+	l.senders[sig] = sender
+}
+
+// TakeSender consumes the sender recorded for sig (zero if none).
+func (p *Process) TakeSender(sig int) VirtualPID {
+	l := p.Leader()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	sender := l.senders[sig]
+	delete(l.senders, sig)
+	return sender
 }
 
 // Thread returns the TracedThread for this process.
@@ -290,18 +450,20 @@ func (p *Process) SetPdeathsig(sig syscall.Signal) {
 	p.pdeathsig = sig
 }
 
-// Dumpable returns the dumpable state.
+// Dumpable returns the dumpable state (process-wide).
 func (p *Process) Dumpable() int {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.dumpable
+	l := p.Leader()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.dumpable
 }
 
 // SetDumpable updates the dumpable state.
 func (p *Process) SetDumpable(v int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.dumpable = v
+	l := p.Leader()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.dumpable = v
 }
 
 // SetHasExeced marks that this process has called execve.
@@ -329,29 +491,23 @@ func (p *Process) SetRlimit(resource int, rl unix.Rlimit) {
 // SigHandler returns SigDFL for all signals in Phase 1. Phase 6 adds rt_sigaction interception to track guest-installed handlers.
 func (p *Process) SigHandler(_ int) uintptr { return SigDFL }
 
-// ParentHostTGID returns the parent's host TGID, or 0 if there is no parent.
-func (p *Process) ParentHostTGID() int {
-	if p.parent == nil {
-		return 0
-	}
-	return p.parent.hostTGID
-}
-
-// NewThreadEntry creates a Process entry for a CLONE_THREAD sibling.  The thread shares the leader's virtual state and does not consume a virtual PID. Its parent is nil so that exits do not trigger SIGCHLD synthesis.
-func NewThreadEntry(hostPID int, leader *Process) *Process {
-	return &Process{
+// NewThreadEntry creates a Process entry for a CLONE_THREAD sibling with its own virtual TID.  It shares the thread group's process-wide state; the fd table is shared only under CLONE_FILES.
+func NewThreadEntry(hostPID int, sibling *Process, vtid VirtualPID, cloneFlags uint64) *Process {
+	leader := sibling.Leader()
+	p := &Process{
 		hostPID:     hostPID,
 		hostTGID:    leader.hostTGID,
 		pidNS:       leader.pidNS,
 		virtualPIDs: leader.virtualPIDs,
-		virtualTID:  leader.VirtualPID(),
+		virtualTID:  vtid,
+		leader:      leader,
 		rlimits:     leader.rlimits,
 		creds:       leader.creds,
-		fds:         leader.fds,
+		fds:         inheritFDs(sibling.fds, cloneFlags),
 		thread:      &TracedThread{},
-		dumpable:    leader.dumpable,
-		// parent is nil: thread exits do not synthesize SIGCHLD.
 	}
+	p.pidNS.register(vtid, p)
+	return p
 }
 
 // Children returns a snapshot of the direct child processes.

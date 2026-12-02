@@ -96,6 +96,9 @@ func TestRunFlags(t *testing.T) {
 		{"clear applies before edits wherever it appears", []string{"--env", "A=1", "--env-clear", "--env", "TERM"}, []string{"A=1", "TERM=t"}},
 		{"env and env-unset keep their relative order", []string{"--env-clear", "--env", "A=1", "--env-unset", "A", "--env", "B=2"}, []string{"B=2"}},
 		{"env-unset with a value", []string{"--env-unset", "A=1"}, nil},
+		{"duplicate ulimit resource", []string{"--ulimit", "nofile=1", "--ulimit", "nofile=2"}, nil},
+		{"soft limit above hard", []string{"--ulimit", "nofile=2:1"}, nil},
+		{"unknown pid mode", []string{"--pid", "private"}, nil},
 		{"single-valued flag twice", []string{"--log-level", "info", "--log-level", "debug"}, nil},
 	}
 	for _, tt := range tests {
@@ -106,7 +109,7 @@ func TestRunFlags(t *testing.T) {
 			var cfg simulation.Config
 			err := flags.Parse(tt.args)
 			if err == nil {
-				f.apply(&cfg, host)
+				err = f.apply(&cfg, host)
 			}
 			if tt.environ == nil {
 				if err == nil {

@@ -3,6 +3,25 @@
 
 <!-- every top-level bullet (and any sub-bullet belonging to a *different* phase) is prefixed "(Phase N)" / "(Phase N, M)" / "(Phase N+)" if the phase is known; the prefix is the locating mechanism, so a bullet only cross-references PHASES.md or DESIGN.md when those files carry their own notes -->
 
+- (Phase 5) guest `seccomp()` / `PR_SET_SECCOMP`: DESIGN §Interception Set says to fake success without installing anything, but its reason is `PTRACE_SYSEMU` and Phase 1 uses `PTRACE_SYSCALL`; today they pass through, so with `no_new_privs` a guest filter really applies -- fake it per the spec, keep passthrough, or something else?
+  - a real guest filter also judges the supervisor's own rewrites (intercepted calls become `getpid`)
+  - see PHASES.md, Phase 5 → "Blocking decisions"
+
+- (Phase 5) DESIGN §--kernel-version says to check the host kernel version with `uname()` at startup and exit 125 below the minimum, but AGENTS.md says never to version-compare the host kernel -- drop the check, or carve out an exception?
+  - see PHASES.md, Phase 5 → "Blocking decisions"
+
+- (Phase 9) priority-inheritance futexes fail ENOSYS outside `--pid=host` (so `pthread_mutex_init` returns ENOTSUP for `PTHREAD_PRIO_INHERIT`), because the kernel reads thread IDs from a contended lock word and guests hold virtual ones -- leave them unsupported, or support them: a real PID namespace where permitted, so that virtual and kernel TIDs agree, or emulation without real priority inheritance?
+  - see PHASES.md, Phase 9 → "Blocking decisions"
+
+- (Phase 11) the shared wait collector uses `wait4(-1)`, so while a simulation runs it can consume the exit status of a child it does not own (an embedding program's `exec.Cmd`, later a plugin subprocess), whose owner then gets ECHILD -- document this as a constraint on library users, hand such statuses back, or restructure to wait only on tracees?
+  - see PHASES.md, Phase 11 → "Blocking decisions"
+
+- (Phase 6) `--color` is specified in DESIGN but not implemented, and nothing simulacra prints is colored yet -- add it, or drop it from DESIGN?
+
+- (Phase 6) is the supervisor-owned `wait4`/`waitid` protocol still needed, now that waiting passes through and orphans reach virtual PID 1 by way of the kernel's child subreaper?
+  - (Phase 9) nested PID namespaces need their own init to adopt orphans; the same subreaper mechanism may cover that
+  - see PHASES.md, Phase 6 → "Blocking decisions"
+
 - (Phase 6) we document and emulate PID1 semantics -- maybe instead of encouraging tools like tini and dumb-init we should have a flag for disabling PID1 semantics?
   - separately, this is interesting when simulacra itself is PID1 because it can capture and forward *more* signals to the simulation
 

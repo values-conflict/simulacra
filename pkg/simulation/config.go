@@ -34,7 +34,7 @@ type Config struct {
 	// UnknownSyscall sets the policy for syscalls without an explicit handler.  The zero value is [UnknownSyscallPassthroughLog].
 	UnknownSyscall UnknownSyscallPolicy
 
-	// PIDHost configures host-passthrough PID namespace (--pid=host).  When true, virtual PID allocation is skipped and RootPIDNS is nil.
+	// PIDHost configures host-passthrough PID namespace (--pid=host).  When true, RootPIDNS is an identity namespace: virtual and host PIDs coincide and no PID is translated.
 	PIDHost bool
 
 	// Environ is the base guest process environment.  The zero value (nil) produces an empty environment -- the guest does not inherit the supervisor's environment.  The CLI layer sets Environ = os.Environ() unless --env-clear is given.
@@ -54,6 +54,9 @@ type Config struct {
 
 	// MemAccessBackend selects how the supervisor reads/writes guest process memory.  The zero value is [MemAccessAuto].
 	MemAccessBackend MemAccessBackend
+
+	// Ulimits are initial resource limits for the guest, overriding those inherited from the supervisor's environment.
+	Ulimits []UlimitEntry
 
 	// TODO: ExtraOptions -- escape hatch for plugin-contributed construction-time options; no concrete use case yet
 }
