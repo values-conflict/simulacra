@@ -18,6 +18,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/values-conflict/simulacra/pkg/seccomp"
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"golang.org/x/sys/unix"
 )
@@ -783,6 +784,9 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *syscall.P
 		s.handleSchedAffinity(ctx, regs)
 
 	default:
+		if seccomp.Allowed(ctx.Nr, ctx.Args) {
+			break // explicitly classified as passthrough: not subject to the unknown-syscall policy
+		}
 		ctx.Passthrough = true
 		switch s.sim.UnknownSyscall {
 		case simulation.UnknownSyscallEnosys, simulation.UnknownSyscallEnosysLog:

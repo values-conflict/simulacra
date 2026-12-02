@@ -40,7 +40,7 @@ For kernel-enforced dimensions, isolation is a structural property that holds ev
 
 ### Unknown syscall handling
 
-By default, simulacra returns `ENOSYS` for syscalls not in its interception set or explicit allow list, and logs them (`--unknown-syscall=enosys+log`).  Unknown syscalls fail visibly rather than silently reaching the real kernel.
+From Phase 5, simulacra by default returns `ENOSYS` for syscalls not in its interception set or explicit allow list, and logs them (`--unknown-syscall=enosys+log`), so unknown syscalls fail visibly rather than silently reaching the real kernel.  Until then the default is `passthrough+log`: unknown syscalls reach the real kernel, and isolation cannot be relied upon.
 
 `--unknown-syscall=passthrough+log` allows unrecognized syscalls to pass through to the real kernel.  This mode exists for compatibility exploration; it is not appropriate when isolation matters.
 
@@ -142,7 +142,7 @@ See [DESIGN.md § Security Model](DESIGN.md#security-model) for the complete gap
 
 The two most important gaps to understand before deploying:
 
-- **`--unknown-syscall=passthrough+log`** causes unrecognized syscalls -- including kernel keyring operations -- to execute on the real kernel unmediated.  The default (`enosys+log`) prevents this; passthrough mode is an explicit opt-in.
+- **`--unknown-syscall=passthrough+log`** causes unrecognized syscalls -- including kernel keyring operations -- to execute on the real kernel unmediated.  This is the default until Phase 5; from then the default (`enosys+log`) prevents it, and passthrough mode is an explicit opt-in.
 - **Supervisor bugs break isolation.** simulacra is not designed to contain adversarial code in the way that hardware virtualization can.  A guest that exploits a supervisor bug can potentially break all isolation guarantees.
 
 ## What simulacra Does Not Provide
