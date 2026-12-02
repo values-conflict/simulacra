@@ -535,7 +535,7 @@ func (s *supervisor) handlePtraceEvent(ctx context.Context, hostPID int, proc *s
 		if err == nil {
 			s.zeroAuxvSysinfoEhdr(hostPID, regs)
 		}
-		thread.AwaitingPassthroughExit = false
+		// NB: AwaitingPassthroughExit is deliberately NOT cleared: the execve's exit stop still arrives and must pair with its entry, or every later stop on this thread is entry/exit-swapped
 		thread.HasPendingRaxRewrite = false
 		proc.SetHasExeced(true)
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck

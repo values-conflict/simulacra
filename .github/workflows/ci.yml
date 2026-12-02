@@ -125,6 +125,8 @@ jobs:
           go build -cover -covermode=atomic -o /tmp/simulacra .
           pid="$(/tmp/simulacra run sh -c 'echo $$' 2>/dev/null)"
           [ "$pid" = 1 ]
+          # interception must survive an exec: the new image still sees virtual PIDs
+          [ "$(/tmp/simulacra run sh -c 'exec sh -c "echo \$\$"' 2>/dev/null)" = 1 ]
 
       - name: simulacra-ptrace-run
         # Regression guard: supervisor library must work without Bootstrap().
