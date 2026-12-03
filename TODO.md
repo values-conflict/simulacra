@@ -34,6 +34,8 @@
 - (Phase 2) if a `.simulacra-residual.json` on disk gets a newer version, gets externally modified, or gets corrupted during a simulation run, what happens to that mount point? decide and spec it
   - see PHASES.md, Phase 2 → "Blocking decisions"
 
+- (Phase 2+) 32-bit syscalls are refused (ENOSYS), so 32-bit programs cannot run, because the supervisor knows only the native table -- leave it so, or support i386 guests some day?
+
 - are there any FUSE-specific `-o` flags `simulacra fuse` should support? (distinct from the mount-helper `mount.simulacra` question, which is already deferred in DESIGN)
 - (Phase 10+) the live-view FUSE subcommand placement is TBD in DESIGN (`simulacra fuse --attach` vs `simulacra mount` vs `simulacractl fuse` vs a daemon API call) -- settle it with daemon mode
 

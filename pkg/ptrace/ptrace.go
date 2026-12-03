@@ -8,6 +8,7 @@ package ptrace
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -33,6 +34,7 @@ type ptraceReq struct {
 	addr     uintptr
 	dataPtr  unsafe.Pointer // non-nil for pointer args; GC-tracked
 	dataVal  uintptr        // used when dataPtr is nil
+	then     *ptraceReq     // a further request to run if this one succeeds, saving a round trip
 	resultCh chan error
 }
 
@@ -268,18 +270,20 @@ func abortStart(hostPID int) {
 	syscall.Wait4(hostPID, &ws, syscall.WALL, nil) //nolint:errcheck // reap if possible
 }
 
-// execPtraceReq runs one ptrace request.  Must only be called from T_ptrace.
+// execPtraceReq runs a ptrace request, and any that follow it.  Must only be called from T_ptrace.
 func (s *supervisor) execPtraceReq(req ptraceReq) {
 	var err error
-	if req.dataPtr != nil {
-		// Convert to uintptr in call expression (Go Rule 4).
-		_, _, e := unix.Syscall6(unix.SYS_PTRACE, req.op, uintptr(req.pid),
-			req.addr, uintptr(req.dataPtr), 0, 0)
-		if e != 0 {
-			err = e
+	for r := &req; r != nil && err == nil; r = r.then {
+		if r.dataPtr != nil {
+			// Convert to uintptr in call expression (Go Rule 4).
+			_, _, e := unix.Syscall6(unix.SYS_PTRACE, r.op, uintptr(r.pid),
+				r.addr, uintptr(r.dataPtr), 0, 0)
+			if e != 0 {
+				err = e
+			}
+		} else {
+			err = rawPtrace(r.op, r.pid, r.addr, r.dataVal)
 		}
-	} else {
-		err = rawPtrace(req.op, req.pid, req.addr, req.dataVal)
 	}
 	req.resultCh <- err
 }
@@ -592,13 +596,27 @@ func (s *supervisor) handleSyscallStop(ctx context.Context, hostPID int, proc *s
 }
 
 func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *simulation.Process, thread *simulation.TracedThread) {
-	regs, err := s.ptraceGetRegs(hostPID)
-	if err != nil {
+	regs, info, err := s.ptraceEntry(hostPID)
+	switch {
+	case errors.Is(err, syscall.ESRCH):
 		// process may have exited before we could read registers (benign race)
-		slog.Debug("PTRACE_GETREGS at entry", "pid", hostPID, "err", err)
+		slog.Debug("stopped task gone at entry", "pid", hostPID, "err", err)
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 		return
+	case err != nil:
+		// a syscall the supervisor cannot read must not run: left stopped, the task dies with the tracer
+		select {
+		case s.fatalCh <- fmt.Errorf("cannot read a guest syscall (PTRACE_GETREGS, PTRACE_GET_SYSCALL_INFO: Linux 5.3 or later): %w", err):
+		default:
+		}
+		return
 	}
+
+	if s.refuseForeignABI(hostPID, proc, thread, regs, info.arch) {
+		return
+	}
+	nr := syscallNumber(regs.Orig_rax)
+	regs.Orig_rax = uint64(nr) // everything downstream sees the number the kernel will
 
 	// before the initial process's first syscall: make it the orphans' reaper
 	if hostPID == s.initHostPID && s.wantSubreaper {
@@ -606,7 +624,6 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 		return
 	}
 
-	nr := uintptr(regs.Orig_rax)
 	args := [6]uintptr{
 		uintptr(regs.Rdi), uintptr(regs.Rsi), uintptr(regs.Rdx),
 		uintptr(regs.R10), uintptr(regs.R8), uintptr(regs.R9),
@@ -808,6 +825,9 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *syscall.P
 
 	case unix.SYS_PIDFD_GETFD:
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EPERM)) // needs fd injection (Phase 8)
+
+	case unix.SYS_IO_URING_SETUP:
+		s.intercept(ctx.Thread, regs, negErrno(syscall.ENOSYS)) // a ring does its I/O where no syscall stop sees it
 
 	case unix.SYS_WAIT4, unix.SYS_WAITID:
 		s.handleWait(ctx, regs)
