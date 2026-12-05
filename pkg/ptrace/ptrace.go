@@ -647,7 +647,7 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 
 	s.dispatchSyscall(&sctx, regs)
 
-	if sctx.Passthrough {
+	if sctx.Unknown {
 		s.logUnknownSyscall(proc, nr, args)
 	}
 
@@ -768,7 +768,7 @@ func (s *supervisor) logUnknownSyscall(proc *simulation.Process, nr uintptr, arg
 // 1. execute any supervisor-side effects (translate PIDs, store state)
 // 2. redirect ORIG_RAX to SYS_GETPID (harmless) when the real syscall must NOT execute (kill, clone with namespace flags, etc)
 // 3. set thread.HasPendingRaxRewrite = true and thread.PendingRax = result so handleSyscallExit overwrites RAX at the exit stop
-// 4. for truly unknown syscalls: ctx.Passthrough = true (logged by caller)
+// 4. for truly unknown syscalls: ctx.Unknown = true (logged by caller)
 //
 // Phase 1 never uses PTRACE_SYSEMU after the bootstrap resume, so all intercepted syscalls incur two stops (entry + exit).
 
@@ -860,13 +860,12 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *syscall.P
 		if seccomp.Allowed(ctx.Nr, ctx.Args) {
 			break // explicitly classified as passthrough: not subject to the unknown-syscall policy
 		}
-		ctx.Passthrough = true
+		ctx.Unknown = true
 		switch s.sim.UnknownSyscall {
 		case simulation.UnknownSyscallEnosys, simulation.UnknownSyscallEnosysLog:
 			s.redirectHarmless(regs)
 			ctx.Thread.HasPendingRaxRewrite = true
 			ctx.Thread.PendingRax = negErrno(syscall.ENOSYS)
-			ctx.Passthrough = false
 		}
 	}
 }

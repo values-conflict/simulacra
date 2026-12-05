@@ -288,7 +288,7 @@ type RunResult struct {
 	Signal syscall.Signal
 }
 
-// SyscallCtx carries the context for one guest syscall interception. Handlers set Thread.HasPendingRaxRewrite + Thread.PendingRax to override the return value; leave those clear for pure passthrough.  Set Passthrough = true for unknown syscalls that should reach the real kernel unmodified.
+// SyscallCtx carries the context for one guest syscall interception. Handlers set Thread.HasPendingRaxRewrite + Thread.PendingRax to override the return value; leave those clear for pure passthrough.  Set Unknown for syscalls that nothing handles or classifies, whatever then becomes of them.
 type SyscallCtx struct {
 	Ctx        context.Context
 	Sim        *Simulation
@@ -298,8 +298,8 @@ type SyscallCtx struct {
 	VirtualPID VirtualPID
 	Nr         uintptr
 	Args       [6]uintptr
-	// Passthrough, when true, means the syscall is unknown and passes through to the real kernel. The dispatcher logs it per UnknownSyscall policy.
-	Passthrough bool
-	ReadMem     func(addr uintptr, buf []byte) error
-	WriteMem    func(addr uintptr, buf []byte) error
+	// Unknown, when true, means the syscall is neither handled nor explicitly classified.  The dispatcher logs it per UnknownSyscall policy, whether that policy passes it through or refuses it.
+	Unknown  bool
+	ReadMem  func(addr uintptr, buf []byte) error
+	WriteMem func(addr uintptr, buf []byte) error
 }
