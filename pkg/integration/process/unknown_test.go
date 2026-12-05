@@ -28,6 +28,32 @@ func captureLog(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
+// a virtual PID means little once its process has exited, so each line names the program as well
+func TestUnknownSyscallsNameTheProgram(t *testing.T) {
+	logged := captureLog(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	rt := newRT()
+	defer rt.Close()
+	// the trailing command keeps the shell from replacing itself with the first
+	result, err := rt.Run(ctx, "/bin/sh", "-c", "/bin/true; :")
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("Run = %+v, %v", result, err)
+	}
+	lines := map[string]int{}
+	for line := range strings.Lines(logged.String()) {
+		if !strings.Contains(line, `msg="unknown syscall"`) {
+			continue
+		}
+		_, after, _ := strings.Cut(line, " comm=")
+		name, _, _ := strings.Cut(after, " ")
+		lines[name]++
+	}
+	if len(lines) != 2 || lines["sh"] == 0 || lines["true"] == 0 {
+		t.Errorf("lines by program = %v, want some for sh and for true and none for any other:\n%s", lines, logged)
+	}
+}
+
 // the unknown-syscall policy decides whether such a syscall is refused and, separately, whether it is logged
 func TestUnknownSyscallPolicy(t *testing.T) {
 	tests := []struct {

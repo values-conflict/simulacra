@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -648,7 +649,7 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 	s.dispatchSyscall(&sctx, regs)
 
 	if sctx.Unknown {
-		s.logUnknownSyscall(proc, nr, args)
+		s.logUnknownSyscall(&sctx)
 	}
 
 	// write back any register changes (ORIG_RAX redirect, etc)
@@ -755,11 +756,20 @@ func (s *supervisor) handleSignalDelivery(hostPID int, proc *simulation.Process,
 	}
 }
 
-func (s *supervisor) logUnknownSyscall(proc *simulation.Process, nr uintptr, args [6]uintptr) {
+func (s *supervisor) logUnknownSyscall(sctx *simulation.SyscallCtx) {
 	switch s.sim.UnknownSyscall {
 	case simulation.UnknownSyscallPassthroughLog, simulation.UnknownSyscallEnosysLog:
-		slog.Warn("unknown syscall", "nr", nr, "pid", proc.VirtualPID(), "args", args)
+		slog.WarnContext(sctx.Ctx, "unknown syscall", "nr", sctx.Nr, "pid", sctx.VirtualPID, "comm", taskName(sctx.HostPID), "args", sctx.Args)
 	}
+}
+
+// taskName returns the name the kernel has for a task, or "" for one that is gone.
+func taskName(hostTID int) string {
+	// ISOLATION: read of the host's /proc for one task.
+	// Checked against: the supervisor file access rule -- the path is built from the ID of a stopped tracee, not from guest input.
+	// Safe because: nothing is modified, and what is read, a name the guest may choose, goes only to the log.
+	data, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", hostTID))
+	return strings.TrimSuffix(string(data), "\n")
 }
 
 // ---- Syscall dispatcher ---------------------------------------------------

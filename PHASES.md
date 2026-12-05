@@ -146,6 +146,7 @@ Implementation -- see DESIGN.md for full specification:
 - The filter must refuse other ABIs (`seccomp_data.arch`, the x32 bit), as the `ptrace` path does: §fakeroot and Permission Virtualization → "Reading a syscall as the kernel does"
 - Syscall census: every known Linux syscall explicitly classified (intercepted, ALLOW, or version-gated ENOSYS), extending the passthrough table in `pkg/seccomp`; the filter's default action routes anything unclassified to the supervisor: §`--unknown-syscall` flag
 - `--unknown-syscall` default becomes `enosys+log`, for the CLI and for the library zero value (`UnknownSyscallPolicy` ordering): §`--unknown-syscall` flag
+- Gap logger (`pkg/gap`, still a stub): repeats of an unknown syscall are collapsed per process and syscall number, a process's entries are dropped when it exits, and gaps are emitted whatever `--log-level` says: §Log output, and `GapLogger` in §Minimal sketch
 - PID translation keeps working: `wait4`/`waitid`, signals, every PID-taking syscall, `clone` results, and credential messages rewrite arguments or results around the real syscall (as does robust-lock release on `execve` entry), which `FLAG_CONTINUE` passthrough cannot do.  Each needs a ptrace stop alongside unotify, or supervisor emulation; verify the former before relying on it.  The child-subreaper injection needs a ptrace stop too: §Virtual Process Model
 
 **Seccomp terminology note:** Phase 5 uses `SECCOMP_RET_USER_NOTIF`, NOT `SCMP_ACT_TRACE`.  They are different: `SCMP_ACT_TRACE` generates a ptrace stop (still slow); `SECCOMP_RET_USER_NOTIF` uses the notifier fd (faster, decoupled from ptrace).  Phase 5 uses USER_NOTIF for intercepted syscalls and `SCMP_ACT_ALLOW` for passthrough.
@@ -156,6 +157,7 @@ Implementation -- see DESIGN.md for full specification:
 
 - Tier 2: every existing Tier 2 target (Phases 1–4) still passes under `--there-is-no-spoon`; performance benchmark (Phases 1–4 ptrace vs Phase 5 unotify) per §Performance benchmarking
 - Syscall census completeness: a test fails when any known syscall number lacks a classification
+- `pkg/gap`: the repeat window, its summary counts, and cleanup at process exit
 - CI backends: HostNative + UML 5.15
 
 ### Phase 6: Process environment
