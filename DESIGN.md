@@ -223,7 +223,7 @@ Exit codes 0 and 3-124 and 128+ come from the guest process propagated directly.
 
 #### Signal handling
 
-Proxy every interceptable signal to the guest's virtual PID 1.  `SIGKILL` and `SIGSTOP` are the only exceptions (not interceptable by any process).  `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGUSR1`, `SIGUSR2`, `SIGCONT`, `SIGWINCH`, etc. all forward.  TTY/Ctrl-C process-group semantics may be odd in some cases; deferred.
+Proxy every signal meant for the workload to the guest's virtual PID 1: `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, `SIGALRM`, `SIGTERM`, `SIGCONT`, `SIGWINCH`, `SIGPWR`, and the real-time signals.  Simulacra keeps the others: `SIGKILL` and `SIGSTOP` cannot be caught; `SIGTSTP`, `SIGTTIN` and `SIGTTOU` must still stop simulacra for job control; and the rest report on simulacra itself.  A signal simulacra started out ignoring is not proxied, so the guest inherits that, as under `nohup`.  The guest shares simulacra's process group, so the terminal sends it its own copy of `SIGINT`, `SIGQUIT` and `SIGWINCH`; while simulacra is in the foreground with it, those are not repeated (TODO.md).  A library caller supplies the signals to proxy in `Config.Signals`.
 
 #### Stdio
 
@@ -8411,6 +8411,9 @@ type Config struct {
 
     // --- Ulimits ---
     Ulimits []UlimitEntry // --ulimit; see UlimitEntry
+
+    // --- Signals ---
+    Signals <-chan os.Signal // signals the embedder received, proxied to the initial process; see Signal handling
 
     // --- Timing ---
     Time     string    // RFC3339 absolute or relative offset (+1h, -30m); "" = real wall clock

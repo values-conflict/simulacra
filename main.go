@@ -15,7 +15,6 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
-	"syscall"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -42,19 +41,19 @@ func main() {
 		return
 	}
 
-	ctx, cancel := context.WithCancelCause(context.Background())
-	defer cancel(nil)
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
-	go func() { cancel(interrupted{(<-signals).(syscall.Signal)}) }()
-
-	runCLI(ctx)
+	runCLI(context.Background())
 }
 
-// interrupted is the cancellation cause when simulacra itself is signalled.
-type interrupted struct{ signal syscall.Signal }
-
-func (i interrupted) Error() string { return "interrupted: " + i.signal.String() }
+// proxiedSignals takes over the signals simulacra passes on to the guest.  One that simulacra started out ignoring is left alone, so that the guest inherits that too, as under nohup(1).
+func proxiedSignals() (<-chan os.Signal, func()) {
+	signals := make(chan os.Signal, 64)
+	for _, sig := range forwardable() {
+		if !signal.Ignored(sig) {
+			signal.Notify(signals, sig)
+		}
+	}
+	return signals, func() { signal.Stop(signals) }
+}
 
 // runCLI initialises the cobra command tree and runs it with the given context.
 func runCLI(ctx context.Context) {
@@ -226,6 +225,10 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 		return err
 	}
 
+	signals, stopSignals := proxiedSignals()
+	defer stopSignals()
+	cfg.Signals = signals
+
 	rt := supervisor.New(cfg)
 	defer rt.Close()
 
@@ -233,12 +236,6 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 	guestArgs := args[1:]
 
 	result, err := rt.Run(ctx, binary, guestArgs...)
-	var stopped interrupted
-	if errors.As(context.Cause(ctx), &stopped) {
-		closeLog()
-		dieBySignal(stopped.signal)
-		os.Exit(128 + int(stopped.signal))
-	}
 	if err != nil {
 		if errors.Is(err, simulation.ErrSupervisorCrashed) {
 			fmt.Fprintln(os.Stderr, "simulacra:", err)

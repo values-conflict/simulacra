@@ -1,5 +1,7 @@
 package simulation
 
+import "os"
+
 // Config holds all construction-time settings for a [Simulation].  Pass to [NewSimulation]; the zero value produces a simulation with sensible defaults.
 type Config struct {
 	// InMemory adds a position-independent writable tmpfs as the topmost dst=/ overlay layer.  At most one InMemory layer is permitted per simulation; [NewSimulation] returns an error if it is set more than once.
@@ -57,6 +59,9 @@ type Config struct {
 
 	// Ulimits are initial resource limits for the guest, overriding those inherited from the supervisor's environment.
 	Ulimits []UlimitEntry
+
+	// Signals, when set, carries signals the embedding process has received, which are proxied to the initial guest process while the simulation runs.  Keyboard and window signals that the controlling terminal has already sent that process itself are not repeated.  The zero value proxies none.
+	Signals <-chan os.Signal
 
 	// TODO: ExtraOptions -- escape hatch for plugin-contributed construction-time options; no concrete use case yet
 }

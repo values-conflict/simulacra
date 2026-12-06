@@ -3,6 +3,7 @@ package simulation
 
 import (
 	"context"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -225,6 +226,9 @@ type Simulation struct {
 	// Ulimits are the initial guest resource limits (Config.Ulimits). Read-only after init.
 	Ulimits []UlimitEntry
 
+	// Signals carries the signals to proxy to the initial guest process (Config.Signals). Read-only after init.
+	Signals <-chan os.Signal
+
 	// init is the initial guest process; initAdoptsOrphans is set once it is the host kernel's child subreaper. Protected by mu.
 	init              *Process
 	initAdoptsOrphans bool
@@ -268,6 +272,7 @@ func NewSimulation(cfg Config) (*Simulation, error) {
 		MemAccessBackend:    cfg.MemAccessBackend,
 		Environ:             cfg.Environ,
 		Ulimits:             cfg.Ulimits,
+		Signals:             cfg.Signals,
 	}
 	sim.nextNSID.Store(1)
 	sim.RootPIDNS = newPIDNamespace(sim.nextNSID.Add(1))

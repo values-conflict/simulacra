@@ -25,6 +25,8 @@
 - (Phase 6) we document and emulate PID1 semantics -- maybe instead of encouraging tools like tini and dumb-init we should have a flag for disabling PID1 semantics?
   - separately, this is interesting when simulacra itself is PID1 because it can capture and forward *more* signals to the simulation
 
+- (Phase 6) while simulacra is in its terminal's foreground with the guest, it does not pass on `SIGINT`, `SIGQUIT` or `SIGWINCH`, because the terminal has sent the guest its own copy and the two cannot be told apart, so a `kill -INT` aimed at simulacra alone is lost then -- accept that, pass every copy on (Ctrl-C arrives twice, some of the time), or give the guest its own process group or terminal?
+
 - (Phase 11) given the key to env var mapping for plugins, we should probably reject any ambiguous duplicates the same way we reject exact duplicates
 
 - (Phase 2+) should we support a `--verbose` flag as an alias for `--log-level=info`? (the `--debug` alias already shipped in Phase 1; evaluate the pros and cons of an info-level flag)

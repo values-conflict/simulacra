@@ -220,6 +220,7 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 
 	close(startErrCh)
 
+	signals := s.sim.Signals // nil, which never delivers, when the embedder proxies none
 	for {
 		select {
 		case <-s.stopsReady:
@@ -228,6 +229,12 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 			}
 		case req := <-s.ptraceReqCh:
 			s.execPtraceReq(req)
+		case sig, open := <-signals:
+			if !open {
+				signals = nil
+				continue
+			}
+			s.proxySignal(sig)
 		case <-s.done:
 			return
 		case <-ctx.Done():
