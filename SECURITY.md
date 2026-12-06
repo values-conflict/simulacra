@@ -8,6 +8,8 @@ For reports that are clearly out of scope (see below), a public GitHub issue is 
 
 ## Security Model
 
+**This document describes the design; PHASES.md says what is built.**  Notably, `simulacra operator seccomp-profile`, the self-applied seccomp profile, the supervisor's capability drop, and writes through the virtual filesystem do not exist yet.
+
 simulacra is a **compatibility and capability-expansion tool** that also provides meaningful isolation guarantees -- but those guarantees are not uniform across all dimensions.
 
 ### The isolation invariant
@@ -20,7 +22,7 @@ Some isolation is structurally enforced by the kernel.  Some is enforced by the 
 
 | Dimension | Default Docker | With `--cap-add SYS_ADMIN` |
 |---|---|---|
-| Filesystem write containment | **Kernel** (`openat2(RESOLVE_IN_ROOT)`) | **Kernel** |
+| Filesystem write containment | Supervisor-enforced (see below) | Supervisor-enforced (see below) |
 | Cgroup isolation | **Kernel** (with `--security-opt writable-cgroups`) | **Kernel** |
 | PID isolation | Supervisor-enforced | **Kernel** (`CLONE_NEWPID`) |
 | UTS/hostname isolation | Supervisor-enforced | **Kernel** (`CLONE_NEWUTS`) |
@@ -32,7 +34,7 @@ Some isolation is structurally enforced by the kernel.  Some is enforced by the 
 
 ¹ In bare-host deployment with `CLONE_NEWUSER` available, credential isolation can be made kernel-enforced via a real user namespace.  Docker blocks `CLONE_NEWUSER` via seccomp; this upgrade path applies to bare-host mode only and is tracked as future work.
 
-The filesystem row covers **write containment only**: `openat2(RESOLVE_IN_ROOT)` is kernel-enforced, but overlay merging semantics (whiteouts, COW, upper/lower path resolution) remain supervisor-enforced at all deployment levels.
+**Filesystem write containment** is not enforced by the kernel: for ordinary opens the guest's own kernel opens a host path that the supervisor resolved (DESIGN.md, "The openat protocol").  The Landlock backstop (PHASES.md, Phase 5) is what would put the kernel behind it.  Overlay merging semantics (whiteouts, COW, upper/lower path resolution) are supervisor-enforced at all deployment levels.
 
 For kernel-enforced dimensions, isolation holds even under supervisor bugs.  For supervisor-enforced dimensions, isolation depends on correct implementation.
 
@@ -46,7 +48,7 @@ From Phase 5, simulacra by default returns `ENOSYS` for syscalls not in its inte
 
 ### Supervisor hardening
 
-simulacra limits the blast radius of supervisor bugs by:
+simulacra is designed to limit the blast radius of supervisor bugs as follows.  Neither measure is complete: no capability is dropped yet (PHASES.md, Phase 5), and the second does not reach the opens that the guest's own kernel performs.
 
 - Dropping capabilities after setup that have no ongoing role.  The retention set is limited to `CAP_MKNOD` and `CAP_CHOWN`, and both are *opportunistic, not required*: when available (a root deployment), the supervisor prefers the real-kernel path -- a real device node in the overlay upper on `mknod()`, a real `lchown()` on guest ownership changes -- which shrinks Residual bookkeeping; when absent, virtual fallbacks (regular file + Residual entry; Residual-recorded ownership) preserve identical guest-visible behavior, which is why the non-root deployment form below retains nothing at all.  `CAP_NET_RAW` and `CAP_NET_ADMIN` are additionally retained only while virtual networking is active (native `AF_PACKET`/TUN instead of the socket-proxy tier).  `CAP_SYS_PTRACE` is not required -- `ptrace`/`process_vm_readv` are allowed unconditionally by Docker's seccomp on kernel ≥ 4.8, and `PTRACE_TRACEME` needs no capability from the parent (see deployment modes below for the minimal-capability form)
 - Confining all filesystem operations derived from guest-provided paths to the simulation's upper layer using `openat2(RESOLVE_IN_ROOT)` -- enforced by the kernel, not just by code

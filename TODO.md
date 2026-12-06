@@ -47,6 +47,36 @@
 
 - time virtualization (DESIGN §Time Virtualization) and virtual kernel keyrings are specified but no phase delivers them -- where do they go?
 
+- FUSE (`/dev/fuse`, guest mounts, and `simulacra fuse`) is specified but no phase delivers it -- where does it go?
+
+- WireGuard, XFRM/IPsec, capture taps, and the silent uevent socket are specified but no phase delivers them -- where do they go?
+
+- using real namespaces and cgroup enforcement where simulacra is privileged enough is specified, and SECURITY.md counts on it, but no phase delivers it -- where does it go?
+
+- `operator completion`, VFS-aware completion, generated man pages, the custom help tree, and file bind mounts are specified but no phase delivers them -- schedule them, or drop them from DESIGN?
+
+- `pkg/loader`, `pkg/trap` (its `posix_trap` backend included, which DESIGN §CI/CD expected to validate from Phase 1), and `pkg/pid`, whose table lives in `pkg/simulation`, are stubs no phase fills -- schedule them, or delete them?
+
+- (Phase 2) the `govulncheck` CI job is marked informational until Phase 2 -- should it block builds from now on?
+
+- (Phase 4) hard link groups and file timestamps are meant to be recorded in the Residual, which format version 1 cannot do, and no phase delivers `simulacra residual upgrade` -- add the new version and the command with Phase 4, or leave out hard link tracking and recorded timestamps?
+
+- (Phase 5) under Docker's default seccomp profile, `mount`, `unshare`, module loading, and others are refused before `USER_NOTIF` sees them (DESIGN §Constraints: Vanilla docker run) -- keep a `ptrace` stop for those, require `seccomp=unconfined` or simulacra's own profile, or accept the degraded features, which include targets earlier phases passed?
+  - see PHASES.md, Phase 5 → "Blocking decisions"
+
+- (Phase 5) is `--there-is-no-spoon` a flag users give `run` to choose the fast path, as PHASES.md has it, or only simulacra's internal re-exec marker, as DESIGN has it; and which test tier covers the shim?
+  - see PHASES.md, Phase 5 → "Blocking decisions"
+
+- (Phase 9) the Anomaly test runs `simulacra` inside itself, but guest `ptrace` is not virtualized and the kernel refuses a second seccomp notifier -- virtualize one of them, have an inner `simulacra` detect the outer one and step aside, or drop the test from this phase?
+  - the same gap keeps `strace` and debuggers from working in a guest
+  - see PHASES.md, Phase 9 → "Blocking decisions"
+
+- (Phase 10) the OCI runtime is a shell script in PHASES.md and one part of DESIGN, and a Go subcommand with its own flag handling in another -- which first?
+  - see PHASES.md, Phase 10 → "Blocking decisions"
+
+- (Phase 11) DESIGN describes a TCP mode for plugins and PHASES.md rules one out -- which stands?
+  - see PHASES.md, Phase 11 → "Blocking decisions"
+
 - (Phase 2+) 32-bit syscalls are refused (ENOSYS), so 32-bit programs cannot run, because the supervisor knows only the native table -- leave it so, or support i386 guests some day?
 
 - are there any FUSE-specific `-o` flags `simulacra fuse` should support? (distinct from the mount-helper `mount.simulacra` question, which is already deferred in DESIGN)

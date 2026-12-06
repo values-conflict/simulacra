@@ -129,12 +129,16 @@ Implementation -- see DESIGN.md for full specification:
 - `O_TMPFILE` (memfd fallback for in-memory targets): §fakeroot and Permission Virtualization → The Residual
 - Creating path-based unix sockets on writable mounts, which Phase 2 refuses (programs that put sockets in `/tmp` fail until then): §Security Model → Path-based AF_UNIX sockets on virtual VFS mounts
 - With the backend interface this phase introduces, a subtree wrapper for mounting part of a backend, if wanted (it must prefix Residual keys): §Virtual Filesystem → Resolution order
-- The general `--mount` flag (`type=bind` and `type=tmpfs`), of which `--root`, `--overlay`, and `--tmpfs` are shorthands, with its options (`ro`, `residual=`, `nosuid`, `noexec`, `nodev`; access time options for tmpfs).  The library already takes and enforces the bind options: §CLI Design
+- The general `--mount` flag (`type=bind` and `type=tmpfs`), of which `--root`, `--overlay`, and `--tmpfs` are shorthands, with its options (`ro`, `residual=`, `nosuid`, `noexec`, `nodev`; access time options for tmpfs).  The library already takes and enforces the bind options: §--mount flag
+- Waiting on descriptors the supervisor holds (`epoll`, `poll`, `select`), and the rest of what works on one: closing, duplication, `fcntl`, `fstat`, vectored I/O, `sendfile`, `fsync`: §Security Model → Interception Set
+- `RuntimeCaps` detection, which tier selection needs: §Security Model → Native capability detection and fallback
+- The generator for `ISOLATION.md` from the `// ISOLATION:` comments, failing on an invalid reference: §The Isolation Invariant
 
 **Test coverage targets:**
 
 - MemBackend + tier selection: 100% on implemented surface
 - Tier 2: in-memory write/read round-trip, read fallthrough to host lower, ephemeral proof (host disk untouched after run), forced-backend subtests for the mem access paths
+- Tier 2: `--mount` parsing and options, a unix socket on a writable mount, `O_TMPFILE`, a guest's `mount("tmpfs")`, waiting on an in-memory file
 - CI backends: HostNative
 
 ### Phase 4: Writable VFS + fakeroot writes
@@ -152,14 +156,19 @@ Implementation -- see DESIGN.md for full specification:
 - These are the first Residual writers: each returns the error to the guest (the `inode` package already logs when a Residual becomes unusable, or a write starts or stops failing, so a handler need not): §fakeroot and Permission Virtualization → The Residual.  A burst of writes (a package install) rewrites the whole file each time, which is O(n) per write: batch or debounce the persist if profiling shows it
 - Ownership and `setuid`-family rules keep to single decision functions, as the access checks do: §fakeroot and Permission Virtualization → The openat protocol, "The permission decision point".  Add a test that fails when a credential comparison (`EUID == 0`, `VirtualEUID == 0`) appears in non-test code outside those functions, since the write side is where the bypasses would multiply
 - `chroot`, as a per-process virtual root, which the resolver's `openat2` limits can already confine to (refused EPERM until now): §Virtual Process Model
-- setuid family: `setuid`/`setgid`/`setreuid`/`setregid`/`setresuid`/`setresgid` (virtual state transitions with the Linux euid/suid rules; no real-UID change ever), replacing Phase 2's refusal of any change, `umask` (virtual umask applied at creation): §fakeroot and Permission Virtualization
+- setuid family: `setuid`/`setgid`/`setreuid`/`setregid`/`setresuid`/`setresgid`/`setgroups`/`setfsuid`/`setfsgid` (virtual state transitions with the Linux euid/suid rules; no real-UID change ever), replacing Phase 2's refusal of any change, `umask` (virtual umask applied at creation): §fakeroot and Permission Virtualization
 - Creating a missing `src` for the topmost writable overlay, which is a startup error until writes can reach it: §--mount flag, "Topmost-overlay src auto-creation"
+- `link`/`linkat`, with hard link groups tracked so that every name agrees (recording them needs a new Residual format version: TODO.md): §Virtual Filesystem
+- `utimensat` and its relatives, which the goal's `touch` uses: §fakeroot and Permission Virtualization
+- Loop device attachment (`losetup`); mounting one waits for a filesystem plugin (Phase 11): §Virtual Filesystem → Loop devices
+- The Tier 3 backends: `KernelBackend`, `pkg/integration/compat`, and the UML jobs: §CI/CD
 
 **Test coverage targets:**
 
 - `pkg/vfs` (implemented surface, incl. COW + Residual write paths): 100%
 - Tier 2: `touch` + `stat` in the overlay (ownership correct under `--user 0:0`), cross-layer file rename, `rm` of a lower-only file (whiteout), opaque directory, `chown` by non-owner → EPERM, `chmod` by non-owner → EPERM, xattr round-trip incl. `security.capability`, `setresuid` drop and re-`id`
 - Tier 2: `setpriority(PRIO_USER)` changes guest processes of that virtual UID and nothing else
+- Tier 2: `chroot`, `mknod`, `symlink`, `truncate`, `umask`, `ioprio` selectors, hard links, `utimensat`, loop attachment
 - CI backends: HostNative; add UML 5.15 at end of phase.  The Phase 1 robust-mutex test must pass there: releasing a SIGKILLed owner's locks relies on an exit stop that `ptrace` does not promise
 
 ### Phase 5: Interception v2 (seccomp-unotify)
@@ -172,6 +181,8 @@ Implementation -- see DESIGN.md for full specification:
 2. **Host kernel version check.**  The spec's startup check conflicts with the rule against version-comparing the host kernel, and this phase raises the minimum kernel.
 3. **Substituted paths without register rewrites.**  `FLAG_CONTINUE` cannot make the substitutions the `openat` protocol relies on.
 4. **The `memfd` interpreter race.**  Whether the Landlock backstop is its answer.
+5. **Docker's default seccomp profile.**  It refuses several syscalls before `USER_NOTIF` can see them, `mount` and module loading among them.
+6. **What `--there-is-no-spoon` is.**  This entry uses it as a flag of `run`; the spec calls it internal.
 
 Implementation -- see DESIGN.md for full specification:
 
@@ -183,6 +194,11 @@ Implementation -- see DESIGN.md for full specification:
 - Syscall census: every known Linux syscall explicitly classified (intercepted, ALLOW, or version-gated ENOSYS), extending the passthrough table in `pkg/seccomp`; the filter's default action routes anything unclassified to the supervisor: §`--unknown-syscall` flag
 - `--unknown-syscall` default becomes `enosys+log`, for the CLI and for the library zero value (`UnknownSyscallPolicy` ordering): §`--unknown-syscall` flag
 - Gap logger (`pkg/gap`, still a stub): repeats of an unknown syscall are collapsed per process and syscall number, a process's entries are dropped when it exits, and gaps are emitted whatever `--log-level` says: §Log output, and `GapLogger` in §Minimal sketch
+- `--kernel-version`, `KernelVersion`, and `uname()`'s answer for them, which the version gating is compiled against: §Kernel Version Virtualization
+- `simulacra operator seccomp-profile` and the profile it prints (`pkg/seccomp/seccomp.json`), which later phases assume, and which simulacra applies to itself when unconfined: §CLI and library UX conventions
+- The supervisor's capability drop after setup: §Security Model → Capability drop lifecycle
+- `runtime.MaybeShim()` and `Config.PtraceBackend`, which the benchmark needs: §The Shim
+- Guest `landlock_*` calls fail ENOSYS: §Security Model → Interception Set
 - PID translation keeps working: `wait4`/`waitid`, signals, every PID-taking syscall, `clone` results, and credential messages rewrite arguments or results around the real syscall (as does robust-lock release on `execve` entry), which `FLAG_CONTINUE` passthrough cannot do.  Each needs a ptrace stop alongside unotify, or supervisor emulation; verify the former before relying on it.  The child-subreaper injection needs a ptrace stop too: §Virtual Process Model
 
 **Seccomp terminology note:** Phase 5 uses `SECCOMP_RET_USER_NOTIF`, NOT `SCMP_ACT_TRACE`.  They are different: `SCMP_ACT_TRACE` generates a ptrace stop (still slow); `SECCOMP_RET_USER_NOTIF` uses the notifier fd (faster, decoupled from ptrace).  Phase 5 uses USER_NOTIF for intercepted syscalls and `SCMP_ACT_ALLOW` for passthrough.
@@ -194,6 +210,9 @@ Implementation -- see DESIGN.md for full specification:
 - Tier 2: every existing Tier 2 target (Phases 1–4) still passes under `--there-is-no-spoon`; performance benchmark (Phases 1–4 ptrace vs Phase 5 unotify) per §Performance benchmarking
 - Syscall census completeness: a test fails when any known syscall number lacks a classification
 - `pkg/gap`: the repeat window, its summary counts, and cleanup at process exit
+- `pkg/kernel`: 100%
+- Tier 2: `uname -r` and version-gated ENOSYS, the Landlock backstop, the filter's refusal of other ABIs, the new default policy, guest `landlock_*`
+- Tier 3: the `--there-is-no-spoon` shim, whose re-exec path takes a built binary to test (TODO.md)
 - CI backends: HostNative + UML 5.15
 
 ### Phase 6: Process environment
@@ -208,10 +227,13 @@ Implementation -- see DESIGN.md for full specification:
 
 Implementation -- see DESIGN.md for full specification:
 
-- `uname()`, virtual kernel version, hostname: §Kernel Version Virtualization
-- `clone(CLONE_NEWUTS)` / `unshare(CLONE_NEWUTS)` / `setns(fd, CLONE_NEWUTS)`: graduate Phase 6 per graduation table (§Virtual Process Model).  **Phase 6-specific:** implement minimal CLONE_NEWUTS flag-stripping (`regs.RDI &^= CLONE_NEWUTS` at clone() entry, resume PTRACE_SYSCALL) before Phase 9's generic CLONE_NEW* stripping exists.
+- `uname()`'s virtual hostname and `--uname-machine`: §Kernel Version Virtualization
+- `clone(CLONE_NEWUTS)` / `unshare(CLONE_NEWUTS)` / `setns(fd, CLONE_NEWUTS)`: graduate Phase 6 per graduation table (§Security Model).  **Phase 6-specific:** implement minimal CLONE_NEWUTS flag-stripping (`regs.RDI &^= CLONE_NEWUTS` at clone() entry, resume PTRACE_SYSCALL) before Phase 9's generic CLONE_NEW* stripping exists.
 - Module registry (`finit_module`/`init_module`): §Module System
-- `capget()`/`capset()`: §fakeroot and Permission Virtualization
+- `capget()`/`capset()`, `--cap-add`, `--cap-drop`, and `--no-new-privileges`: §fakeroot and Permission Virtualization
+- `reboot`, which until it is intercepted a privileged guest can use on the host: §Security Model → Interception Set
+- `inotify` virtualization and synthetic `fanotify`: §Security Model → Interception Set
+- The rest of the synthetic `/proc` (the listing by virtual PID, `stat`, `fd/`, `comm`, `task/`, `oom_score_adj`, `ns/`, which `setns(fd, CLONE_NEWUTS)` needs a descriptor from, `mounts`, `filesystems`, `cmdline`, `sys/`, `net/`), a synthetic `/sys` with its static stubs, and the default `devpts` mount: §/proc Virtualization, §/sys and /dev Virtualization
 - `prctl()`, `PR_SET_PDEATHSIG` delivery: §Virtual Process Model.  Note: Phase 1 records the setting and the kernel delivers it; Phase 6 takes over delivery only where the kernel's parent differs from the virtual one.
 - Seccomp BPF rewriting (TSYNC flag stripping, KILL_THREAD rewrite, ERRNO→ALLOW downgrade): §Security Model
 - Sessions/process groups (`setsid`, `setpgid`, `tcsetpgrp`): §Virtual Process Model
@@ -228,7 +250,8 @@ Implementation -- see DESIGN.md for full specification:
 **Test coverage targets:**
 
 - `pkg/module`, `pkg/kernel`, `pkg/seccomp`, `pkg/proc`: 100%
-- Tier 2: `id` (re-asserted from Phase 2, now including the virtual capability set), `uname -r`, `modprobe overlay`, signal routing (virtual PID 1 SIGTERM immunity)
+- Tier 2: `id` (re-asserted from Phase 2, now including the virtual capability set), `modprobe overlay`, signal routing (virtual PID 1 SIGTERM immunity)
+- Tier 2: the interactive `bash` of the goal, PTY allocation, sessions and process groups, a UTS namespace, `signalfd` senders, `/proc/1`
 - CI backends: HostNative + UML 5.15 + UML 6.6
 
 ### Phase 7: Cgroup virtualization
@@ -240,13 +263,14 @@ Implementation -- see DESIGN.md for full specification:
 - Virtual cgroup tree (`CgroupNode`), `statfs` magic numbers, `/proc/self/cgroup`, `/proc/self/mountinfo` cgroup entries: §Cgroup Virtualization
 - `lsmod`/`/sys/module/` from module registry: §Module System
 - Resource limit enforcement via `prlimit(hostPID, ...)` in Phase 5+ (replaces PTRACE_SYSCALL injection): §Foundational Constraints
+- `--cgroup-mode hybrid` and `/proc/cgroups`: §Cgroup Virtualization
 
 **Default cgroup mode:** v2 always, regardless of host version, unless `--cgroup-mode v1` is explicit.
 
 **Test coverage targets:**
 
 - `pkg/cgroup`: 100%; simulate Moby's exact cgroup detection sequence in unit tests
-- Tier 2: statfs responses, v1/v2 `/proc/self/cgroup` format, full Moby detection sequence
+- Tier 2: statfs responses, v1/v2 `/proc/self/cgroup` format, full Moby detection sequence, `lsmod`, resource limit enforcement
 - CI backends: HostNative + UML 5.15 + UML 6.6
 
 ### Phase 8: Networking
@@ -276,6 +300,7 @@ Implementation -- see DESIGN.md for full specification:
 
 - `pkg/net/netlink`: 100%; table-driven RTM_ message parsing and round-trips
 - Tier 2: `ip addr show`, `curl https://example.com`, dummy interface creation, abstract-socket isolation under each `--abstract-sockets` policy
+- Tier 2: each link backend, a descriptor received through `SCM_RIGHTS`, injection with and without `SECCOMP_ADDFD_FLAG_SEND`, `/sys/class/net`
 - CI backends: HostNative + UML 5.15 + UML 6.6
 
 ### Phase 9: First dockerd run
@@ -290,6 +315,7 @@ Implementation -- see DESIGN.md for full specification:
 **Blocking decisions (must be settled before implementing this phase; each is tracked in TODO.md as its canonical open question):**
 
 1. **Priority-inheritance futexes.**  Refused since Phase 1.  This is the first phase running large third-party workloads: decide whether they stay unsupported or how to support them.
+2. **Nested `simulacra`.**  The Anomaly test runs it inside itself, which needs guest `ptrace` or a virtual seccomp notifier, and no phase delivers either.
 
 Implementation -- see DESIGN.md for full specification:
 
@@ -298,15 +324,18 @@ Implementation -- see DESIGN.md for full specification:
 - `/dev/net/tun`, VXLAN virtual interface: §Networking
 - Nested mount + network + PID namespaces (all required simultaneously for dockerd): §Virtual Process Model
 - clone3 emulation (`clone_args *` → `clone()` + `CLONE_INTO_CGROUP` via `cgroup.procs` write): §Virtual Process Model.  BPF must route ALL clone3 to USER_NOTIF (cannot inspect flags via BPF -- `rdi` is a pointer, not flags).
-- Block device stubs (`BLKGETSIZE64`, `BLKPBSZGET`, etc.): §/sys and /dev Virtualization
-- File locking for virtual fds (keyed by virtual inode, not VirtualFD): §Virtual Filesystem
-- `getsockopt(SO_PEERCRED)`, which reports host IDs until now: §Networking
+- Block device stubs (`BLKGETSIZE64`, `BLKPBSZGET`, etc.): §Virtual Filesystem → Loop devices
+- The guest's mount surface: `pivot_root`, `umount2`, bind, remount, move, and propagation, and mounting `proc`, `sysfs`, `devpts`, `cgroup`, `mqueue`, `devtmpfs`, and `overlay`: §Virtual Filesystem
+- Cgroup namespaces, `setns` for the remaining namespace types, and LSM stubs with `SO_PEERSEC`: §Security Model
+- File locking for virtual fds (keyed by virtual inode, not VirtualFD): §Security Model → Interception Set
+- `getsockopt(SO_PEERCRED)`, which reports host IDs until now: §Security Model → Interception Set
 - Virtual IPC namespaces: System V IPC and POSIX message queues are the host's until now: §Virtual Process Model
 - The Anomaly test: added to CI (weekly schedule)
 
 **Test coverage targets:**
 
 - `pkg/net/filter`: 100%; exhaustive iptables/nftables rule matching tests
+- Tier 2: each namespace type through `clone`, `unshare`, and `setns`, `clone3`, the mount operations, block device `ioctl`s, file locking, `SO_PEERCRED`, IPC isolation
 - Tier 3 (binary): `docker pull alpine`, `docker run alpine echo hello`, `--cgroup-mode v1` on cgroupv2 host, The Anomaly test
 - CI backends: HostNative + UML 6.6
 
@@ -318,7 +347,11 @@ Phase 10 v1 uses a shell script (`contrib/oci-runtime/runc.sh`) for `create`/`st
 
 **`exec` deferred to daemon mode.**  The `Container` abstraction is interface-shaped for future daemon-mode exec without redesign.
 
-Implementation -- see DESIGN.md §OCI Runtime Interface for full specification:
+**Blocking decisions (must be settled before implementing this phase; each is tracked in TODO.md as its canonical open question):**
+
+1. **Shell script or Go.**  This entry plans a script; the longer design is a Go subcommand.
+
+Implementation -- see DESIGN.md §OCI Runtime Interface, and §Pending Design Decisions → "OCI runtime interface implementation", for full specification:
 
 - OCI `config.json` parsing (`github.com/opencontainers/runtime-spec/specs-go`)
 - OCI state JSON (v1.2.0 §5.2): `ociVersion`, `id`, `status` (creating/created/running/stopped), `pid` (host TGID -- use `Process.hostTGID`, NOT virtualPID(1))
@@ -338,6 +371,7 @@ Implementation -- see DESIGN.md §OCI Runtime Interface for full specification:
 **Blocking decisions (must be settled before implementing this phase; each is tracked in TODO.md as its canonical open question):**
 
 1. **Exit statuses of processes the supervisor does not own.**  Plugin subprocesses are the first thing simulacra itself starts that the shared wait collector could reap out from under their owner.
+2. **A TCP transport for plugins.**  This entry rules one out; the spec describes one.
 
 Implementation -- see DESIGN.md §Plugin System for full specification:
 
@@ -348,10 +382,10 @@ Implementation -- see DESIGN.md §Plugin System for full specification:
 - ext4 plugin via `go-diskfs` as first built-in external plugin example
 - Loop device mounting (attaching landed in Phase 4's `mknod`/device-record work; mounting an attached loop device requires the first filesystem plugin): §Virtual Filesystem → Loop devices
 - TCP transport explicitly NOT supported (fd passing is fundamental to the plugin model)
+- The built-in plugins move to the same interface: §Plugin System
 
 **Test coverage targets:**
 
 - `pkg/plugin`: 100%; registry priority, handshake, capability dispatch, SCM_RIGHTS round-trip
-- Tier 2: mount ext4 image, read/write files, plugin priority shadowing
+- Tier 2: mount ext4 image, read/write files, plugin priority shadowing, loop device mounting, plugin logging
 
-**Note on `--there-is-no-spoon` (Tier 3):** the shim re-exec path requires binary-level testing and is explicitly excluded from Tier 2 coverage.  Tested via Tier 3 only.
