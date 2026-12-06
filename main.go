@@ -65,16 +65,29 @@ func runCLI(ctx context.Context) {
 
 // newRootCmd builds the complete command tree.
 func newRootCmd() *cobra.Command {
+	var global globalFlags
+	run := newRunCmd(&global)
 	root := &cobra.Command{
-		Use:               "simulacra",
+		Use:               "simulacra [flags] [-- COMMAND [ARGS...]]",
 		Short:             "userspace Linux kernel emulator",
 		Version:           buildVersion(), // provides --version and -v
 		SilenceUsage:      true,
 		SilenceErrors:     true,
 		DisableAutoGenTag: true,
+		Args:              commandAfterDash,
+		// "simulacra -- COMMAND" is "simulacra run COMMAND" with none of run's own flags
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.ArgsLenAtDash() < 0 {
+				return cmd.Help()
+			}
+			run.SetContext(cmd.Context())
+			return run.RunE(run, args)
+		},
 	}
+	root.SuggestionsMinimumDistance = 2 // for the suggestions commandAfterDash makes
+	global.register(root.PersistentFlags())
 
-	root.AddCommand(newRunCmd(), newVersionCmd())
+	root.AddCommand(run, newVersionCmd())
 
 	// generated commands must exist before the -? alias is applied to the tree
 	root.InitDefaultHelpCmd()
@@ -82,6 +95,21 @@ func newRootCmd() *cobra.Command {
 	addQuestionHelp(root)
 
 	return root
+}
+
+// commandAfterDash accepts a guest command line on the root command only when it follows "--"; anything else there is a mistyped subcommand.
+func commandAfterDash(cmd *cobra.Command, args []string) error {
+	switch dash := cmd.ArgsLenAtDash(); {
+	case dash == 0 && len(args) == 0:
+		return errors.New(`no command after "--"`)
+	case dash != 0 && len(args) > 0:
+		msg := fmt.Sprintf("unknown command %q for %q", args[0], cmd.CommandPath())
+		if similar := cmd.SuggestionsFor(args[0]); len(similar) > 0 {
+			msg += "; did you mean " + strings.Join(similar, " or ") + "?"
+		}
+		return errors.New(msg)
+	}
+	return nil
 }
 
 // addQuestionHelp makes -? a hidden alias of --help on cmd and every command below it: sharing the flag value means the framework handles both identically.
@@ -119,12 +147,26 @@ func newVersionCmd() *cobra.Command {
 	}
 }
 
+// globalFlags holds the flags every command accepts.
+type globalFlags struct {
+	logLevel  string
+	logOutput string
+	debug     bool
+}
+
+// register declares the global flags, bound to g.
+func (g *globalFlags) register(flags *pflag.FlagSet) {
+	flags.StringVar(&g.logLevel, "log-level", "warn", "log verbosity: warn|info|debug")
+	flags.BoolVar(&g.debug, "debug", false, "shorthand for --log-level=debug")
+	flags.StringVar(&g.logOutput, "log-output", "", "redirect simulacra log output to PATH (default: stderr); - is stdout, /dev/null discards")
+	singleValued(flags, "log-level", "log-output")
+}
+
 // runFlags holds the parsed flags for the run subcommand.
 type runFlags struct {
-	logLevel       string
-	logOutput      string
+	global *globalFlags
+
 	unknownSyscall string
-	debug          bool
 
 	env      []envs.Change
 	envClear bool
@@ -134,9 +176,6 @@ type runFlags struct {
 
 // register declares the run subcommand's flags, bound to f.
 func (f *runFlags) register(flags *pflag.FlagSet) {
-	flags.StringVar(&f.logLevel, "log-level", "warn", "log verbosity: warn|info|debug")
-	flags.BoolVar(&f.debug, "debug", false, "shorthand for --log-level=debug")
-	flags.StringVar(&f.logOutput, "log-output", "", "redirect simulacra log output to PATH (default: stderr); - is stdout, /dev/null discards")
 	flags.StringVar(&f.unknownSyscall, "unknown-syscall", "passthrough+log",
 		"policy for unhandled syscalls: passthrough+log|enosys+log|enosys|passthrough")
 
@@ -145,11 +184,11 @@ func (f *runFlags) register(flags *pflag.FlagSet) {
 	flags.BoolVar(&f.envClear, "env-clear", false, "start the guest from an empty environment instead of simulacra's")
 	flags.StringArrayVar(&f.ulimits, "ulimit", nil, "initial resource limit as name=soft[:hard], -1 for unlimited (repeatable)")
 	flags.StringVar(&f.pid, "pid", "", "PID namespace: host shows the guest real host PIDs (default: virtual)")
-	singleValued(flags, "log-level", "log-output", "unknown-syscall", "pid")
+	singleValued(flags, "unknown-syscall", "pid")
 }
 
-func newRunCmd() *cobra.Command {
-	var f runFlags
+func newRunCmd(global *globalFlags) *cobra.Command {
+	f := runFlags{global: global}
 
 	cmd := &cobra.Command{
 		Use:   "run [flags] COMMAND [ARGS...]",
@@ -183,11 +222,12 @@ Exit codes:
 
 func runCommand(ctx context.Context, f runFlags, args []string) error {
 	// --log-level / --debug
-	if f.debug {
-		f.logLevel = "debug"
+	level := f.global.logLevel
+	if f.global.debug {
+		level = "debug"
 	}
 	var logLevel slog.Level
-	switch f.logLevel {
+	switch level {
 	case "warn":
 		logLevel = slog.LevelWarn
 	case "info":
@@ -195,11 +235,11 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 	case "debug":
 		logLevel = slog.LevelDebug
 	default:
-		return fmt.Errorf("invalid --log-level value %q; valid: warn, info, debug", f.logLevel)
+		return fmt.Errorf("invalid --log-level value %q; valid: warn, info, debug", level)
 	}
 
 	// --log-output
-	handler, closeLog, err := newLogHandler(f.logOutput, logLevel)
+	handler, closeLog, err := newLogHandler(f.global.logOutput, logLevel)
 	if err != nil {
 		return err
 	}

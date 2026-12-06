@@ -64,6 +64,43 @@ func TestHelpForms(t *testing.T) {
 	}
 }
 
+// "--" stands in for "run", with only the global flags before it
+func TestDashShorthand(t *testing.T) {
+	tests := []struct {
+		args  []string
+		guest []string // nil = expect an error
+	}{
+		{[]string{"--", "ls", "-?", "--version"}, []string{"ls", "-?", "--version"}},
+		{[]string{"--log-level", "info", "--debug", "--", "ls"}, []string{"ls"}},
+		{[]string{"--", "run"}, []string{"run"}},
+		{[]string{"run", "--log-level", "info", "ls"}, []string{"ls"}},
+		{[]string{"--"}, nil},
+		{[]string{"ls"}, nil},
+		{[]string{"ls", "--", "ls"}, nil},
+		{[]string{"--ulimit", "nofile=1", "--", "ls"}, nil},
+		{[]string{"--log-level", "info", "--log-level", "debug", "--", "ls"}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(strings.Join(tt.args, " "), func(t *testing.T) {
+			root := newRootCmd()
+			run, _, err := root.Find([]string{"run"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var guest []string
+			run.RunE = func(_ *cobra.Command, a []string) error {
+				guest = a
+				return nil
+			}
+			root.SetArgs(tt.args)
+			err = root.Execute()
+			if (err != nil) != (tt.guest == nil) || !slices.Equal(guest, tt.guest) {
+				t.Errorf("guest command = %q, error = %v; want %q", guest, err, tt.guest)
+			}
+		})
+	}
+}
+
 // help flags after the guest command belong to the guest
 func TestHelpFlagsPassToGuest(t *testing.T) {
 	_, guest := execute(t, "run", "ls", "-?", "-h", "--version")
@@ -99,7 +136,7 @@ func TestRunFlags(t *testing.T) {
 		{"duplicate ulimit resource", []string{"--ulimit", "nofile=1", "--ulimit", "nofile=2"}, nil},
 		{"soft limit above hard", []string{"--ulimit", "nofile=2:1"}, nil},
 		{"unknown pid mode", []string{"--pid", "private"}, nil},
-		{"single-valued flag twice", []string{"--log-level", "info", "--log-level", "debug"}, nil},
+		{"single-valued flag twice", []string{"--unknown-syscall", "enosys", "--unknown-syscall", "enosys"}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
