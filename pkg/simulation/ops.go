@@ -95,6 +95,21 @@ func (s *Simulation) RemoveProcess(hostPID int, proc *Process, rusage syscall.Ru
 	}
 }
 
+// Unshare mirrors an unshare(2) the kernel carried out: p stops sharing the state flags name, which are the clone(2) ones.
+func (s *Simulation) Unshare(p *Process, flags uint64) {
+	if flags&cloneFiles != 0 {
+		s.UnshareFDs(p)
+	}
+}
+
+// UnshareFDs gives p a descriptor table of its own if it shares one.
+func (s *Simulation) UnshareFDs(p *Process) {
+	if p.fds.refCount > 1 {
+		p.fds.refCount--
+		p.fds = p.fds.clone()
+	}
+}
+
 // RemoveThread releases the virtual TID of an exited CLONE_THREAD sibling.
 func (s *Simulation) RemoveThread(thread *Process) {
 	thread.pidNS.unregister(thread.virtualTID)

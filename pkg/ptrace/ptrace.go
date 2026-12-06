@@ -709,6 +709,13 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 		dirty = true
 	}
 
+	if flags := thread.PendingUnshare; flags != 0 {
+		thread.PendingUnshare = 0
+		if regs.Rax == 0 {
+			s.sim.Unshare(proc, flags)
+		}
+	}
+
 	// rewrite fork/clone RAX from host child ID to virtual child ID
 	if vidAny, ok := s.pendingForkVirtualPID.LoadAndDelete(hostPID); ok && int64(regs.Rax) > 0 {
 		regs.Rax = uint64(vidAny.(simulation.VirtualPID))
@@ -851,6 +858,12 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *syscall.P
 
 	case unix.SYS_CLONE:
 		s.handleClone(ctx, regs)
+
+	case unix.SYS_UNSHARE:
+		s.handleUnshare(ctx, regs)
+
+	case unix.SYS_SETNS:
+		s.handleSetns(ctx, regs)
 
 	case unix.SYS_CLONE3:
 		s.redirectHarmless(regs)

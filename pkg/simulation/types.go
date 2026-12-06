@@ -244,6 +244,9 @@ type TracedThread struct {
 	// PendingRecv lists the guest msghdr addresses of a receive in flight, whose credential messages are translated at the exit stop.
 	PendingRecv []uintptr
 
+	// PendingUnshare holds the flags of an unshare in flight, to be mirrored if the kernel carries it out (zero otherwise).
+	PendingUnshare uint64
+
 	// ChildTID, when set, is the CLONE_CHILD_SETTID word to overwrite with the virtual TID at this new task's first stop.
 	ChildTID uintptr
 
