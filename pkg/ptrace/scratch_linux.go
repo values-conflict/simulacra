@@ -129,7 +129,7 @@ func (s *supervisor) scratchCalls(hostPID int, proc *simulation.Process) []injec
 		slog.Error("cannot set up scratch memory; syscalls that need a substitution will fail", "pid", proc.VirtualPID(), "step", step, "err", err)
 	}
 	return []injectedCall{{
-		prepare: func(regs *syscall.PtraceRegs) (uintptr, [6]uint64, bool) {
+		prepare: func(regs *ptraceRegs) (uintptr, [6]uint64, bool) {
 			addr, undo, err := s.stackString(hostPID, regs, "scratch")
 			if err != nil {
 				failed("memfd name", err)
@@ -155,7 +155,7 @@ func (s *supervisor) scratchCalls(hostPID int, proc *simulation.Process) []injec
 			arena = a
 		},
 	}, {
-		prepare: func(*syscall.PtraceRegs) (uintptr, [6]uint64, bool) {
+		prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) {
 			if arena == nil {
 				return 0, [6]uint64{}, false
 			}
@@ -171,7 +171,7 @@ func (s *supervisor) scratchCalls(hostPID int, proc *simulation.Process) []injec
 			s.attachArena(hostPID, arena)
 		},
 	}, {
-		prepare: func(*syscall.PtraceRegs) (uintptr, [6]uint64, bool) {
+		prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) {
 			return unix.SYS_CLOSE, [6]uint64{uint64(fd)}, fd >= 0
 		},
 		finish: func(int64) {},
@@ -208,7 +208,7 @@ func (s *supervisor) detachArena(hostPID int) {
 }
 
 // scratch takes n bytes of scratch memory of the kind for the syscall at this entry stop, until its exit stop.  When it cannot, the syscall is failed, never passed through with what the guest wrote, and ok is false.
-func (s *supervisor) scratch(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, kind, n int) (view []byte, guest uintptr, ok bool) {
+func (s *supervisor) scratch(ctx *simulation.SyscallCtx, regs *ptraceRegs, kind, n int) (view []byte, guest uintptr, ok bool) {
 	err := error(syscall.ENOMEM)
 	if v, found := s.arenas.Load(ctx.HostPID); found {
 		var release func()
@@ -227,7 +227,7 @@ func (s *supervisor) scratch(ctx *simulation.SyscallCtx, regs *syscall.PtraceReg
 }
 
 // redirectPath points argument i of the current syscall at hostPath for the duration of the syscall, reporting false after failing the syscall when that cannot be done.
-func (s *supervisor) redirectPath(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, i int, hostPath string) bool {
+func (s *supervisor) redirectPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, i int, hostPath string) bool {
 	if len(hostPath) >= pathMax {
 		s.intercept(ctx.Thread, regs, negErrno(syscall.ENAMETOOLONG))
 		return false
@@ -263,7 +263,7 @@ func releaseScratch(thread *simulation.TracedThread) {
 }
 
 // guardScratch refuses the syscalls that would put other memory where the task's scratch mapping is, reporting whether it did.
-func (s *supervisor) guardScratch(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) bool {
+func (s *supervisor) guardScratch(ctx *simulation.SyscallCtx, regs *ptraceRegs) bool {
 	v, ok := s.arenas.Load(ctx.HostPID)
 	if !ok {
 		return false

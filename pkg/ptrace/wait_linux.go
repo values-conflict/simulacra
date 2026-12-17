@@ -21,7 +21,7 @@ const noSuchPID = math.MaxInt32
 const siginfoPIDOffset = 16
 
 // handleWait translates the PID or process group argument of wait4 and waitid and arms the exit-stop translation.  A group is named by its leader's virtual PID, as getpgid reports it, and a group that no supervised leader names is waited for as one that does not exist.
-func (s *supervisor) handleWait(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleWait(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	// ISOLATION: native wait4/waitid on the guest's behalf.
 	// Checked against: the isolation invariant -- no resource shared outside the supervised process tree is modified.
 	// Safe because: the kernel only lets a process wait for its own children, all of them supervised, and single PIDs are translated in both directions.
@@ -68,29 +68,29 @@ func waitTarget(ns *simulation.PIDNamespace, vpid simulation.VirtualPID) uint64 
 }
 
 // finishWait makes any child PID the kernel reported virtual.
-func (s *supervisor) finishWait(hostPID int, ns *simulation.PIDNamespace, wait *simulation.PendingWait, regs *syscall.PtraceRegs) {
+func (s *supervisor) finishWait(hostPID int, ns *simulation.PIDNamespace, wait *simulation.PendingWait, regs *ptraceRegs) {
 	switch wait.Nr {
 	case unix.SYS_WAIT4:
-		child := int(int64(regs.Rax))
+		child := int(int64(regs.result()))
 		if child <= 0 {
 			return // error, restart, or WNOHANG with nothing to report
 		}
 		vpid, ok := ns.WaitableVirtualPID(child)
 		if !ok {
 			slog.Error("wait4 reported an unknown child", "hostPID", child)
-			regs.Rax = negErrno(syscall.ECHILD)
+			regs.setResult(negErrno(syscall.ECHILD))
 			return
 		}
-		regs.Rax = uint64(vpid)
+		regs.setResult(uint64(vpid))
 		forgetIfReaped(ns, child)
 
 	case unix.SYS_WAITID:
-		if regs.Rax != 0 || wait.InfoAddr == 0 {
+		if regs.result() != 0 || wait.InfoAddr == 0 {
 			return
 		}
 		var buf [4]byte
 		if err := s.readMem(hostPID, wait.InfoAddr+siginfoPIDOffset, buf[:]); err != nil {
-			regs.Rax = negErrno(syscall.EFAULT)
+			regs.setResult(negErrno(syscall.EFAULT))
 			return
 		}
 		child := int(int32(binary.LittleEndian.Uint32(buf[:])))
@@ -103,7 +103,7 @@ func (s *supervisor) finishWait(hostPID int, ns *simulation.PIDNamespace, wait *
 		}
 		binary.LittleEndian.PutUint32(buf[:], uint32(vpid)) // zero when unknown: never leak the host PID
 		if err := s.writeMem(hostPID, wait.InfoAddr+siginfoPIDOffset, buf[:]); err != nil {
-			regs.Rax = negErrno(syscall.EFAULT)
+			regs.setResult(negErrno(syscall.EFAULT))
 			return
 		}
 		if ok {

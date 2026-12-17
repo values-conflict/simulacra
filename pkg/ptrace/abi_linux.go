@@ -8,7 +8,6 @@ import (
 	"errors"
 	"log/slog"
 	"syscall"
-	"unsafe"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"golang.org/x/sys/unix"
@@ -32,25 +31,14 @@ func isSupervisedABI(arch uint32, nr uintptr) bool {
 	return arch == unix.AUDIT_ARCH_X86_64 && nr&x32SyscallBit == 0
 }
 
-// ptraceEntry returns the registers of a task at a syscall-entry stop, and which ABI the syscall came through.
-func (s *supervisor) ptraceEntry(pid int) (*syscall.PtraceRegs, syscallInfo, error) {
-	regs, info := new(syscall.PtraceRegs), new(syscallInfo)
-	err := s.sendPtraceReq(ptraceReq{
-		op: unix.PTRACE_GETREGS, pid: pid, dataPtr: unsafe.Pointer(regs),
-		then:     &ptraceReq{op: unix.PTRACE_GET_SYSCALL_INFO, pid: pid, addr: unsafe.Sizeof(*info), dataPtr: unsafe.Pointer(info)},
-		resultCh: make(chan error, 1),
-	})
-	return regs, *info, err
-}
-
 // refuseForeignABI fails the syscall at this entry stop if it did not come through the supervised ABI, reporting whether it did so.
-func (s *supervisor) refuseForeignABI(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, regs *syscall.PtraceRegs, arch uint32) bool {
-	if isSupervisedABI(arch, syscallNumber(regs.Orig_rax)) {
+func (s *supervisor) refuseForeignABI(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, regs *ptraceRegs, arch uint32) bool {
+	if isSupervisedABI(arch, syscallNumber(regs.nr())) {
 		return false
 	}
-	slog.Debug("refused a syscall from an unsupported ABI", "pid", proc.VirtualPID(), "arch", arch, "nr", syscallNumber(regs.Orig_rax))
+	slog.Debug("refused a syscall from an unsupported ABI", "pid", proc.VirtualPID(), "arch", arch, "nr", syscallNumber(regs.nr()))
 	// no table has a call -1, so nothing runs: a replacement number would mean something else in another table
-	regs.Orig_rax = ^uint64(0)
+	regs.setNr(^uint64(0))
 	if err := s.ptraceSetRegs(hostPID, regs); err != nil && !errors.Is(err, syscall.ESRCH) {
 		slog.Error("PTRACE_SETREGS refusing a syscall", "pid", hostPID, "err", err)
 	}

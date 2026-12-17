@@ -45,7 +45,7 @@ func unixAddress(path string) []byte {
 }
 
 // hostAddress reads the n-byte socket address at addr and returns what the kernel is to be given in its place.  binding is bind(2), which creates what it names.
-func (s *supervisor) hostAddress(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, addr uintptr, n int, binding bool) ([]byte, bool) {
+func (s *supervisor) hostAddress(ctx *simulation.SyscallCtx, regs *ptraceRegs, addr uintptr, n int, binding bool) ([]byte, bool) {
 	fail := func(errno syscall.Errno) ([]byte, bool) {
 		s.intercept(ctx.Thread, regs, negErrno(errno))
 		return nil, false
@@ -87,7 +87,7 @@ func (s *supervisor) hostAddress(ctx *simulation.SyscallCtx, regs *syscall.Ptrac
 }
 
 // handleAddress serves the calls that take a socket address in argument i and its length in the next: connect(2), bind(2), and sendto(2).
-func (s *supervisor) handleAddress(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, i int, binding bool) {
+func (s *supervisor) handleAddress(ctx *simulation.SyscallCtx, regs *ptraceRegs, i int, binding bool) {
 	addr, n := ctx.Args[i], int(int32(ctx.Args[i+1]))
 	switch {
 	case addr == 0:
@@ -110,7 +110,7 @@ func (s *supervisor) handleAddress(ctx *simulation.SyscallCtx, regs *syscall.Ptr
 }
 
 // handleSendHeader serves the destination in the message header of sendmsg(2) and sendmmsg(2), by handing the kernel a copy of the header.  The kernel writes each length sent back into a sendmmsg vector, which scratch memory cannot take, so only the first message is sent, as a sendmsg: callers must expect fewer messages sent than asked.
-func (s *supervisor) handleSendHeader(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleSendHeader(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	many := ctx.Nr == unix.SYS_SENDMMSG
 	if many && uint32(ctx.Args[2]) == 0 {
 		return // reads nothing
@@ -155,13 +155,13 @@ func (s *supervisor) handleSendHeader(ctx *simulation.SyscallCtx, regs *syscall.
 }
 
 // finishSentOne reports the sendmsg that stood in for a sendmmsg as sendmmsg would: the length in the first entry of the vector at addr, and one message sent.
-func (s *supervisor) finishSentOne(hostPID int, addr uintptr, regs *syscall.PtraceRegs) {
-	sent := int64(regs.Rax)
+func (s *supervisor) finishSentOne(hostPID int, addr uintptr, regs *ptraceRegs) {
+	sent := int64(regs.result())
 	if sent < 0 {
 		return // including to be restarted
 	}
-	regs.Rax = 1
+	regs.setResult(1)
 	if err := s.writeMem(hostPID, addr+mmsghdrLen, binary.LittleEndian.AppendUint32(nil, uint32(sent))); err != nil {
-		regs.Rax = negErrno(syscall.EFAULT)
+		regs.setResult(negErrno(syscall.EFAULT))
 	}
 }

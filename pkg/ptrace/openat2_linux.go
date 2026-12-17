@@ -82,7 +82,7 @@ func scopedPath(base, name string, resolve uint64) (string, *vfs.Limits, syscall
 }
 
 // handleOpenat2 serves openat2(2).
-func (s *supervisor) handleOpenat2(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleOpenat2(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	fail := func(errno syscall.Errno) { s.intercept(ctx.Thread, regs, negErrno(errno)) }
 	flags, mode, resolve, errno := openHow(ctx.ReadMem, ctx.Args[2], uint64(ctx.Args[3]))
 	if errno != 0 {

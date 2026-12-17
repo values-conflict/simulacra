@@ -16,7 +16,7 @@ import (
 const ngroupsMax = 65536 // the kernel's NGROUPS_MAX
 
 // handleSetID serves setuid, setgid, and their re, res and fs forms.
-func (s *supervisor) handleSetID(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleSetID(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	c := ctx.Process.Creds()
 	a, b, d := uint32(ctx.Args[0]), uint32(ctx.Args[1]), uint32(ctx.Args[2])
 	var kept bool
@@ -50,7 +50,7 @@ func (s *supervisor) handleSetID(ctx *simulation.SyscallCtx, regs *syscall.Ptrac
 }
 
 // handleSetgroups serves setgroups(size, list).
-func (s *supervisor) handleSetgroups(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleSetgroups(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	c := ctx.Process.Creds()
 	size := uint32(ctx.Args[0])
 	switch {

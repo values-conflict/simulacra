@@ -6,27 +6,26 @@ package ptrace
 
 import (
 	"log/slog"
-	"syscall"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
 )
 
-// argReg returns the register holding syscall argument i (0-5) in the amd64 ABI.
-func argReg(regs *syscall.PtraceRegs, i int) *uint64 {
-	return [...]*uint64{&regs.Rdi, &regs.Rsi, &regs.Rdx, &regs.R10, &regs.R8, &regs.R9}[i]
+// argReg returns the register holding syscall argument i (0-5).
+func argReg(regs *ptraceRegs, i int) *uint64 {
+	return regs.arg(i)
 }
 
 // setArg replaces syscall argument i for the duration of the syscall.
-func setArg(thread *simulation.TracedThread, regs *syscall.PtraceRegs, i int, v uint64) {
+func setArg(thread *simulation.TracedThread, regs *ptraceRegs, i int, v uint64) {
 	reg := argReg(regs, i)
 	thread.SavedArgs = append(thread.SavedArgs, simulation.SavedArg{Index: i, Value: *reg})
 	*reg = v
 }
 
 // setNumber has the kernel run syscall nr in place of the guest's, which setArg may then give other arguments.
-func setNumber(thread *simulation.TracedThread, regs *syscall.PtraceRegs, nr uint64) {
-	thread.SavedNr = regs.Orig_rax
-	regs.Orig_rax = nr
+func setNumber(thread *simulation.TracedThread, regs *ptraceRegs, nr uint64) {
+	thread.SavedNr = regs.nr()
+	regs.setNr(nr)
 }
 
 // rewriteMem replaces len(data) bytes of guest memory at addr for the duration of the syscall.
@@ -43,7 +42,7 @@ func rewriteMem(ctx *simulation.SyscallCtx, addr uintptr, data []byte) error {
 }
 
 // restoreRewrites undoes every temporary rewrite, reporting whether regs changed.
-func (s *supervisor) restoreRewrites(hostPID int, thread *simulation.TracedThread, regs *syscall.PtraceRegs) bool {
+func (s *supervisor) restoreRewrites(hostPID int, thread *simulation.TracedThread, regs *ptraceRegs) bool {
 	for _, m := range thread.SavedMem {
 		if err := s.writeMem(hostPID, m.Addr, m.Data); err != nil {
 			slog.Debug("restore guest memory", "pid", hostPID, "err", err)
@@ -58,7 +57,8 @@ func (s *supervisor) restoreRewrites(hostPID int, thread *simulation.TracedThrea
 	}
 	thread.SavedArgs = nil
 	if thread.SavedNr != 0 {
-		regs.Orig_rax, thread.SavedNr = thread.SavedNr, 0
+		regs.setNr(thread.SavedNr)
+		thread.SavedNr = 0
 		changed = true
 	}
 	return changed

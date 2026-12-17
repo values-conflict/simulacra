@@ -85,7 +85,7 @@ func realID(claimed uint32, supervisors int, own ...uint32) uint32 {
 }
 
 // handleSend makes outgoing credential messages real for the duration of the syscall, reporting false after failing it when they cannot be.
-func (s *supervisor) handleSend(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) bool {
+func (s *supervisor) handleSend(ctx *simulation.SyscallCtx, regs *ptraceRegs) bool {
 	c := ctx.Process.Creds()
 	for _, addr := range messageHeaders(ctx) {
 		control, controlAddr, ok := readControl(ctx.ReadMem, addr)
@@ -120,9 +120,9 @@ func (s *supervisor) handleRecv(ctx *simulation.SyscallCtx) {
 }
 
 // finishRecv makes received credential messages virtual: the sender's PID, and its real IDs in place of the supervisor's.
-func (s *supervisor) finishRecv(hostPID int, receiver *simulation.Process, addrs []uintptr, regs *syscall.PtraceRegs) {
+func (s *supervisor) finishRecv(hostPID int, receiver *simulation.Process, addrs []uintptr, regs *ptraceRegs) {
 	ns := s.sim.RootPIDNS
-	received := int64(regs.Rax)
+	received := int64(regs.result())
 	if received < 0 {
 		return
 	}
@@ -150,7 +150,7 @@ func (s *supervisor) finishRecv(hostPID int, receiver *simulation.Process, addrs
 			}
 			ucred := binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint32(nil, uint32(vpid)), uid), gid)
 			if err := s.writeMem(hostPID, controlAddr+uintptr(off), ucred); err != nil {
-				regs.Rax = negErrno(syscall.EFAULT)
+				regs.setResult(negErrno(syscall.EFAULT))
 				return
 			}
 		}

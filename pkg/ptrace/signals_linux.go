@@ -27,7 +27,7 @@ const (
 )
 
 // handleKill delivers kill(2).  A single target passes through with its PID translated, so the kernel applies its own permission checks, zombie rules, and synchronous self-delivery.  Group and broadcast targets are expanded by the supervisor, because the host's groups reach outside the simulation.
-func (s *supervisor) handleKill(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleKill(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	switch pid := int32(ctx.Args[0]); {
 	case pid > 0:
 		s.translatePIDs(ctx, regs, firstArg)

@@ -159,8 +159,8 @@ func writeMemProcfs(pid int, addr uintptr, buf []byte) error {
 }
 
 // zeroAuxvSysinfoEhdr walks the guest stack to zero AT_SYSINFO_EHDR (33), disabling the vDSO so glibc/musl fall back to the syscall path for clock_gettime -- which the supervisor can then intercept for time virtualization
-func (s *supervisor) zeroAuxvSysinfoEhdr(pid int, regs *syscall.PtraceRegs) {
-	rsp := regs.Rsp
+func (s *supervisor) zeroAuxvSysinfoEhdr(pid int, regs *ptraceRegs) {
+	rsp := regs.sp()
 
 	var argcBuf [8]byte
 	if err := s.readMem(pid, uintptr(rsp), argcBuf[:]); err != nil {

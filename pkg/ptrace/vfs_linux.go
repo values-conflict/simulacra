@@ -50,7 +50,7 @@ func readPath(read func(uintptr, []byte) error, addr uintptr) (string, syscall.E
 }
 
 // guestPath reads the path argument at addr, failing the syscall (and returning false) when that cannot be done.
-func (s *supervisor) guestPath(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, addr uintptr) (string, bool) {
+func (s *supervisor) guestPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, addr uintptr) (string, bool) {
 	name, errno := readPath(ctx.ReadMem, addr)
 	if errno != 0 {
 		s.intercept(ctx.Thread, regs, negErrno(errno))
@@ -84,7 +84,7 @@ func statxBytes(x *unix.Statx_t) []byte {
 }
 
 // serveStat intercepts a stat-family syscall: the synthesized stat bytes are written to guestAddr and RAX is 0.
-func (s *supervisor) serveStat(thread *simulation.TracedThread, regs *syscall.PtraceRegs, guestAddr uintptr, data []byte) {
+func (s *supervisor) serveStat(thread *simulation.TracedThread, regs *ptraceRegs, guestAddr uintptr, data []byte) {
 	s.redirectHarmless(regs)
 	thread.StageWrite(guestAddr, data)
 	thread.HasPendingRaxRewrite = true
@@ -92,7 +92,7 @@ func (s *supervisor) serveStat(thread *simulation.TracedThread, regs *syscall.Pt
 }
 
 // serveResolvedStat intercepts with the synthesized stat for r, as struct stat or struct statx (EIO on synthesis failure).
-func (s *supervisor) serveResolvedStat(thread *simulation.TracedThread, regs *syscall.PtraceRegs, r *vfs.Resolved, guestAddr uintptr, statx bool) {
+func (s *supervisor) serveResolvedStat(thread *simulation.TracedThread, regs *ptraceRegs, r *vfs.Resolved, guestAddr uintptr, statx bool) {
 	var data []byte
 	var err error
 	if statx {
@@ -116,7 +116,7 @@ func (s *supervisor) serveResolvedStat(thread *simulation.TracedThread, regs *sy
 // ---- ID queries (fakeroot) --------------------------------------------------
 
 // handleGetID answers getuid/geteuid/getgid/getegid from virtual credentials.
-func (s *supervisor) handleGetID(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleGetID(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	c := ctx.Process.Creds()
 	switch ctx.Nr {
 	case unix.SYS_GETUID:
@@ -131,7 +131,7 @@ func (s *supervisor) handleGetID(ctx *simulation.SyscallCtx, regs *syscall.Ptrac
 }
 
 // handleGetres answers getresuid/getresgid: three 4-byte little-endian writes to the caller's pointers.
-func (s *supervisor) handleGetres(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleGetres(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	c := ctx.Process.Creds()
 	var ids [3]uint32
 	if ctx.Nr == unix.SYS_GETRESUID {
@@ -150,7 +150,7 @@ func (s *supervisor) handleGetres(ctx *simulation.SyscallCtx, regs *syscall.Ptra
 }
 
 // handleGetgroups answers getgroups(size, list) from virtual supplementary groups: size 0 returns the count; size below the count writes size entries and returns EINVAL (kernel semantics).
-func (s *supervisor) handleGetgroups(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleGetgroups(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	groups := ctx.Process.Creds().Groups()
 	size := int(ctx.Args[0])
 	if size == 0 {
@@ -186,17 +186,17 @@ func binaryLE32(b []byte, v uint32) {
 // ---- stat family -------------------------------------------------------------
 
 // handleNewfstatat synthesizes newfstatat(dirfd, path, buf, flags): VFS resolve + Residual-overlaid stat written to buf.
-func (s *supervisor) handleNewfstatat(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleNewfstatat(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	s.serveStatAt(ctx, regs, ctx.Args[0], 1, ctx.Args[3], ctx.Args[2], false)
 }
 
 // handleStatx synthesizes statx(dirfd, path, flags, mask, buf) -- the same overlay as newfstatat, serialized as struct statx.
-func (s *supervisor) handleStatx(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleStatx(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	s.serveStatAt(ctx, regs, ctx.Args[0], 1, ctx.Args[2], ctx.Args[4], true)
 }
 
 // handleStatLegacy synthesizes the legacy stat(2)/lstat(2) syscalls (single path pointer argument).
-func (s *supervisor) handleStatLegacy(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleStatLegacy(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	var flags uintptr
 	if ctx.Nr == unix.SYS_LSTAT {
 		flags = unix.AT_SYMLINK_NOFOLLOW
@@ -205,7 +205,7 @@ func (s *supervisor) handleStatLegacy(ctx *simulation.SyscallCtx, regs *syscall.
 }
 
 // serveStatAt answers a stat of the file the path argument names, in the layout of struct stat or struct statx.
-func (s *supervisor) serveStatAt(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, dirfd uintptr, pathArg int, flags, buf uintptr, statx bool) {
+func (s *supervisor) serveStatAt(ctx *simulation.SyscallCtx, regs *ptraceRegs, dirfd uintptr, pathArg int, flags, buf uintptr, statx bool) {
 	vpath, byFD, ok := s.virtualPath(ctx, regs, dirfd, ctx.Args[pathArg], flags&unix.AT_EMPTY_PATH != 0)
 	if !ok {
 		return
@@ -224,7 +224,7 @@ func (s *supervisor) serveStatAt(ctx *simulation.SyscallCtx, regs *syscall.Ptrac
 }
 
 // handleFstat re-resolves the fd's recorded VFS path so the guest sees virtual metadata (uid/gid/mode/ino) rather than the host file's.  Fds without a VFS path (inherited 0/1/2) pass through: their host metadata is what the guest expects.
-func (s *supervisor) handleFstat(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleFstat(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	e, ok := ctx.Process.GetFD(simulation.VirtualFD(int32(ctx.Args[0])))
 	if !ok || e.VFSPath == "" {
 		return
@@ -237,7 +237,7 @@ func (s *supervisor) handleFstat(ctx *simulation.SyscallCtx, regs *syscall.Ptrac
 // ---- readlink ----------------------------------------------------------------
 
 // handleReadlink serves readlink(2)/readlinkat(2): the resolved symlink's target, truncated to bufsiz without a NUL (kernel semantics) or NUL-terminated when it fits.
-func (s *supervisor) handleReadlink(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleReadlink(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	dirfd, pathArg := atFDCWD, 0
 	if ctx.Nr == unix.SYS_READLINKAT {
 		dirfd, pathArg = ctx.Args[0], 1
@@ -272,24 +272,24 @@ func (s *supervisor) handleReadlink(ctx *simulation.SyscallCtx, regs *syscall.Pt
 // ---- openat (path substitution) -----------------------------------------------
 
 // handleOpenat implements the openat protocol: the guest path is resolved through the VFS, the path argument is pointed at the host path in scratch memory, and the syscall passes through to the kernel (which opens the real file).  At the exit stop the guest's argument is put back and, on success, the fd is recorded in the process fd table with its VFS path and (for merged/synthetic directories) its listing cursor.
-func (s *supervisor) handleOpenat(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleOpenat(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	s.serveOpen(ctx, regs, ctx.Args[0], 1, int32(ctx.Args[2]))
 }
 
 // handleOpen serves open(2) -- glibc's opendir() is built on open(), not openat, so the plain form must go through the same VFS path (dirfd is AT_FDCWD).
-func (s *supervisor) handleOpen(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleOpen(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	s.serveOpen(ctx, regs, atFDCWD, 0, int32(ctx.Args[1]))
 }
 
 // serveOpen is the open(2) family's read side, for the path argument pathArg anchored at dirfd.
-func (s *supervisor) serveOpen(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, dirfd uintptr, pathArg int, flags int32) {
+func (s *supervisor) serveOpen(ctx *simulation.SyscallCtx, regs *ptraceRegs, dirfd uintptr, pathArg int, flags int32) {
 	if vpath, _, ok := s.virtualPath(ctx, regs, dirfd, ctx.Args[pathArg], false); ok {
 		s.openPath(ctx, regs, vpath, pathArg, flags, nil)
 	}
 }
 
 // openPath resolves the anchored path vpath, within limits, refuses what would change the filesystem (phase 2), and otherwise substitutes what the kernel is to open for argument pathArg, allocating a getdents64 cursor for merged and synthetic directories.  It reports false after failing the syscall.
-func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, vpath string, pathArg int, flags int32, limits *vfs.Limits) bool {
+func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string, pathArg int, flags int32, limits *vfs.Limits) bool {
 	fail := func(errno syscall.Errno) bool {
 		s.intercept(ctx.Thread, regs, negErrno(errno))
 		return false
@@ -374,7 +374,7 @@ func (s *supervisor) openTarget(thread *simulation.TracedThread, r *vfs.Resolved
 // ---- getdents (merged/synthetic listings) -------------------------------------
 
 // handleGetdents serves getdents64(2)/getdents(2) for fds carrying a listing cursor (merged or synthetic directories); cursor-less fds (pure passthrough directories) fall through to the kernel's native OFD cursor.
-func (s *supervisor) handleGetdents(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleGetdents(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	e, ok := ctx.Process.GetFD(simulation.VirtualFD(int32(ctx.Args[0])))
 	if !ok || e.DirCursorKey == 0 {
 		return
@@ -405,7 +405,7 @@ func (s *supervisor) handleGetdents(ctx *simulation.SyscallCtx, regs *syscall.Pt
 }
 
 // handleLseek repositions a supervisor-served directory listing (rewinddir, seekdir, telldir).  Other descriptors are the kernel's.
-func (s *supervisor) handleLseek(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleLseek(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	e, ok := ctx.Process.GetFD(simulation.VirtualFD(int32(ctx.Args[0])))
 	if !ok || e.DirCursorKey == 0 {
 		return
@@ -445,7 +445,7 @@ func (s *supervisor) dotEntries(proc *simulation.Process, r *vfs.Resolved) []vfs
 // ---- working directory (phase 2) ----------------------------------------------
 
 // handleChdir virtualizes chdir(2) and fchdir(2): the target is resolved through the VFS and, on success, the process's virtual CWD is set.  The syscall is NOT passed to the host: every path syscall is anchored in the guest's view, so the host's own cwd is irrelevant.
-func (s *supervisor) handleChdir(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleChdir(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	var vpath string
 	if ctx.Nr == unix.SYS_FCHDIR {
 		base, errno := dirfdBase(ctx.Process, ctx.Args[0])
@@ -477,7 +477,7 @@ func (s *supervisor) handleChdir(ctx *simulation.SyscallCtx, regs *syscall.Ptrac
 }
 
 // handleGetcwd serves getcwd(2) from the tracked virtual CWD: it writes the path plus NUL into the buffer and returns the byte count, or ERANGE if the buffer is too small.
-func (s *supervisor) handleGetcwd(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleGetcwd(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	cwd := ctx.Process.CWD()
 	size := int(ctx.Args[1])
 	if len(cwd)+1 > size {

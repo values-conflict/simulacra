@@ -22,11 +22,11 @@ import (
 )
 
 // cloneArgs returns the clone(2) arguments of the fork-family syscall the registers describe; fork and vfork take none.
-func cloneArgs(regs *syscall.PtraceRegs) (flags uint64, parentTID, childTID uintptr) {
-	if regs.Orig_rax != unix.SYS_CLONE {
+func cloneArgs(regs *ptraceRegs) (flags uint64, parentTID, childTID uintptr) {
+	if regs.nr() != unix.SYS_CLONE {
 		return 0, 0, 0
 	}
-	return regs.Rdi, uintptr(regs.Rdx), uintptr(regs.R10)
+	return *regs.arg(0), uintptr(*regs.arg(2)), uintptr(*regs.arg(3))
 }
 
 func tidBytes(tid simulation.VirtualPID) []byte {

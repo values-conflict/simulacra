@@ -7,7 +7,6 @@ package ptrace
 import (
 	"fmt"
 	"os"
-	"syscall"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"golang.org/x/sys/unix"
@@ -41,7 +40,7 @@ func (s *supervisor) handleDup(ctx *simulation.SyscallCtx) {
 }
 
 // handleFcntl serves the fcntl commands that name a task, and tracks those that duplicate a descriptor.
-func (s *supervisor) handleFcntl(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleFcntl(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	if s.handleFcntlPIDs(ctx, regs) {
 		return
 	}

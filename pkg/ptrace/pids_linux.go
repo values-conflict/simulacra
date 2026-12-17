@@ -25,7 +25,7 @@ var (
 )
 
 // handlePriority serves getpriority, setpriority, ioprio_get, and ioprio_set.  A single process is translated; group and user selectors are refused, because the host's groups and users reach processes outside the simulation.  Phases 4 (users) and 6 (groups) replace the refusal with selection over supervised processes.
-func (s *supervisor) handlePriority(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, which selectors) {
+func (s *supervisor) handlePriority(ctx *simulation.SyscallCtx, regs *ptraceRegs, which selectors) {
 	switch uintptr(uint32(ctx.Args[0])) {
 	case which.process:
 		s.translatePIDs(ctx, regs, secondArg)
@@ -76,7 +76,7 @@ var pidSyscalls = map[uintptr]pidArguments{
 }
 
 // translatePIDs rewrites the task ID arguments of the current syscall, failing it ESRCH when one names no task in the simulation.  Zero ("the caller") and negative values are left for the kernel.
-func (s *supervisor) translatePIDs(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, which pidArguments) {
+func (s *supervisor) translatePIDs(ctx *simulation.SyscallCtx, regs *ptraceRegs, which pidArguments) {
 	if which.applies != nil && !which.applies(ctx.Args) {
 		return
 	}

@@ -16,7 +16,7 @@ func dispatchOne(t *testing.T, nr uintptr, args [6]uintptr) (answered bool, errn
 	sim, proc := newTestProc(t, 1234)
 	thread := proc.Thread()
 	s := &supervisor{sim: sim}
-	var regs syscall.PtraceRegs
+	var regs ptraceRegs
 	s.dispatchSyscall(&simulation.SyscallCtx{Sim: sim, Process: proc, Thread: thread, Nr: nr, Args: args}, &regs)
 	if !thread.HasPendingRaxRewrite {
 		return false, 0

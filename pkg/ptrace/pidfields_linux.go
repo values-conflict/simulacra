@@ -28,7 +28,7 @@ const (
 )
 
 // substituteField makes the virtual task ID at addr in guest memory real for the duration of the syscall.  A structure that cannot be read is left for the kernel to report.
-func (s *supervisor) substituteField(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, addr uintptr) {
+func (s *supervisor) substituteField(ctx *simulation.SyscallCtx, regs *ptraceRegs, addr uintptr) {
 	var field [4]byte
 	if ctx.ReadMem(addr, field[:]) != nil {
 		return
@@ -48,12 +48,12 @@ func (s *supervisor) substituteField(ctx *simulation.SyscallCtx, regs *syscall.P
 }
 
 // handleCapability translates the PID in the header of capget(2) and capset(2).
-func (s *supervisor) handleCapability(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleCapability(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	s.substituteField(ctx, regs, ctx.Args[0]+capHeaderPID)
 }
 
 // handleFcntlPIDs serves the fcntl commands that name or report a task, returning false for every other command.  Process group owners are refused until phase 6 virtualizes groups: the host's reach processes outside the simulation.
-func (s *supervisor) handleFcntlPIDs(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) bool {
+func (s *supervisor) handleFcntlPIDs(ctx *simulation.SyscallCtx, regs *ptraceRegs) bool {
 	arg := ctx.Args[2]
 	switch uint32(ctx.Args[1]) {
 	case unix.F_SETOWN:
@@ -86,8 +86,8 @@ func (s *supervisor) handleFcntlPIDs(ctx *simulation.SyscallCtx, regs *syscall.P
 }
 
 // finishPID makes virtual a task ID the kernel has just reported: in the return value, or at an address in guest memory.  One with no virtual counterpart reads as zero, or for a group or session as the initial process.
-func (s *supervisor) finishPID(hostPID int, ns *simulation.PIDNamespace, pending *simulation.PendingPID, regs *syscall.PtraceRegs) {
-	if int64(regs.Rax) < 0 || ns.Identity() {
+func (s *supervisor) finishPID(hostPID int, ns *simulation.PIDNamespace, pending *simulation.PendingPID, regs *ptraceRegs) {
+	if int64(regs.result()) < 0 || ns.Identity() {
 		return
 	}
 	virtual := func(id int32) int32 {
@@ -101,7 +101,7 @@ func (s *supervisor) finishPID(hostPID int, ns *simulation.PIDNamespace, pending
 		return int32(v)
 	}
 	if pending.Addr == 0 {
-		regs.Rax = uint64(int64(virtual(int32(regs.Rax))))
+		regs.setResult(uint64(int64(virtual(int32(regs.result())))))
 		return
 	}
 	var field [4]byte
@@ -123,7 +123,7 @@ const (
 )
 
 // handleTimerCreate translates the thread ID in the struct sigevent of timer_create(2) for the kernel, which looks it up as a host thread: without it, the C library's SIGEV_THREAD (its helper thread's ID is a virtual one) and SIGEV_THREAD_ID fail EINVAL.  An ID that names no thread of the caller's is EINVAL, as the kernel reports it.  The guest's structure is put back at the exit stop.
-func (s *supervisor) handleTimerCreate(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleTimerCreate(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	sevp := uintptr(ctx.Args[1])
 	if sevp == 0 {
 		return

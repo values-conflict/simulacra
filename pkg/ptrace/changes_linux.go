@@ -115,7 +115,7 @@ var byPath = map[uintptr]uintptr{
 }
 
 // changeDescriptor serves a syscall that would change the file open as fd: it fails EROFS on a file of the tree, and is otherwise made to act on the pinned file.
-func (s *supervisor) changeDescriptor(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, fd uintptr) {
+func (s *supervisor) changeDescriptor(ctx *simulation.SyscallCtx, regs *ptraceRegs, fd uintptr) {
 	path, errno := s.pinDescriptor(ctx, fd)
 	if errno != 0 {
 		s.intercept(ctx.Thread, regs, negErrno(errno))
@@ -176,7 +176,7 @@ const (
 )
 
 // handleIoctl fails the ioctls that could change a file through a descriptor opened only for reading.  What a filesystem numbers its changes under is refused on any descriptor, from the command alone; any other command a file of the tree does not answer at all.
-func (s *supervisor) handleIoctl(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleIoctl(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	cmd := uint32(ctx.Args[1])
 	kind := byte(cmd >> 8)
 	switch {

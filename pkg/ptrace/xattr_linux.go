@@ -38,7 +38,7 @@ type xattrCall struct {
 }
 
 // xattrArguments decodes the attribute-reading syscall being entered, reporting whether it is one.
-func (s *supervisor) xattrArguments(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) (c xattrCall, served, ok bool) {
+func (s *supervisor) xattrArguments(ctx *simulation.SyscallCtx, regs *ptraceRegs) (c xattrCall, served, ok bool) {
 	a := ctx.Args
 	byPathCall := xattrCall{dirfd: atFDCWD, pathArg: 0, follow: ctx.Nr == unix.SYS_GETXATTR || ctx.Nr == unix.SYS_LISTXATTR}
 	switch ctx.Nr {
@@ -75,7 +75,7 @@ func (s *supervisor) xattrArguments(ctx *simulation.SyscallCtx, regs *syscall.Pt
 }
 
 // handleXattr serves the syscalls that read extended attributes, reporting whether ctx is one.
-func (s *supervisor) handleXattr(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) bool {
+func (s *supervisor) handleXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs) bool {
 	c, served, ok := s.xattrArguments(ctx, regs)
 	if !ok {
 		return served
@@ -115,7 +115,7 @@ func (s *supervisor) handleXattr(ctx *simulation.SyscallCtx, regs *syscall.Ptrac
 	return true
 }
 
-func (s *supervisor) getXattr(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, r *vfs.Resolved, c xattrCall, real func()) {
+func (s *supervisor) getXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *vfs.Resolved, c xattrCall, real func()) {
 	fail := func(errno syscall.Errno) { s.intercept(ctx.Thread, regs, negErrno(errno)) }
 	name, errno := readPath(ctx.ReadMem, c.nameAddr)
 	switch {
@@ -143,7 +143,7 @@ func (s *supervisor) getXattr(ctx *simulation.SyscallCtx, regs *syscall.PtraceRe
 	}
 }
 
-func (s *supervisor) listXattrs(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, r *vfs.Resolved, c xattrCall) {
+func (s *supervisor) listXattrs(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *vfs.Resolved, c xattrCall) {
 	names, err := hostXattrNames(r)
 	var recorded map[string][]byte
 	if r.Record != nil {
@@ -195,7 +195,7 @@ func hostXattrNames(r *vfs.Resolved) ([]string, error) {
 }
 
 // answerXattr returns value as an attribute read does: its length alone when the guest's buffer is empty, ERANGE when it is too small.
-func (s *supervisor) answerXattr(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, c xattrCall, value []byte) {
+func (s *supervisor) answerXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs, c xattrCall, value []byte) {
 	switch {
 	case c.size == 0:
 		s.intercept(ctx.Thread, regs, uint64(len(value)))

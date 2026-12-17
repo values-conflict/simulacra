@@ -13,7 +13,7 @@ import (
 )
 
 // handleUnshare refuses to create namespaces, as handleClone does, and passes the rest to the kernel, noting what the task will stop sharing.
-func (s *supervisor) handleUnshare(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleUnshare(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	switch flags := ctx.Args[0]; {
 	case flags&unix.CLONE_NEWUSER != 0:
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
@@ -25,7 +25,7 @@ func (s *supervisor) handleUnshare(ctx *simulation.SyscallCtx, regs *syscall.Ptr
 }
 
 // handleSetns refuses to join any namespace.
-func (s *supervisor) handleSetns(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleSetns(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	errno := syscall.EPERM
 	if ctx.Args[1]&unix.CLONE_NEWUSER != 0 {
 		errno = syscall.EINVAL

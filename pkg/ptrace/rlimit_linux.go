@@ -60,7 +60,7 @@ func applyRlimit(caller, target *simulation.Process, resource int, rl unix.Rlimi
 	return 0
 }
 
-func (s *supervisor) handleGetrlimit(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleGetrlimit(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	resource := int(int32(ctx.Args[0]))
 	if resource < 0 || resource >= rlimitCount {
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
@@ -70,7 +70,7 @@ func (s *supervisor) handleGetrlimit(ctx *simulation.SyscallCtx, regs *syscall.P
 	ctx.Thread.StageWrite(ctx.Args[1], rlimitBytes(ctx.Process.GetRlimit(resource)))
 }
 
-func (s *supervisor) handleSetrlimit(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleSetrlimit(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	resource := int(int32(ctx.Args[0]))
 	if resource < 0 || resource >= rlimitCount {
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
@@ -84,7 +84,7 @@ func (s *supervisor) handleSetrlimit(ctx *simulation.SyscallCtx, regs *syscall.P
 	s.intercept(ctx.Thread, regs, negErrno(applyRlimit(ctx.Process, ctx.Process, resource, rl)))
 }
 
-func (s *supervisor) handlePrlimit64(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handlePrlimit64(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	vpid := simulation.VirtualPID(int32(ctx.Args[0]))
 	resource := int(int32(ctx.Args[1]))
 	newAddr, oldAddr := ctx.Args[2], ctx.Args[3]

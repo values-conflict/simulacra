@@ -15,27 +15,28 @@ import (
 // injectedCall is one syscall of an injection.
 type injectedCall struct {
 	// prepare returns the syscall to run, or ok=false to skip it.  regs are the displaced syscall's.
-	prepare func(regs *syscall.PtraceRegs) (nr uintptr, args [6]uint64, ok bool)
+	prepare func(regs *ptraceRegs) (nr uintptr, args [6]uint64, ok bool)
 	// finish receives the kernel's return value
 	finish func(result int64)
 }
 
 // injection is the state of a sequence in progress, owned by the task's B_pid goroutine.
 type injection struct {
-	displaced syscall.PtraceRegs // the guest syscall being stood in for
-	pending   []injectedCall     // the head is in flight
-	want      uintptr            // the number of the call in flight
+	displaced ptraceRegs     // the guest syscall being stood in for
+	pending   []injectedCall // the head is in flight
+	want      uintptr        // the number of the call in flight
 }
 
 // loadCall points regs at the next call that wants to run, discarding those that do not, and reports whether there is one.
-func (in *injection) loadCall(regs *syscall.PtraceRegs) bool {
+func (in *injection) loadCall(regs *ptraceRegs) bool {
 	for ; len(in.pending) > 0; in.pending = in.pending[1:] {
 		nr, args, ok := in.pending[0].prepare(&in.displaced)
 		if !ok {
 			continue
 		}
 		in.want = nr
-		regs.Orig_rax, regs.Rax = uint64(nr), uint64(nr)
+		regs.setNr(uint64(nr))
+		regs.setResult(uint64(nr))
 		for i, v := range args {
 			*argReg(regs, i) = v
 		}
@@ -45,7 +46,7 @@ func (in *injection) loadCall(regs *syscall.PtraceRegs) bool {
 }
 
 // startSetup begins the setup of a new image at the entry stop of its first syscall, reporting whether it took the stop over.
-func (s *supervisor) startSetup(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, regs *syscall.PtraceRegs) bool {
+func (s *supervisor) startSetup(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, regs *ptraceRegs) bool {
 	if _, due := s.needsSetup.LoadAndDelete(hostPID); !due {
 		return false
 	}
@@ -91,20 +92,20 @@ func (s *supervisor) injectionExit(hostPID int) bool {
 	}
 	in := v.(*injection)
 	if regs, info, err := s.ptraceEntry(hostPID); err == nil {
-		if info.op != unix.PTRACE_SYSCALL_INFO_EXIT || syscallNumber(regs.Orig_rax) != in.want {
+		if info.op != unix.PTRACE_SYSCALL_INFO_EXIT || syscallNumber(regs.nr()) != in.want {
 			// the result below is meant to be this call's: a stop that is not its exit has the wrong one, and the rewind that follows would send the task to the wrong instruction
-			slog.Error("the stop taken for an injected call's exit is not it", "pid", hostPID, "op", info.op, "want", in.want, "orig_rax", int64(regs.Orig_rax), "rax", int64(regs.Rax), "rip", regs.Rip)
+			slog.Error("the stop taken for an injected call's exit is not it", "pid", hostPID, "op", info.op, "want", in.want, "orig_rax", int64(regs.nr()), "rax", int64(regs.result()), "rip", regs.pc())
 		}
-		in.pending[0].finish(int64(regs.Rax))
+		in.pending[0].finish(int64(regs.result()))
 		in.pending = in.pending[1:]
 
 		next := in.displaced
 		if !in.loadCall(&next) {
 			next = in.displaced
-			next.Rax = next.Orig_rax
+			next.setResult(next.nr())
 			s.injections.Delete(hostPID)
 		}
-		next.Rip -= 2 // the length of the syscall instruction
+		next.setPC(next.pc() - syscallInstructionLen) // the length of the syscall instruction
 		if err := s.ptraceSetRegs(hostPID, &next); err != nil {
 			slog.Error("PTRACE_SETREGS after injection", "pid", hostPID, "err", err)
 		}
@@ -116,8 +117,8 @@ func (s *supervisor) injectionExit(hostPID int) bool {
 }
 
 // stackString puts str, NUL-terminated, in the unused stack of a new image's only task, returning its address and the function that restores what was there.
-func (s *supervisor) stackString(hostPID int, regs *syscall.PtraceRegs, str string) (addr uintptr, restore func() error, err error) {
-	addr = uintptr(regs.Rsp) - 512
+func (s *supervisor) stackString(hostPID int, regs *ptraceRegs, str string) (addr uintptr, restore func() error, err error) {
+	addr = uintptr(regs.sp()) - 512
 	saved := make([]byte, len(str)+1)
 	if err := s.readMem(hostPID, addr, saved); err != nil {
 		return 0, nil, err
@@ -138,7 +139,7 @@ func (s *supervisor) commCall(hostPID int, proc *simulation.Process, name string
 		slog.Debug("cannot set the task name", "pid", proc.VirtualPID(), "name", name, "err", err)
 	}
 	return injectedCall{
-		prepare: func(regs *syscall.PtraceRegs) (uintptr, [6]uint64, bool) {
+		prepare: func(regs *ptraceRegs) (uintptr, [6]uint64, bool) {
 			addr, undo, err := s.stackString(hostPID, regs, name[:min(len(name), commLen)])
 			if err != nil {
 				failed(err)
@@ -164,7 +165,7 @@ func (s *supervisor) commCall(hostPID int, proc *simulation.Process, name string
 // subreaperCall makes the initial process the kernel's child subreaper, so that it is handed the guest's orphans as a real init would be.
 func (s *supervisor) subreaperCall() injectedCall {
 	return injectedCall{
-		prepare: func(*syscall.PtraceRegs) (uintptr, [6]uint64, bool) {
+		prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) {
 			// ISOLATION: native prctl in the initial guest process.
 			// Checked against: the isolation invariant -- it changes only which supervised process adopts supervised orphans.
 			// Safe because: the effect is confined to the initial process's own descendants.

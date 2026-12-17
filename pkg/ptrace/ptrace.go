@@ -437,22 +437,6 @@ func (s *supervisor) ptraceSetOptions(pid int, opts uintptr) error {
 }
 
 // ptraceGetRegs returns a heap-allocated PtraceRegs (GC-safe pointer passing).
-func (s *supervisor) ptraceGetRegs(pid int) (*syscall.PtraceRegs, error) {
-	regs := new(syscall.PtraceRegs)
-	err := s.sendPtraceReq(ptraceReq{
-		op: unix.PTRACE_GETREGS, pid: pid, dataPtr: unsafe.Pointer(regs),
-		resultCh: make(chan error, 1),
-	})
-	return regs, err
-}
-
-func (s *supervisor) ptraceSetRegs(pid int, regs *syscall.PtraceRegs) error {
-	return s.sendPtraceReq(ptraceReq{
-		op: unix.PTRACE_SETREGS, pid: pid, dataPtr: unsafe.Pointer(regs),
-		resultCh: make(chan error, 1),
-	})
-}
-
 func (s *supervisor) ptraceGetEventMsg(pid int) (uintptr, error) {
 	val := new(uintptr)
 	err := s.sendPtraceReq(ptraceReq{
@@ -743,8 +727,8 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 	if s.refuseForeignABI(hostPID, proc, thread, regs, info.arch) {
 		return
 	}
-	nr := syscallNumber(regs.Orig_rax)
-	regs.Orig_rax = uint64(nr) // everything downstream sees the number the kernel will
+	nr := syscallNumber(regs.nr())
+	regs.setNr(uint64(nr)) // everything downstream sees the number the kernel will
 
 	// a new image is set up in place of its first syscall, which then runs again
 	if s.startSetup(hostPID, proc, thread, regs) {
@@ -752,8 +736,8 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 	}
 
 	args := [6]uintptr{
-		uintptr(regs.Rdi), uintptr(regs.Rsi), uintptr(regs.Rdx),
-		uintptr(regs.R10), uintptr(regs.R8), uintptr(regs.R9),
+		uintptr(*regs.arg(0)), uintptr(*regs.arg(1)), uintptr(*regs.arg(2)),
+		uintptr(*regs.arg(3)), uintptr(*regs.arg(4)), uintptr(*regs.arg(5)),
 	}
 
 	rmem := func(addr uintptr, buf []byte) error { return s.readMem(hostPID, addr, buf) }
@@ -810,7 +794,7 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 
 	if addr := thread.PendingSiginfo; addr != 0 {
 		thread.PendingSiginfo = 0
-		if int64(regs.Rax) > 0 { // the signal number collected
+		if int64(regs.result()) > 0 { // the signal number collected
 			s.translateCollected(hostPID, proc, addr)
 		}
 	}
@@ -835,14 +819,14 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 
 	if flags := thread.PendingUnshare; flags != 0 {
 		thread.PendingUnshare = 0
-		if regs.Rax == 0 {
+		if regs.result() == 0 {
 			s.sim.Unshare(proc, flags)
 		}
 	}
 
 	// rewrite fork/clone RAX from host child ID to virtual child ID
-	if vidAny, ok := s.pendingForkVirtualPID.LoadAndDelete(hostPID); ok && int64(regs.Rax) > 0 {
-		regs.Rax = uint64(vidAny.(simulation.VirtualPID))
+	if vidAny, ok := s.pendingForkVirtualPID.LoadAndDelete(hostPID); ok && int64(regs.result()) > 0 {
+		regs.setResult(uint64(vidAny.(simulation.VirtualPID)))
 		dirty = true
 	}
 
@@ -858,7 +842,7 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 			}
 		}
 		thread.PendingWrites = nil
-		regs.Rax = thread.PendingRax
+		regs.setResult(thread.PendingRax)
 		dirty = true
 	}
 
@@ -871,10 +855,10 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 }
 
 // finishVFSExit applies the exit-stop bookkeeping of open (recording the new descriptor) and of dup(2).
-func (s *supervisor) finishVFSExit(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, regs *syscall.PtraceRegs) {
+func (s *supervisor) finishVFSExit(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, regs *ptraceRegs) {
 	if thread.PendingOpenRecord {
-		if int64(regs.Rax) >= 0 {
-			fd := simulation.VirtualFD(int32(regs.Rax))
+		if int64(regs.result()) >= 0 {
+			fd := simulation.VirtualFD(int32(regs.result()))
 			if old, replaced := proc.GetFD(fd); replaced {
 				s.sim.ReleaseDirCursor(old.DirCursorKey) // closed without the supervisor seeing
 			}
@@ -888,8 +872,8 @@ func (s *supervisor) finishVFSExit(hostPID int, proc *simulation.Process, thread
 	// every duplication returns the new descriptor
 	if thread.PendingDupIsNew {
 		thread.PendingDupIsNew = false
-		if int64(regs.Rax) >= 0 {
-			s.sim.CopyFD(proc, thread.PendingDupSrc, simulation.VirtualFD(int32(regs.Rax)))
+		if int64(regs.result()) >= 0 {
+			s.sim.CopyFD(proc, thread.PendingDupSrc, simulation.VirtualFD(int32(regs.result())))
 		}
 		thread.PendingDupSrc = 0
 	}
@@ -936,7 +920,7 @@ func taskName(hostTID int) string {
 //
 // Phase 1 never uses PTRACE_SYSEMU after the bootstrap resume, so all intercepted syscalls incur two stops (entry + exit).
 
-func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	if s.guardScratch(ctx, regs) {
 		return
 	}
@@ -1172,16 +1156,16 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *syscall.P
 }
 
 // intercept sets up exit-stop RAX rewrite to val; redirects ORIG_RAX to getpid.
-func (s *supervisor) intercept(thread *simulation.TracedThread, regs *syscall.PtraceRegs, val uint64) {
+func (s *supervisor) intercept(thread *simulation.TracedThread, regs *ptraceRegs, val uint64) {
 	s.redirectHarmless(regs)
 	thread.HasPendingRaxRewrite = true
 	thread.PendingRax = val
 }
 
 // redirectHarmless rewrites ORIG_RAX (and RAX) to SYS_GETPID so the kernel executes a harmless no-op instead of the actual syscall.
-func (s *supervisor) redirectHarmless(regs *syscall.PtraceRegs) {
-	regs.Orig_rax = unix.SYS_GETPID
-	regs.Rax = unix.SYS_GETPID
+func (s *supervisor) redirectHarmless(regs *ptraceRegs) {
+	regs.setNr(unix.SYS_GETPID)
+	regs.setResult(unix.SYS_GETPID)
 }
 
 // negErrno converts a syscall.Errno to the Linux RAX representation (-errno).
@@ -1189,7 +1173,7 @@ func negErrno(e syscall.Errno) uint64 { return uint64(-int64(e)) }
 
 // ---- Syscall handlers -----------------------------------------------------
 
-func (s *supervisor) handlePrctl(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handlePrctl(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	switch int(int32(ctx.Args[0])) {
 	case unix.PR_SET_PDEATHSIG:
 		// passthrough: the kernel validates and delivers it (a guest's parent is its kernel parent); the supervisor only remembers it
@@ -1244,7 +1228,7 @@ const (
 const allNSFlagsExceptUser = unix.CLONE_NEWPID | unix.CLONE_NEWNS | unix.CLONE_NEWNET |
 	unix.CLONE_NEWUTS | unix.CLONE_NEWIPC | unix.CLONE_NEWCGROUP
 
-func (s *supervisor) handleClone(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleClone(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	flags := ctx.Args[0]
 	if flags&unix.CLONE_NEWUSER != 0 {
 		s.redirectHarmless(regs)

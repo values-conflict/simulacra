@@ -56,7 +56,7 @@ func joinVPath(base, name string) string {
 }
 
 // virtualPath reads the path argument at addr and anchors it in the guest's view, at the working directory or at the directory open as dirfd.  emptyPath is AT_EMPTY_PATH, under which byFD reports that the call is about dirfd itself.  When ok is false the syscall has been failed.
-func (s *supervisor) virtualPath(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, dirfd, addr uintptr, emptyPath bool) (vpath string, byFD, ok bool) {
+func (s *supervisor) virtualPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, dirfd, addr uintptr, emptyPath bool) (vpath string, byFD, ok bool) {
 	var name string
 	if !emptyPath || addr != 0 {
 		if name, ok = s.guestPath(ctx, regs, addr); !ok {
@@ -95,7 +95,7 @@ func resolveOpts(proc *simulation.Process, follow bool) vfs.ResolveOpts {
 }
 
 // resolve resolves vpath for the calling task, failing the syscall if it cannot.
-func (s *supervisor) resolve(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, vpath string, follow bool) (*vfs.Resolved, bool) {
+func (s *supervisor) resolve(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string, follow bool) (*vfs.Resolved, bool) {
 	r, err := ctx.Sim.VFS.Resolve(vpath, resolveOpts(ctx.Process, follow))
 	if err != nil {
 		s.intercept(ctx.Thread, regs, negErrno(vfs.ErrnoOf(err)))
@@ -105,7 +105,7 @@ func (s *supervisor) resolve(ctx *simulation.SyscallCtx, regs *syscall.PtraceReg
 }
 
 // substituteHostPath passes a syscall that only reads through to the kernel with the host path of what the guest named.
-func (s *supervisor) substituteHostPath(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, dirfd uintptr, pathArg int, follow, emptyPath bool) {
+func (s *supervisor) substituteHostPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, dirfd uintptr, pathArg int, follow, emptyPath bool) {
 	vpath, byFD, ok := s.virtualPath(ctx, regs, dirfd, ctx.Args[pathArg], emptyPath)
 	if !ok || byFD {
 		return
@@ -166,7 +166,7 @@ var mutations = map[uintptr]mutation{
 }
 
 // handleMutation fails a syscall that would change the filesystem by path.  One that names a descriptor instead is for [supervisor.changeDescriptor].
-func (s *supervisor) handleMutation(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, m mutation) {
+func (s *supervisor) handleMutation(ctx *simulation.SyscallCtx, regs *ptraceRegs, m mutation) {
 	dirfd := atFDCWD
 	if m.dirfd != noArg {
 		dirfd = ctx.Args[m.dirfd]
@@ -218,7 +218,7 @@ func ownDescriptor(proc *simulation.Process, host string) (simulation.VirtualFD,
 // ---- access (virtual permission check) ----------------------------------------
 
 // handleAccess answers access(2), faccessat(2), and faccessat2(2) using virtual credentials and Residual-overlaid metadata (the host kernel would answer for the host user).
-func (s *supervisor) handleAccess(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleAccess(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	dirfd, pathArg, mode, flags := atFDCWD, 0, ctx.Args[1], uintptr(0)
 	if ctx.Nr != unix.SYS_ACCESS {
 		dirfd, pathArg, mode = ctx.Args[0], 1, ctx.Args[2]

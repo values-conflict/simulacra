@@ -126,7 +126,7 @@ func executeErrno(r *vfs.Resolved, creds *vfs.Creds) syscall.Errno {
 }
 
 // handleMmap refuses to map a file of a noexec mount as code, as execve refuses to run it.  Other mappings are the kernel's: one that is shared and writable needs a descriptor open for writing.
-func (s *supervisor) handleMmap(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleMmap(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	if ctx.Args[2]&unix.PROT_EXEC == 0 || ctx.Args[3]&unix.MAP_ANONYMOUS != 0 {
 		return
 	}
@@ -220,7 +220,7 @@ func sameHostFile(name, resolved string) bool {
 // ---- execve ------------------------------------------------------------------
 
 // handleExecve substitutes into execve(2) the program the kernel is to run, with the argument vector that takes, and records what the new image will be for its PTRACE_EVENT_EXEC stop.
-func (s *supervisor) handleExecve(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+func (s *supervisor) handleExecve(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	ctx.Thread.Exec = simulation.PendingExec{} // a failed execve must not leave its target to a later one
 	dirfd, pathArg, flags := atFDCWD, 0, uintptr(0)
 	if ctx.Nr == unix.SYS_EXECVEAT {
@@ -337,7 +337,7 @@ func readPointers(read func(uintptr, []byte) error, addr uintptr, limit int) ([]
 }
 
 // redirectArgv points argument i of the current syscall at a copy of the vector it names, with head in place of the first entry.
-func (s *supervisor) redirectArgv(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs, i int, head []execArg) bool {
+func (s *supervisor) redirectArgv(ctx *simulation.SyscallCtx, regs *ptraceRegs, i int, head []execArg) bool {
 	rest, errno := readPointers(ctx.ReadMem, ctx.Args[i], argvSlotSize/8)
 	if errno != 0 {
 		s.intercept(ctx.Thread, regs, negErrno(errno))
