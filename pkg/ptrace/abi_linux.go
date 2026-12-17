@@ -10,11 +10,7 @@ import (
 	"syscall"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
-	"golang.org/x/sys/unix"
 )
-
-// x32SyscallBit marks a syscall number as belonging to the x32 ABI.
-const x32SyscallBit = 0x40000000
 
 // syscallInfo is the leading part of the kernel's struct ptrace_syscall_info.
 type syscallInfo struct {
@@ -25,11 +21,6 @@ type syscallInfo struct {
 
 // syscallNumber returns the number the kernel dispatches on for the register value origRax.
 func syscallNumber(origRax uint64) uintptr { return uintptr(uint32(origRax)) }
-
-// isSupervisedABI reports whether a syscall entered through arch with number nr is one of the native table's.
-func isSupervisedABI(arch uint32, nr uintptr) bool {
-	return arch == unix.AUDIT_ARCH_X86_64 && nr&x32SyscallBit == 0
-}
 
 // refuseForeignABI fails the syscall at this entry stop if it did not come through the supervised ABI, reporting whether it did so.
 func (s *supervisor) refuseForeignABI(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, regs *ptraceRegs, arch uint32) bool {

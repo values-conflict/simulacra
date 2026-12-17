@@ -242,7 +242,9 @@ int main(void) {
 	WANT(swapon(HOSTFILE, 0), EPERM);
 	WANT(syscall(SYS_quotactl, 0, HOSTFILE, 0, 0), EPERM);
 	WANT(syscall(SYS_bpf, 6 /* BPF_OBJ_PIN */, handle, sizeof handle), EPERM);
+#ifdef SYS_uselib /* the architectures that never had it have no number for it */
 	WANT(syscall(SYS_uselib, HOSTFILE), ENOSYS);
+#endif
 
 	/* the supervisor's own file cannot be made, at the top of a layer; elsewhere the name is ordinary */
 	WANT(open("/.simulacra-residual.json", O_WRONLY | O_CREAT, 0600), EACCES);

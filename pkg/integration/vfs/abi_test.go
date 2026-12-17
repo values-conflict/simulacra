@@ -5,6 +5,7 @@ package vfs_test
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -53,6 +54,9 @@ int main(void) {
 `
 
 func TestSyscallABIs(t *testing.T) {
+	if runtime.GOARCH != "amd64" {
+		t.Skip("its guest enters the kernel through the 32-bit and x32 entry points of x86-64; a 64-bit arm64 task has no other ABI to enter by")
+	}
 	hostFile := filepath.Join(t.TempDir(), "host-only")
 	if err := os.WriteFile(hostFile, []byte("host\n"), 0o644); err != nil {
 		t.Fatal(err)

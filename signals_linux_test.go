@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -25,6 +26,12 @@ func TestMain(m *testing.M) {
 		os.Unsetenv(asSimulacra)
 		main()
 		return
+	}
+	// Started with SIGHUP or SIGINT ignored, as a command run in the background by a script or under nohup(1) is, the children would be too, and simulacra leaves such a signal alone (see proxiedSignals): the tests below would wait forever for a guest to hear one that never came.  Taking the signal over here has the children start with the default.
+	for _, sig := range []os.Signal{syscall.SIGHUP, syscall.SIGINT} {
+		if signal.Ignored(sig) {
+			signal.Notify(make(chan os.Signal, 1), sig)
+		}
 	}
 	os.Exit(m.Run())
 }
@@ -63,6 +70,12 @@ func start(t *testing.T, cmd *exec.Cmd) *bufio.Reader {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	// a simulacra that stops answering fails the test, instead of holding it until the test binary's own limit
+	watchdog := time.AfterFunc(2*time.Minute, func() {
+		cmd.Process.Kill() //nolint:errcheck // it may be gone already
+		stdout.Close()     //nolint:errcheck // to unblock a read
+	})
+	t.Cleanup(func() { watchdog.Stop() })
 	return bufio.NewReader(stdout)
 }
 
@@ -194,6 +207,8 @@ func TestCtrlCReachesTheGuestOnce(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	// the child has its own copy of the terminal: with this one held open too, a simulacra that died would leave the reads below waiting forever instead of failing them
+	terminal.Close() //nolint:errcheck // the test's copy; the cleanup closes it again
 	out := bufio.NewReader(controller)
 	expect(t, out, "ready")
 	// readUntil consumes lines up to one containing want, failing on any copy that came from a process

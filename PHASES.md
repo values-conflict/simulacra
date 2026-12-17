@@ -105,7 +105,7 @@ Practical rules learned while splitting:
 
 ### Phase 2.5: Architecture seam + arm64
 
-**Status:** not started.
+**Status:** in progress: the registers and the syscall numbers are behind the seam, the module builds and its tests compile for arm64, and the arm64 CI legs are new; none of it has run on arm64 yet.
 
 Numbered 2.5 so that no later phase is renumbered (that takes the repo-wide audit above).
 
@@ -124,6 +124,7 @@ Implementation -- see DESIGN.md §Architectures and ABIs for the specification:
 - the x86-64 table moved behind the seam with no change of behavior: the whole existing suite passing unchanged is the proof
 - the arm64 table: the generic syscall table, registers by `PTRACE_GETREGSET` (`NT_PRSTATUS`, and `NT_ARM_SYSTEM_CALL` to change the number)
 - the foreign-ABI refusal of Phase 1 restated as "an ABI with no table", unchanged in effect
+- `pkg/trap/posix` (the `posix_trap` skeleton): the `ucontext` layout, the registers of the syscall number, arguments and result, and the length of the trapping instruction per architecture, each checked against the C library's own
 - `pkg/seccomp`: the allow list per architecture (`AUDIT_ARCH_AARCH64`), with a test that every call of an ABI's table is classified
 - CI: an arm64 leg on the hosted `ubuntu-26.04-arm` runner, the arm64 image that matches the 26.04 that `ubuntu-latest` is for the amd64 legs today (arm64 images have no `latest` alias, so it is bumped by hand when `ubuntu-latest` moves), running what the amd64 legs run, the smoke step and the Docker confinement levels included, so that the port cannot rot unseen
 

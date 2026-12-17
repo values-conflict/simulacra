@@ -313,6 +313,9 @@ type TracedThread struct {
 	// SavedArgs and SavedMem hold the guest's original argument registers and memory where the supervisor rewrote them for the duration of one syscall.
 	SavedArgs []SavedArg
 	SavedMem  []SavedMem
+	// RestartArg is the guest's own value of an argument the kernel will run an interrupted call again with, when the supervisor rewrote one that shares its register with the result (arm64's x0): the exit stop cannot put it back, but the signal stop the restart goes through can.  HasRestartArg is false when there is none.
+	RestartArg    SavedArg
+	HasRestartArg bool
 	// SavedNr is the guest's syscall number, where the supervisor has the kernel run another for the duration of one (zero otherwise).
 	SavedNr uint64
 

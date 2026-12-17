@@ -9,17 +9,19 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// cloneRow is one fork-family syscall and the flags cloneArgs must find in its registers.
+type cloneRow struct {
+	name string
+	nr   uint64
+	arg0 uint64
+	want uint64
+}
+
 func TestCloneArgs(t *testing.T) {
-	tests := []struct {
-		name string
-		nr   uint64
-		arg0 uint64
-		want uint64
-	}{
+	tests := []cloneRow{
 		{"clone", unix.SYS_CLONE, unix.CLONE_FILES, unix.CLONE_FILES},
-		{"fork ignores its first argument", unix.SYS_FORK, unix.CLONE_FILES, 0},
-		{"vfork ignores its first argument", unix.SYS_VFORK, unix.CLONE_THREAD, 0},
 	}
+	tests = append(tests, forkFamilyRows...)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var regs ptraceRegs
@@ -64,8 +66,13 @@ func TestWaitRestoresArgumentOnRestart(t *testing.T) {
 			regs.setResult(uint64(interrupted))
 			s.restoreRewrites(1234, ctx.Thread, &regs)
 			s.finishWait(1234, sim.RootPIDNS, ctx.Thread.PendingWait, &regs)
-			if got := *regs.arg(tt.which); got != 2 {
-				t.Errorf("PID argument at exit = %d, want the guest's 2", got)
+			if regs.argSurvivesExit(tt.which) {
+				if got := *regs.arg(tt.which); got != 2 {
+					t.Errorf("PID argument at exit = %d, want the guest's 2", got)
+				}
+			} else if want := (simulation.SavedArg{Index: tt.which, Value: 2}); !ctx.Thread.HasRestartArg || ctx.Thread.RestartArg != want {
+				// where the argument shares its register with the result (arm64's x0), the exit stop cannot put it back, and the signal stop before the restart is to
+				t.Errorf("restart argument = %+v (set: %v), want %+v", ctx.Thread.RestartArg, ctx.Thread.HasRestartArg, want)
 			}
 			if int64(regs.result()) != interrupted {
 				t.Errorf("return value = %d, want %d untouched", int64(regs.result()), interrupted)

@@ -35,8 +35,7 @@ func (in *injection) loadCall(regs *ptraceRegs) bool {
 			continue
 		}
 		in.want = nr
-		regs.setNr(uint64(nr))
-		regs.setResult(uint64(nr))
+		regs.setInjected(uint64(nr))
 		for i, v := range args {
 			*argReg(regs, i) = v
 		}
@@ -102,7 +101,7 @@ func (s *supervisor) injectionExit(hostPID int) bool {
 		next := in.displaced
 		if !in.loadCall(&next) {
 			next = in.displaced
-			next.setResult(next.nr())
+			next.rearm()
 			s.injections.Delete(hostPID)
 		}
 		next.setPC(next.pc() - syscallInstructionLen) // the length of the syscall instruction

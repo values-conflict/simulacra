@@ -23,7 +23,7 @@ const atFDCWD = uintptr(0xFFFFFFFFFFFFFF9C)
 // pathMax bounds a guest path read (the kernel's NAME_MAX chain cap); longer paths are ENAMETOOLONG.
 const pathMax = 4096
 
-// pageSize is the granularity of guest mappings (amd64).
+// pageSize is the smallest page size of any architecture supported, so that a read that stays within one such page never crosses the boundary of a larger one.
 const pageSize = 4096
 
 // readPath reads the NUL-terminated path at addr in the guest.  The error is the syscall's: a path the supervisor cannot read must fail the syscall, never pass it through, or the kernel would resolve it against the host.
@@ -69,7 +69,7 @@ func toVFSCreds(c *simulation.SharedCreds) *vfs.Creds {
 	return creds
 }
 
-// statTBytes serializes a syscall.Stat_t into the kernel's struct stat wire layout (144 bytes on amd64; Go's Stat_t matches the kernel field-for-field).
+// statTBytes serializes a syscall.Stat_t into the kernel's struct stat wire layout (its size and layout are the architecture's, 144 bytes on x86-64 and 128 on arm64; Go's Stat_t matches the kernel field-for-field).
 func statTBytes(st *syscall.Stat_t) []byte {
 	b := make([]byte, unsafe.Sizeof(*st))
 	*(*syscall.Stat_t)(unsafe.Pointer(&b[0])) = *st

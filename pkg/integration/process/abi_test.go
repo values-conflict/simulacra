@@ -2,7 +2,10 @@
 
 package process_test
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
 
 // abiCGuest tries the ways of making a syscall that the supervisor could take for another.
 const abiCGuest = `
@@ -40,4 +43,9 @@ int main(void) {
 }
 `
 
-func TestSyscallABIs(t *testing.T) { runCGuest(t, abiCGuest) }
+func TestSyscallABIs(t *testing.T) {
+	if runtime.GOARCH != "amd64" {
+		t.Skip("its guest enters the kernel through the 32-bit and x32 entry points of x86-64; a 64-bit arm64 task has no other ABI to enter by")
+	}
+	runCGuest(t, abiCGuest)
+}

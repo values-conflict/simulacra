@@ -72,8 +72,8 @@ func parseELF(r io.ReaderAt, head []byte) (image, syscall.Errno) {
 	machine := elf.Machine(le.Uint16(head[18:]))
 	// the kernel's native handler goes by the machine and the program header size, not the class byte
 	switch {
-	case machine == elf.EM_X86_64 && le.Uint16(head[54:]) == phdr64Size:
-	case (machine == elf.EM_386 || machine == elf.EM_X86_64) && le.Uint16(head[42:]) == phdr32Size:
+	case machine == nativeMachine && le.Uint16(head[54:]) == phdr64Size:
+	case isNarrowMachine(machine) && le.Uint16(head[42:]) == phdr32Size:
 		return image{}, syscall.ENOEXEC // 32-bit: its syscalls would all be refused
 	default:
 		return image{}, 0

@@ -87,7 +87,7 @@ func blockedChild() (pid int, release func(), err error) {
 		return 0, nil, err
 	}
 	var b [1]byte
-	r, _, errno := syscall.RawSyscall(syscall.SYS_FORK, 0, 0, 0)
+	r, _, errno := rawFork()
 	if errno != 0 {
 		return 0, nil, fmt.Errorf("fork: %v", errno)
 	}
@@ -196,12 +196,12 @@ var fnCollectedSignalSender = supervisor.RegisterFunc("proc/collected_signal_sen
 // fnOrphanAdoption verifies that an orphan is reparented to the initial process, which can reap it.
 var fnOrphanAdoption = supervisor.RegisterFunc("proc/orphan_adoption", func() error {
 	pause := syscall.Timespec{Nsec: 10e6}
-	middle, _, errno := syscall.RawSyscall(syscall.SYS_FORK, 0, 0, 0)
+	middle, _, errno := rawFork()
 	if errno != 0 {
 		return fmt.Errorf("fork: %v", errno)
 	}
 	if middle == 0 {
-		if r, _, _ := syscall.RawSyscall(syscall.SYS_FORK, 0, 0, 0); r != 0 {
+		if r, _, _ := rawFork(); r != 0 {
 			syscall.RawSyscall(syscall.SYS_EXIT_GROUP, 0, 0, 0)
 		}
 		var ppid uintptr
@@ -239,13 +239,13 @@ var fnParentDeathSignal = supervisor.RegisterFunc("proc/parent_death_signal", fu
 	}
 	pause := syscall.Timespec{Nsec: 200e6}
 	b := [1]byte{1}
-	middle, _, errno := syscall.RawSyscall(syscall.SYS_FORK, 0, 0, 0)
+	middle, _, errno := rawFork()
 	if errno != 0 {
 		return fmt.Errorf("fork: %v", errno)
 	}
 	if middle == 0 {
 		syscall.RawSyscall(syscall.SYS_PRCTL, unix.PR_SET_PDEATHSIG, uintptr(syscall.SIGKILL), 0)
-		if r, _, _ := syscall.RawSyscall(syscall.SYS_FORK, 0, 0, 0); r != 0 {
+		if r, _, _ := rawFork(); r != 0 {
 			syscall.RawSyscall(syscall.SYS_EXIT_GROUP, 0, 0, 0)
 		}
 		syscall.RawSyscall(syscall.SYS_NANOSLEEP, uintptr(unsafe.Pointer(&pause)), 0, 0)

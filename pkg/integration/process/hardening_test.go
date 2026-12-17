@@ -113,7 +113,14 @@ func TestSIGTRAPReachesTheGuest(t *testing.T) {
 #include <unistd.h>
 
 static volatile int count, sender = -1;
-static void handler(int sig, siginfo_t *info, void *context) { count++; sender = info->si_pid; }
+static void handler(int sig, siginfo_t *info, void *context) {
+	count++;
+	sender = info->si_pid;
+#if defined(__aarch64__)
+	/* the signal of a breakpoint instruction leaves the program counter on it, so returning would run it again */
+	if (info->si_code == TRAP_BRKPT) ((ucontext_t *)context)->uc_mcontext.pc += 4;
+#endif
+}
 
 int main(void) {
 	struct sigaction sa = { .sa_sigaction = handler, .sa_flags = SA_SIGINFO };
@@ -127,8 +134,12 @@ int main(void) {
 	sigqueue(getpid(), SIGTRAP, value);
 	if (count != 3) { fprintf(stderr, "after sigqueue: %d handled\n", count); return 12; }
 	if (sender != getpid()) { fprintf(stderr, "sender %d, want %d\n", sender, getpid()); return 13; }
+#if defined(__x86_64__)
 	__asm__ volatile("int3");
-	if (count != 4) { fprintf(stderr, "after int3: %d handled\n", count); return 14; }
+#elif defined(__aarch64__)
+	__asm__ volatile("brk #0");
+#endif
+	if (count != 4) { fprintf(stderr, "after the breakpoint instruction: %d handled\n", count); return 14; }
 	return 0;
 }
 `)

@@ -135,7 +135,7 @@ var fnVirtualTIDIsOne = supervisor.RegisterFunc("proc/virtual_tid_is_one", func(
 // fnForkReturnsVirtualChildPID verifies that fork() returns to the parent the same virtual PID the child sees as its own.
 // The child exits immediately via syscall.Exit: a forked copy of the multithreaded Go runtime must not keep running.
 var fnForkReturnsVirtualChildPID = supervisor.RegisterFunc("proc/fork_returns_virtual_child_pid", func() error {
-	childPID, _, errno := syscall.RawSyscall(syscall.SYS_FORK, 0, 0, 0)
+	childPID, _, errno := rawFork()
 	if errno != 0 {
 		return fmt.Errorf("fork: %v", errno)
 	}
@@ -295,7 +295,7 @@ var fnGetppidReturnsVirtualParentPID = supervisor.RegisterFunc("proc/getppid_ret
 	defer w.Close()
 	wfd := w.Fd()
 
-	childPID, _, errno := syscall.RawSyscall(syscall.SYS_FORK, 0, 0, 0)
+	childPID, _, errno := rawFork()
 	if errno != 0 {
 		return fmt.Errorf("fork: %v", errno)
 	}
@@ -517,7 +517,7 @@ var fnPrlimit64SetOtherVpidNoQuery = supervisor.RegisterFunc("proc/prlimit64_set
 	defer w.Close()
 	rfd := r.Fd()
 
-	childPID, _, errno := syscall.RawSyscall(syscall.SYS_FORK, 0, 0, 0)
+	childPID, _, errno := rawFork()
 	if errno != 0 {
 		return fmt.Errorf("fork: %v", errno)
 	}
@@ -529,7 +529,7 @@ var fnPrlimit64SetOtherVpidNoQuery = supervisor.RegisterFunc("proc/prlimit64_set
 		var scratch [1]byte
 		syscall.RawSyscall(syscall.SYS_READ, rfd, uintptr(unsafe.Pointer(&scratch[0])), 1)
 		// the new limit must be really enforced on this process, not merely recorded
-		_, _, e := syscall.RawSyscall(syscall.SYS_DUP2, 0, 200, 0)
+		_, _, e := rawDup2(0, 200)
 		syscall.Exit(int(e))
 	}
 

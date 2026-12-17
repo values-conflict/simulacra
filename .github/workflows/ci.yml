@@ -63,9 +63,13 @@ jobs:
       - run: 'git diff --exit-code' # local: git diff (`--exit-code` is CI-only; locally you just want to see the diff)
 
   test:
+    # the amd64 legs keep the names they had; the arm64 ones say so
+    name: ${{ format('test ({0}{1})', matrix.go, matrix.arch == 'arm64' && ', arm64' || '') }}
     strategy:
       fail-fast: false
       matrix:
+        arch:
+          - amd64
         go:
           - go.mod
           - oldstable
@@ -76,7 +80,18 @@ jobs:
           - docker-default
           - docker-standard
           - docker-max-lockdown
-    runs-on: ubuntu-latest
+        # Phase 2.5: the same legs on a hosted arm64 runner.
+        include:
+          - { arch: arm64, go: go.mod }
+          - { arch: arm64, go: oldstable }
+          - { arch: arm64, go: stable }
+          - { arch: arm64, go: docker-default }
+          - { arch: arm64, go: docker-standard }
+          - { arch: arm64, go: docker-max-lockdown }
+    # arm64 images have no `latest` alias, so that runner is bumped by hand when `ubuntu-latest` moves
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
+    # the tests take two to five minutes: a leg that hangs should cost a few more, not the default six hours
+    timeout-minutes: 15
     env:
       # Prevent Go from silently upgrading the toolchain when testing the go.mod floor.
       GOTOOLCHAIN: local
@@ -177,22 +192,22 @@ jobs:
       - name: go tool covdata percent
         run: go tool covdata percent -i "$GOCOVERDIR"
 
-      - name: coverage-${{ matrix.go }}.out
-        run: go tool covdata textfmt -i "$GOCOVERDIR" -o "$GOCOVERDIR/coverage-${{ matrix.go }}.out"
+      - name: coverage-${{ matrix.go }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}.out
+        run: go tool covdata textfmt -i "$GOCOVERDIR" -o "$GOCOVERDIR/coverage-${{ matrix.go }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}.out"
 
-      - name: coverage-${{ matrix.go }}.html
-        run: go tool cover -html="$GOCOVERDIR/coverage-${{ matrix.go }}.out" -o "$GOCOVERDIR/coverage-${{ matrix.go }}.html"
+      - name: coverage-${{ matrix.go }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}.html
+        run: go tool cover -html="$GOCOVERDIR/coverage-${{ matrix.go }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}.out" -o "$GOCOVERDIR/coverage-${{ matrix.go }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}.html"
 
-      - name: upload coverage-${{ matrix.go }}.out
+      - name: upload coverage-${{ matrix.go }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}.out
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          path: ${{ env.GOCOVERDIR }}/coverage-${{ matrix.go }}.out
+          path: ${{ env.GOCOVERDIR }}/coverage-${{ matrix.go }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}.out
           archive: false
           include-hidden-files: true
 
-      - name: upload coverage-${{ matrix.go }}.html
+      - name: upload coverage-${{ matrix.go }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}.html
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          path: ${{ env.GOCOVERDIR }}/coverage-${{ matrix.go }}.html
+          path: ${{ env.GOCOVERDIR }}/coverage-${{ matrix.go }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}.html
           archive: false
           include-hidden-files: true

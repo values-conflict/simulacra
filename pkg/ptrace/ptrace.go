@@ -721,6 +721,11 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 		return
 	}
 
+	if thread.HasRestartArg {
+		// the call is running again after an interrupt that no signal stop came of (the signal was taken by another thread): the kernel loaded its first argument from its own copy, which holds what the supervisor rewrote it to
+		*regs.arg(thread.RestartArg.Index) = thread.RestartArg.Value
+		thread.HasRestartArg = false
+	}
 	if s.injectionEntry(hostPID, thread) {
 		return
 	}
@@ -885,6 +890,7 @@ func (s *supervisor) handlePlainSIGTRAP(hostPID int, proc *simulation.Process, t
 }
 
 func (s *supervisor) handleSignalDelivery(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, sig int) {
+	s.restoreRestartArg(hostPID, thread)
 	handler := proc.SigHandler(sig)
 	if handler == simulation.SigIgn {
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
@@ -1162,10 +1168,9 @@ func (s *supervisor) intercept(thread *simulation.TracedThread, regs *ptraceRegs
 	thread.PendingRax = val
 }
 
-// redirectHarmless rewrites ORIG_RAX (and RAX) to SYS_GETPID so the kernel executes a harmless no-op instead of the actual syscall.
+// redirectHarmless has the kernel run SYS_GETPID, a harmless no-op, instead of the actual syscall.
 func (s *supervisor) redirectHarmless(regs *ptraceRegs) {
-	regs.setNr(unix.SYS_GETPID)
-	regs.setResult(unix.SYS_GETPID)
+	regs.setSyscall(unix.SYS_GETPID)
 }
 
 // negErrno converts a syscall.Errno to the Linux RAX representation (-errno).

@@ -31,28 +31,30 @@ func elfWithLoader(machine elf.Machine, phentsize int, interp string) []byte {
 	return append(b, interp...)
 }
 
+// imageRow is one program file and what parseImage says of it.
+type imageRow struct {
+	name  string
+	file  []byte
+	want  image
+	errno syscall.Errno
+}
+
 func TestParseImage(t *testing.T) {
-	tests := []struct {
-		name  string
-		file  []byte
-		want  image
-		errno syscall.Errno
-	}{
+	tests := []imageRow{
 		{"script", []byte("#!/bin/sh\necho\n"), image{script: true, interp: "/bin/sh"}, 0},
 		{"script with one argument, spaces and all", []byte("#! \t/usr/bin/env  -S a b \t\n"), image{script: true, interp: "/usr/bin/env", arg: "-S a b"}, 0},
 		{"script without a newline", []byte("#!/bin/sh"), image{script: true, interp: "/bin/sh"}, 0},
 		{"long argument is cut off", []byte("#!/bin/sh " + strings.Repeat("a", 300)), image{script: true, interp: "/bin/sh", arg: strings.Repeat("a", 245)}, 0},
 		{"interpreter name may be cut off", []byte("#!/" + strings.Repeat("a", 300)), image{}, syscall.ENOEXEC},
 		{"no interpreter", []byte("#!  \n/bin/sh\n"), image{}, syscall.ENOEXEC},
-		{"loader", elfWithLoader(elf.EM_X86_64, phdr64Size, "/lib/ld.so\x00"), image{native: true, interp: "/lib/ld.so"}, 0},
-		{"loader name ends at its first NUL", elfWithLoader(elf.EM_X86_64, phdr64Size, "/a\x00/b\x00"), image{native: true, interp: "/a"}, 0},
-		{"unterminated loader name", elfWithLoader(elf.EM_X86_64, phdr64Size, "/lib/ld.so"), image{}, syscall.ENOEXEC},
-		{"i386", elfWithLoader(elf.EM_386, phdr32Size, ""), image{}, syscall.ENOEXEC},
-		{"x32", elfWithLoader(elf.EM_X86_64, phdr32Size, ""), image{}, syscall.ENOEXEC},
-		{"another architecture is binfmt_misc's", elfWithLoader(elf.EM_AARCH64, phdr64Size, "/lib/ld.so\x00"), image{}, 0},
+		{"loader", elfWithLoader(nativeMachine, phdr64Size, "/lib/ld.so\x00"), image{native: true, interp: "/lib/ld.so"}, 0},
+		{"loader name ends at its first NUL", elfWithLoader(nativeMachine, phdr64Size, "/a\x00/b\x00"), image{native: true, interp: "/a"}, 0},
+		{"unterminated loader name", elfWithLoader(nativeMachine, phdr64Size, "/lib/ld.so"), image{}, syscall.ENOEXEC},
+		{"another architecture is binfmt_misc's", elfWithLoader(foreignMachine, phdr64Size, "/lib/ld.so\x00"), image{}, 0},
 		{"neither", []byte("text"), image{}, 0},
 		{"empty", nil, image{}, 0},
 	}
+	tests = append(tests, narrowImageRows...)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, errno := parseImage(bytes.NewReader(tt.file))

@@ -65,3 +65,21 @@ func (s *supervisor) ptraceEntry(pid int) (*ptraceRegs, syscallInfo, error) {
 	})
 	return regs, *info, err
 }
+
+// setSyscall has the kernel run syscall nr when the task resumes from a syscall-entry stop.  The kernel dispatches on the original value of the number register, and the result register is primed with it too, as the kernel itself does for a syscall that has just been entered.
+func (r *ptraceRegs) setSyscall(nr uint64) {
+	r.u.Orig_rax = nr
+	r.u.Rax = nr
+}
+
+// setInjected is setSyscall for a call the supervisor runs by rewinding the task onto its syscall instruction, which reads the number afresh: on x86-64 that is the register setSyscall already primed.
+func (r *ptraceRegs) setInjected(nr uint64) { r.setSyscall(nr) }
+
+// rearm makes the registers what a rewound task needs to run the syscall that nr names again: the instruction that enters the kernel reads its number from the result register.
+func (r *ptraceRegs) rearm() { r.u.Rax = r.u.Orig_rax }
+
+// argSurvivesExit reports whether argument i still holds the guest's own value at an exit stop, and so can be put back there.  Every argument register does on x86-64.
+func (r *ptraceRegs) argSurvivesExit(i int) bool { return true }
+
+// cloneChildTIDArg is which argument of clone(2) is the child's thread ID word, an architecture's order of the last two arguments being its own: x86-64 takes the child's thread ID before the TLS.
+const cloneChildTIDArg = 3

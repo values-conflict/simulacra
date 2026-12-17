@@ -106,10 +106,8 @@ func (s *supervisor) writableOnReadOnly(thread *simulation.TracedThread, r *vfs.
 
 // ---- changes made through a descriptor ----------------------------------------
 
-// byPath gives, for each syscall that changes the file behind a descriptor, the syscall that does the same by path.  The pinned path takes the descriptor's place, so every other argument stays where it is.
+// byPath gives, for each syscall that changes the file behind a descriptor and has a form by path with the same other arguments, that form.  The pinned path takes the descriptor's place, so every other argument stays where it is.  (fchmod and fchown are not here: the by-path forms they would map to are x86's alone, so they become the *at forms, which every architecture has, and which take the path second.)
 var byPath = map[uintptr]uintptr{
-	unix.SYS_FCHMOD:       sysChmod,
-	unix.SYS_FCHOWN:       sysChown,
 	unix.SYS_FSETXATTR:    unix.SYS_SETXATTR,
 	unix.SYS_FREMOVEXATTR: unix.SYS_REMOVEXATTR,
 }
@@ -124,9 +122,24 @@ func (s *supervisor) changeDescriptor(ctx *simulation.SyscallCtx, regs *ptraceRe
 	switch ctx.Nr {
 	case unix.SYS_FTRUNCATE:
 		return // the kernel holds it to descriptors open for writing
-	case unix.SYS_FCHMOD, unix.SYS_FCHOWN, unix.SYS_FSETXATTR, unix.SYS_FREMOVEXATTR:
+	case unix.SYS_FSETXATTR, unix.SYS_FREMOVEXATTR:
 		if s.redirectPath(ctx, regs, 0, path) {
 			setNumber(ctx.Thread, regs, uint64(byPath[ctx.Nr]))
+		}
+	case unix.SYS_FCHMOD, unix.SYS_FCHOWN:
+		// fchmod(fd, mode) is fchmodat(AT_FDCWD, path, mode), and fchown(fd, uid, gid) is fchownat(AT_FDCWD, path, uid, gid, 0): the arguments after the descriptor move up one place for the path, which is absolute, and its magic link is to be followed
+		if !s.redirectPath(ctx, regs, 1, path) {
+			return
+		}
+		setArg(ctx.Thread, regs, 0, uint64(atFDCWD))
+		if ctx.Nr == unix.SYS_FCHMOD {
+			setArg(ctx.Thread, regs, 2, uint64(ctx.Args[1]))
+			setNumber(ctx.Thread, regs, unix.SYS_FCHMODAT)
+		} else {
+			setArg(ctx.Thread, regs, 2, uint64(ctx.Args[1]))
+			setArg(ctx.Thread, regs, 3, uint64(ctx.Args[2]))
+			setArg(ctx.Thread, regs, 4, 0)
+			setNumber(ctx.Thread, regs, unix.SYS_FCHOWNAT)
 		}
 	case unix.SYS_UTIMENSAT, sysFutimesat, unix.SYS_FCHOWNAT, sysFchmodat2:
 		// (dirfd, path, ...): the pinned path is absolute, and its magic link is to be followed

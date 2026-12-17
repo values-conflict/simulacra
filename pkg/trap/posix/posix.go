@@ -1,34 +1,10 @@
 //go:build freebsd || solaris || (linux && posix_trap)
 
-// Package posix implements syscall interception via a POSIX SIGILL handler. Binary rewriting replaces syscall instructions with ud2 (0x0F 0x0B); a SA_SIGINFO sigaction handler reads/writes registers via ucontext_t.  Used as the Linux posix_trap build-tag frontend and on FreeBSD/Solaris.
+// Package posix implements syscall interception via a POSIX SIGILL handler. Binary rewriting replaces syscall instructions with an undefined one (ud2 on x86-64, udf on arm64); a SA_SIGINFO sigaction handler reads/writes registers via ucontext_t.  Used as the Linux posix_trap build-tag frontend and on FreeBSD/Solaris.
 package posix
 
 import (
 	"unsafe"
-)
-
-// ucontext64 matches the Linux x86-64 kernel struct ucontext / mcontext_t.  The Mcontext field holds the gregs array; register indices are:
-//
-//	REG_R8=0, REG_R9=1, REG_R10=2, REG_RDI=8, REG_RSI=9, REG_RDX=12, REG_RAX=13, REG_RIP=16
-//
-// Byte offsets in Mcontext: index*8 (each register is 8 bytes).
-type ucontext64 struct {
-	Flags    uint64
-	Link     uintptr  // NOT *ucontext64 -- avoid GC scan of non-heap C pointer
-	Stack    [24]byte // stack_t: ss_sp(8)+ss_flags(4)+pad(4)+ss_size(8)
-	Mcontext [256]byte
-}
-
-// Register indices within Mcontext (each index * 8 = byte offset).
-const (
-	regRAX = 13
-	regRIP = 16
-	regRDI = 8
-	regRSI = 9
-	regRDX = 12
-	regR10 = 2
-	regR8  = 0
-	regR9  = 1
 )
 
 // mcontextReg reads a register value from the Mcontext area.
@@ -43,26 +19,21 @@ func mcontextSetReg(uc *ucontext64, reg int, val uint64) {
 	*(*uint64)(unsafe.Pointer(&uc.Mcontext[off])) = val
 }
 
-// syscallNr extracts the syscall number (RAX at syscall entry).  On x86-64, the syscall instruction puts the syscall number in RAX.
-func syscallNr(uc *ucontext64) uint64 { return mcontextReg(uc, regRAX) }
+// syscallNr extracts the syscall number, which the syscall instruction takes in a register of its architecture's choosing.
+func syscallNr(uc *ucontext64) uint64 { return mcontextReg(uc, regNr) }
 
 // syscallArgs returns the six syscall arguments from the ucontext registers.
-func syscallArgs(uc *ucontext64) [6]uint64 {
-	return [6]uint64{
-		mcontextReg(uc, regRDI),
-		mcontextReg(uc, regRSI),
-		mcontextReg(uc, regRDX),
-		mcontextReg(uc, regR10),
-		mcontextReg(uc, regR8),
-		mcontextReg(uc, regR9),
+func syscallArgs(uc *ucontext64) (args [6]uint64) {
+	for i, reg := range regArgs {
+		args[i] = mcontextReg(uc, reg)
 	}
+	return args
 }
 
-// setSyscallReturn writes the syscall return value to RAX and advances RIP past the ud2 instruction (2 bytes) so execution continues normally.
+// setSyscallReturn writes the syscall return value to the result register and advances the program counter past the instruction that trapped, so execution continues normally.
 func setSyscallReturn(uc *ucontext64, retval uint64) {
-	mcontextSetReg(uc, regRAX, retval)
-	rip := mcontextReg(uc, regRIP)
-	mcontextSetReg(uc, regRIP, rip+2) // skip ud2 (0x0F 0x0B = 2 bytes)
+	mcontextSetReg(uc, regResult, retval)
+	mcontextSetReg(uc, regPC, mcontextReg(uc, regPC)+trapLen)
 }
 
 // SIGILLHandler is called from an assembly or cgo SA_SIGINFO SIGILL handler. It receives the ucontext_t pointer as the third signal handler argument.  The handler must be installed with SA_SIGINFO set (flag 0x4).

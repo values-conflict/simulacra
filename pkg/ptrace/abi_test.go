@@ -2,26 +2,19 @@
 
 package ptrace
 
-import (
-	"testing"
+import "testing"
 
-	"golang.org/x/sys/unix"
-)
+// abiRow is one syscall as the kernel would dispatch on it: the number register's value, the number that makes of it, and whether the supervisor has a table for the ABI it entered by.
+type abiRow struct {
+	name string
+	arch uint32
+	rax  uint64
+	nr   uintptr
+	want bool
+}
 
 func TestSupervisedABI(t *testing.T) {
-	tests := []struct {
-		name string
-		arch uint32
-		rax  uint64
-		nr   uintptr
-		want bool
-	}{
-		{"native", unix.AUDIT_ARCH_X86_64, sysOpen, sysOpen, true},
-		{"high bits are not part of the number", unix.AUDIT_ARCH_X86_64, 1<<32 | sysOpen, sysOpen, true},
-		{"i386 entry", unix.AUDIT_ARCH_I386, 5, 5, false},
-		{"x32", unix.AUDIT_ARCH_X86_64, x32SyscallBit | 2, x32SyscallBit | 2, false},
-	}
-	for _, tt := range tests {
+	for _, tt := range abiRows {
 		t.Run(tt.name, func(t *testing.T) {
 			if nr := syscallNumber(tt.rax); nr != tt.nr || isSupervisedABI(tt.arch, nr) != tt.want {
 				t.Errorf("%#x: number %#x, supervised %v; want %#x, %v", tt.rax, nr, isSupervisedABI(tt.arch, nr), tt.nr, tt.want)

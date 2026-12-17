@@ -16,7 +16,7 @@ import (
 
 // forkExit forks a child that immediately exits with status, using raw syscalls only (no further Go runtime use in the child), and returns the PID fork reported.
 func forkExit(status int) (int, error) {
-	pid, _, errno := syscall.RawSyscall(syscall.SYS_FORK, 0, 0, 0)
+	pid, _, errno := rawFork()
 	if errno != 0 {
 		return 0, fmt.Errorf("fork: %v", errno)
 	}
@@ -74,7 +74,7 @@ var fnWait4NoHang = supervisor.RegisterFunc("proc/wait4_nohang", func() error {
 		return err
 	}
 	var b [1]byte
-	pid, _, errno := syscall.RawSyscall(syscall.SYS_FORK, 0, 0, 0)
+	pid, _, errno := rawFork()
 	if errno != 0 {
 		return fmt.Errorf("fork: %v", errno)
 	}
@@ -136,7 +136,7 @@ var fnForkIsolatesRlimits = supervisor.RegisterFunc("proc/fork_isolates_rlimits"
 		return fmt.Errorf("getrlimit: %v", e)
 	}
 	lowered = rlimitBuf{Cur: 64, Max: before.Max}
-	pid, _, errno := syscall.RawSyscall(syscall.SYS_FORK, 0, 0, 0)
+	pid, _, errno := rawFork()
 	if errno != 0 {
 		return fmt.Errorf("fork: %v", errno)
 	}

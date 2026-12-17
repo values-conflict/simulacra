@@ -26,7 +26,7 @@ func cloneArgs(regs *ptraceRegs) (flags uint64, parentTID, childTID uintptr) {
 	if regs.nr() != unix.SYS_CLONE {
 		return 0, 0, 0
 	}
-	return *regs.arg(0), uintptr(*regs.arg(2)), uintptr(*regs.arg(3))
+	return *regs.arg(0), uintptr(*regs.arg(2)), uintptr(*regs.arg(cloneChildTIDArg))
 }
 
 func tidBytes(tid simulation.VirtualPID) []byte {
