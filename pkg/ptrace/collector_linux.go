@@ -20,12 +20,15 @@ type collector struct {
 
 	owners    map[int]*supervisor // by host TID
 	unclaimed map[int][]stop      // events that arrived before their task was claimed
+
+	// wait4 is syscall.Wait4; a test replaces it
+	wait4 func(pid int, wstatus *syscall.WaitStatus, options int, rusage *syscall.Rusage) (int, error)
 }
 
 var waits = newCollector()
 
 func newCollector() *collector {
-	c := &collector{owners: make(map[int]*supervisor), unclaimed: make(map[int][]stop)}
+	c := &collector{owners: make(map[int]*supervisor), unclaimed: make(map[int][]stop), wait4: syscall.Wait4}
 	c.changed = sync.NewCond(&c.mu)
 	return c
 }
@@ -47,7 +50,7 @@ func (c *collector) join() {
 	}
 }
 
-// leave unregisters a simulation.  The loop ends once none remain and nothing is left to reap.
+// leave unregisters a simulation.  The loop ends once none remain and it owns no task left to reap.
 func (c *collector) leave() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -94,11 +97,20 @@ func (c *collector) routeLocked(ev stop) {
 func (c *collector) run() {
 	for {
 		c.mu.Lock()
+		// Waiting while no task is owned could only reach a child that is not the simulation's, such as the compiler the next test starts in the moment between a simulation's last task being reaped and its leaving.  A task not owned yet loses nothing: the kernel keeps its stops until it is claimed, which wakes the loop.
+		for c.active > 0 && len(c.owners) == 0 {
+			c.changed.Wait()
+		}
+		if c.active == 0 && len(c.owners) == 0 {
+			c.running = false
+			c.mu.Unlock()
+			return
+		}
 		generation := c.generation
 		c.mu.Unlock()
 
 		var ev stop
-		pid, err := syscall.Wait4(-1, &ev.wstatus, syscall.WALL, &ev.rusage)
+		pid, err := c.wait4(-1, &ev.wstatus, syscall.WALL, &ev.rusage)
 		if err == syscall.EINTR {
 			continue
 		}
@@ -113,14 +125,12 @@ func (c *collector) run() {
 		if err != syscall.ECHILD {
 			slog.Error("wait4", "err", err)
 		}
-		// nothing to wait for: sleep until that can have changed, or finish
+		if c.active == 0 {
+			clear(c.owners) // nothing is left to reap, whatever was owned
+		}
+		// nothing to wait for: sleep until that can have changed
 		for c.generation == generation && c.active > 0 {
 			c.changed.Wait()
-		}
-		if c.active == 0 {
-			c.running = false
-			c.mu.Unlock()
-			return
 		}
 		c.mu.Unlock()
 	}
