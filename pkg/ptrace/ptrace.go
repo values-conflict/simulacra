@@ -983,5 +983,9 @@ func (s *supervisor) handleClone(ctx *simulation.SyscallCtx, regs *syscall.Ptrac
 		ctx.Thread.PendingRax = negErrno(syscall.ENOSYS)
 		return
 	}
-	// no namespace flags: passthrough (PTRACE_EVENT_CLONE will handle child setup)
+	// CLONE_UNTRACED is the one flag that keeps the kernel from attaching the child to its parent's tracer, which would leave the child entirely unsupervised: it would see host PIDs and reach the real kernel, and outlive the simulation.  The kernel offers it so that a tracee can start a task its tracer does not see; here that is exactly what the supervisor must not allow, so the child is created without it.  The guest's own flags are put back at the exit stop.  (CLONE_PTRACE can only add tracing, which the supervisor does anyway.)
+	if flags&unix.CLONE_UNTRACED != 0 {
+		setArg(ctx.Thread, regs, 0, uint64(flags&^unix.CLONE_UNTRACED))
+	}
+	// otherwise passthrough (PTRACE_EVENT_CLONE will handle child setup)
 }
