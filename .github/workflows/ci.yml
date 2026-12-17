@@ -28,8 +28,7 @@ jobs:
           #cache-dependency-path: '**/go.sum'
 
       - name: govulncheck
-        # Informational only until Phase 2; never blocks the build.
-        continue-on-error: true
+        # Blocks the build from Phase 2 on; it fails only on vulnerabilities the code can reach.
         run: go -C .go-tools tool govulncheck ../...
 
   lint:

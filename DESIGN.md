@@ -6557,7 +6557,7 @@ See Side Quests / Future Work -- Android and GPU support.
 Workflow: `.github/workflows/ci.yml`.  Three jobs:
 
 - `lint` (stable only): fmt → tidy → staticcheck → licenses
-- `govulncheck`: informational (`continue-on-error`)
+- `govulncheck`: blocking (fails only on vulnerabilities the code can reach)
 - `test` (matrix: `go.mod`, `oldstable`, `stable`, plus `docker-*` confinement levels): vet → test → test (posix_trap) → smoke → per-leg coverage artifacts (`coverage-<leg>.out`/`.html`, uploaded for every leg)
 
 The smoke step is a growing set of trivial one-liners, each asserting one guest-observable property that is *pass-through-differential* -- the unintercepted kernel cannot answer it correctly.  Phase sign-off adds at least one line for the phase's most load-bearing property (Phase 1: virtual PID == 1; Phase 2: virtual credentials, synthetic `/dev`).  Lines must be fixture-free (nothing beyond the host toolchain) and obviously correct at a glance: they exist to catch a silent regression to pass-through in a five-second run, not to re-prove what the test suite already proves.  They stay inline in the yaml -- the "start inline, extract when it earns it" rule above applies with special force here; a smoke line that needs a script to run has stopped being a smoke line.

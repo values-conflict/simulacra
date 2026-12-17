@@ -57,8 +57,6 @@
 
 - `pkg/loader`, `pkg/trap` (its `posix_trap` backend included, which DESIGN §CI/CD expected to validate from Phase 1), and `pkg/pid`, whose table lives in `pkg/simulation`, are stubs no phase fills -- schedule them, or delete them?
 
-- (Phase 2) the `govulncheck` CI job is marked informational until Phase 2 -- should it block builds from now on?
-
 - (Phase 4) hard link groups and file timestamps are meant to be recorded in the Residual, which format version 1 cannot do, and no phase delivers `simulacra residual upgrade` -- add the new version and the command with Phase 4, or leave out hard link tracking and recorded timestamps?
 
 - (Phase 5) under Docker's default seccomp profile, `mount`, `unshare`, module loading, and others are refused before `USER_NOTIF` sees them (DESIGN §Constraints: Vanilla docker run) -- keep a `ptrace` stop for those, require `seccomp=unconfined` or simulacra's own profile, or accept the degraded features, which include targets earlier phases passed?
