@@ -138,3 +138,47 @@ int main(void) {
 }
 `)
 }
+
+// A timer that signals a thread names it by its thread ID, which the guest knows as a virtual one: SIGEV_THREAD_ID directly, and SIGEV_THREAD through the C library's helper thread.  An ID that is no thread of the caller's is EINVAL.
+func TestTimersSignalTheThreadsTheyName(t *testing.T) {
+	runCGuest(t, `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+static volatile int thread_fired, signal_fired;
+static void callback(union sigval value) { thread_fired = value.sival_int; }
+static void handler(int sig) { signal_fired = 1; }
+
+static int arm(timer_t timer) {
+	struct itimerspec in = { .it_value = { .tv_nsec = 1000000 } };
+	return timer_settime(timer, 0, &in, 0);
+}
+
+int main(void) {
+	struct sigevent thread = { .sigev_notify = SIGEV_THREAD, .sigev_notify_function = callback, .sigev_value.sival_int = 42 };
+	timer_t timer;
+	if (timer_create(CLOCK_MONOTONIC, &thread, &timer)) { perror("timer_create(SIGEV_THREAD)"); return 10; }
+	arm(timer);
+	for (int i = 0; i < 300 && !thread_fired; i++) usleep(10000);
+	if (thread_fired != 42) { fprintf(stderr, "SIGEV_THREAD callback ran %d\n", thread_fired); return 11; }
+
+	signal(SIGUSR1, handler);
+	struct sigevent named = { .sigev_notify = SIGEV_THREAD_ID, .sigev_signo = SIGUSR1 };
+	named._sigev_un._tid = syscall(SYS_gettid);
+	if (timer_create(CLOCK_MONOTONIC, &named, &timer)) { perror("timer_create(SIGEV_THREAD_ID)"); return 12; }
+	arm(timer);
+	for (int i = 0; i < 300 && !signal_fired; i++) usleep(10000);
+	if (!signal_fired) { fprintf(stderr, "SIGEV_THREAD_ID signal never arrived\n"); return 13; }
+
+	named._sigev_un._tid = 4242;
+	errno = 0;
+	if (timer_create(CLOCK_MONOTONIC, &named, &timer) != -1 || errno != EINVAL) { fprintf(stderr, "no such thread: errno %d\n", errno); return 14; }
+	return 0;
+}
+`)
+}

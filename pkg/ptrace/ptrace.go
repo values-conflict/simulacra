@@ -846,6 +846,9 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *syscall.P
 		s.translatePIDs(ctx, regs, firstArg)
 		ctx.Thread.PendingPID = &simulation.PendingPID{Group: true}
 
+	case unix.SYS_TIMER_CREATE:
+		s.handleTimerCreate(ctx, regs)
+
 	case unix.SYS_PIDFD_GETFD:
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EPERM)) // needs fd injection (Phase 8)
 

@@ -114,3 +114,37 @@ func (s *supervisor) finishPID(hostPID int, ns *simulation.PIDNamespace, pending
 		slog.Debug("translate reported PID", "pid", hostPID, "err", err)
 	}
 }
+
+// offsets within struct sigevent (amd64), and the notification flag that names a thread
+const (
+	sigeventNotify   = 12
+	sigeventThreadID = 16
+	sigevThreadID    = 4 // SIGEV_THREAD_ID
+)
+
+// handleTimerCreate translates the thread ID in the struct sigevent of timer_create(2) for the kernel, which looks it up as a host thread: without it, the C library's SIGEV_THREAD (its helper thread's ID is a virtual one) and SIGEV_THREAD_ID fail EINVAL.  An ID that names no thread of the caller's is EINVAL, as the kernel reports it.  The guest's structure is put back at the exit stop.
+func (s *supervisor) handleTimerCreate(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
+	sevp := uintptr(ctx.Args[1])
+	if sevp == 0 {
+		return
+	}
+	var event [sigeventThreadID + 4]byte
+	if ctx.ReadMem(sevp, event[:]) != nil {
+		return // the kernel reports EFAULT
+	}
+	if int32(binary.LittleEndian.Uint32(event[sigeventNotify:]))&sigevThreadID == 0 {
+		return
+	}
+	id := int32(binary.LittleEndian.Uint32(event[sigeventThreadID:]))
+	hostID, ok := s.targetTask(simulation.VirtualPID(id))
+	if id <= 0 || !ok {
+		s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
+		return
+	}
+	// ISOLATION: native syscall naming a thread by host ID.
+	// Checked against: the isolation invariant -- a timer signals only a thread of the caller's own process.
+	// Safe because: only IDs of supervised tasks resolve, and the kernel requires the thread to be in the caller's thread group.
+	if err := rewriteMem(ctx, sevp+sigeventThreadID, binary.LittleEndian.AppendUint32(nil, uint32(hostID))); err != nil {
+		s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT))
+	}
+}
