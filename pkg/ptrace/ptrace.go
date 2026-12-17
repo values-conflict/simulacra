@@ -865,6 +865,20 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *syscall.P
 	case unix.SYS_TIMER_CREATE:
 		s.handleTimerCreate(ctx, regs)
 
+	case unix.SYS_PERF_EVENT_OPEN:
+		// pid -1 with a CPU watches every process on it, the host's included; with PERF_FLAG_PID_CGROUP the "PID" is a file descriptor for a cgroup, which is the host's.  Neither names a task, so no translation can confine them
+		if int32(ctx.Args[1]) == -1 || ctx.Args[4]&unix.PERF_FLAG_PID_CGROUP != 0 {
+			s.intercept(ctx.Thread, regs, negErrno(syscall.EACCES))
+			break
+		}
+		s.translatePIDs(ctx, regs, pidSyscalls[ctx.Nr])
+
+	case unix.SYS_MADVISE:
+		// MADV_HWPOISON and MADV_SOFT_OFFLINE inject memory errors into whatever page they name, a host page, and need only the supervisor's CAP_SYS_ADMIN to work: the guest's own would be virtual
+		if advice := int32(ctx.Args[2]); advice == madvHWPoison || advice == madvSoftOffline {
+			s.intercept(ctx.Thread, regs, negErrno(syscall.EPERM))
+		}
+
 	case unix.SYS_PIDFD_GETFD:
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EPERM)) // needs fd injection (Phase 8)
 
@@ -983,6 +997,12 @@ func (s *supervisor) handlePrctl(ctx *simulation.SyscallCtx, regs *syscall.Ptrac
 		// other prctl operations: passthrough
 	}
 }
+
+// madvise advice values that inject memory errors (not in x/sys/unix)
+const (
+	madvHWPoison    = 100
+	madvSoftOffline = 101
+)
 
 const allNSFlagsExceptUser = unix.CLONE_NEWPID | unix.CLONE_NEWNS | unix.CLONE_NEWNET |
 	unix.CLONE_NEWUTS | unix.CLONE_NEWIPC | unix.CLONE_NEWCGROUP

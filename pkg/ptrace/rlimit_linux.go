@@ -32,10 +32,14 @@ func readRlimit(ctx *simulation.SyscallCtx, addr uintptr) (unix.Rlimit, error) {
 	return unix.Rlimit{Cur: binary.LittleEndian.Uint64(buf[0:8]), Max: binary.LittleEndian.Uint64(buf[8:16])}, nil
 }
 
-// applyRlimit changes one limit of target, updating the virtual value only if the change is accepted.
-func applyRlimit(target *simulation.Process, resource int, rl unix.Rlimit) syscall.Errno {
+// applyRlimit changes one limit of target on behalf of caller, updating the virtual value only if the change is accepted.  Raising a hard limit takes the capability of the one who asks, not of the one whose limit it is.
+func applyRlimit(caller, target *simulation.Process, resource int, rl unix.Rlimit) syscall.Errno {
 	if rl.Cur > rl.Max {
 		return syscall.EINVAL
+	}
+	if rl.Max > target.GetRlimit(resource).Max && caller.VirtualEUID() != 0 && !simulation.UlimitResource(resource).VirtualOnly() {
+		// raising a hard limit takes CAP_SYS_RESOURCE, which the guest has only as virtual root; the native prlimit below would check the supervisor's own capabilities instead, so where the supervisor has it any guest could raise the limit for itself
+		return syscall.EPERM
 	}
 	if simulation.UlimitResource(resource).VirtualOnly() {
 		if rl.Max > target.GetRlimit(resource).Max {
@@ -78,7 +82,7 @@ func (s *supervisor) handleSetrlimit(ctx *simulation.SyscallCtx, regs *syscall.P
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT))
 		return
 	}
-	s.intercept(ctx.Thread, regs, negErrno(applyRlimit(ctx.Process, resource, rl)))
+	s.intercept(ctx.Thread, regs, negErrno(applyRlimit(ctx.Process, ctx.Process, resource, rl)))
 }
 
 func (s *supervisor) handlePrlimit64(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
@@ -109,7 +113,7 @@ func (s *supervisor) handlePrlimit64(ctx *simulation.SyscallCtx, regs *syscall.P
 			s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT))
 			return
 		}
-		if errno := applyRlimit(target, resource, rl); errno != 0 {
+		if errno := applyRlimit(ctx.Process, target, resource, rl); errno != 0 {
 			s.intercept(ctx.Thread, regs, negErrno(errno))
 			return
 		}

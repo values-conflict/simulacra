@@ -32,3 +32,15 @@ func TestAllowed(t *testing.T) {
 		})
 	}
 }
+
+// madvise is on the passthrough list, but not for the advice that injects memory errors, which work on host pages: leaving it out is what keeps a census built from this table from allowing it.
+func TestMadviseThatInjectsMemoryErrorsIsNotAllowed(t *testing.T) {
+	for advice, want := range map[uintptr]bool{
+		unix.MADV_DONTNEED: true, unix.MADV_WILLNEED: true, unix.MADV_HUGEPAGE: true,
+		madvHWPoison: false, madvSoftOffline: false,
+	} {
+		if got := Allowed(unix.SYS_MADVISE, [6]uintptr{0x1000, 4096, advice}); got != want {
+			t.Errorf("Allowed(madvise, advice %d) = %v, want %v", advice, got, want)
+		}
+	}
+}

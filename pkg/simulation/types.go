@@ -313,6 +313,9 @@ type Process struct {
 	mu sync.RWMutex
 }
 
+// VirtualEUID is the effective user ID the process presents.
+func (p *Process) VirtualEUID() uint32 { return p.creds.VirtualEUID }
+
 // NewProcess creates the initial guest Process with the given virtual PID.
 func NewProcess(hostPID, hostTGID int, vpid VirtualPID, ns *PIDNamespace, rlimits *SharedRlimits, creds *SharedCreds) *Process {
 	p := &Process{

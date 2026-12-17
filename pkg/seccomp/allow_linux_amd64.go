@@ -19,7 +19,7 @@ const (
 var allow = map[uintptr]func(args [6]uintptr) bool{
 	// memory management on the caller's own address space
 	unix.SYS_BRK:           nil,
-	unix.SYS_MADVISE:       nil,
+	unix.SYS_MADVISE:       isPlainMadvise, // MADV_HWPOISON and MADV_SOFT_OFFLINE reach host pages
 	unix.SYS_MINCORE:       nil,
 	unix.SYS_MLOCK:         nil,
 	unix.SYS_MLOCK2:        nil,
@@ -70,4 +70,16 @@ func IsPriorityInheritanceFutex(args [6]uintptr) bool {
 func Allowed(nr uintptr, args [6]uintptr) bool {
 	cond, ok := allow[nr]
 	return ok && (cond == nil || cond(args))
+}
+
+// madvise advice values that inject memory errors into the page they name (not in x/sys/unix)
+const (
+	madvHWPoison    = 100
+	madvSoftOffline = 101
+)
+
+// isPlainMadvise reports whether an madvise call is advice about the caller's own memory, not an injected memory error, which works on a host page and needs only the supervisor's privilege.
+func isPlainMadvise(args [6]uintptr) bool {
+	advice := int32(args[2])
+	return advice != madvHWPoison && advice != madvSoftOffline
 }
