@@ -114,15 +114,13 @@ Numbered 2.5 so that no later phase is renumbered (that takes the repo-wide audi
 **Why here:**
 
 - arm64 must be supported, so the port is owed, and it only gets dearer: `pkg/ptrace` names x86-64 registers and syscall numbers throughout (87 compile errors in 12 files on `GOARCH=arm64`, measured when this phase was planned), and every phase after this one adds handlers.
-- Phase 3's data-I/O path reads and writes structures in guest memory, and Phase 5's syscall census is per ABI by construction; written against one ABI first, each would be done twice.
-- 32-bit guests and emulated foreign architectures come next (Phase 2.75).  A seam designed against one table takes that table's shape, so a second, different table arrives with it: arm64 differs in every way that matters but one (no legacy calls, only the `*at` forms; registers reached through regsets, not `PTRACE_GETREGS`; other numbers and argument registers; other layouts, `struct stat` among them).  What arm64 does not exercise is width, so that is proven by a test-only ABI with 32-bit pointers and `long`s.
-- 27 calls of `readMem` and `writeMem` in 12 files of `pkg/ptrace`, and about 15 kernel structures decoded at fixed offsets and sizes (`msghdr` and its relatives, `robust_list_head`, `flock`, `sigevent`, `siginfo`, `xattr_args`, and the like), each with x86-64's widths and layouts (the comments say "(amd64)"; counted by hand when this phase was planned).  Rewriting them for arm64's layouts and again for 32-bit's widths would touch every one twice, so they are made ABI-generic once, here.
+- Phase 5's syscall census is per ABI by construction; written against one ABI first, it would be done twice.
+- 32-bit guests and emulated foreign architectures come next (Phase 2.75).  A seam designed against one table takes that table's shape, so a second, different table arrives with it: arm64 differs in what a native ABI can differ in (no legacy calls, only the `*at` forms; registers reached through regsets, not `PTRACE_GETREGS`; other numbers and argument registers, and another order for `clone`'s; another `struct stat`).  What it shares with x86-64 is the width and nearly every layout the supervisor decodes, so those wait for the 32-bit ABIs, whose real layouts they can be built against.
 
 Implementation -- see DESIGN.md §Architectures and ABIs for the specification:
 
-- an ABI value for each traced thread, taken from the `arch` the kernel reports for each syscall entry: the call a number names, the registers that carry the number, arguments, and result, the width of a guest pointer, and the layout of the structures read and written in guest memory
+- an ABI value for each traced thread, taken from the `arch` the kernel reports for each syscall entry: the call a number names, the registers that carry the number, arguments, and result
 - handlers keyed by call, not by number, so that a legacy x86-64 call and the general form it aliases are one handler; nothing outside the per-architecture, build-tagged files names a syscall number or a register
-- guest memory reached only through the ABI: every structure, pointer array, and address the handlers read or write is accessed through the ABI's pointer width and layouts, with no offset or width written at a handler
 - the x86-64 table moved behind the seam with no change of behavior: the whole existing suite passing unchanged is the proof
 - the arm64 table: the generic syscall table, registers by `PTRACE_GETREGSET` (`NT_PRSTATUS`, and `NT_ARM_SYSTEM_CALL` to change the number)
 - the foreign-ABI refusal of Phase 1 restated as "an ABI with no table", unchanged in effect
@@ -131,15 +129,14 @@ Implementation -- see DESIGN.md §Architectures and ABIs for the specification:
 
 **Test coverage targets:**
 
-- the seam's implemented surface (ABI tables, register access, guest-memory access): 100%, by the usual rule above
-- guest-memory access through a test-only ABI with 32-bit pointers and `long`s and offsets of its own, so that no handler is width-generic only on paper before a real 32-bit ABI exists
+- the seam's implemented surface (ABI tables, register access): 100%, by the usual rule above
 - a table test: every call a handler knows has a number in each registered table, or is recorded as absent from it (the legacy calls, on arm64)
 - Tier 2: the Phase 1 and Phase 2 demonstrations and smoke lines, unchanged, on arm64; the foreign-ABI refusal (`abi_test.go`) on each ABI the host can enter by
 - CI backends: HostNative, on x86-64 and arm64
 
 **Planned, and shaped by now (none of it built in this phase):**
 
-- 32-bit ABIs are Phase 2.75, and the seam is built for them: pointer width and layouts are the ABI's (above), and a process's ABI is not fixed (a 64-bit process can enter by `int $0x80`, and `execve` can change it), so the ABI is read at every syscall entry and never remembered per process.
+- 32-bit ABIs are Phase 2.75, and the seam is built for them: a process's ABI is not fixed (a 64-bit process can enter by `int $0x80`, and `execve` can change it), so the ABI is read at every syscall entry and never remembered per process.
 - foreign architectures through `binfmt_misc` emulators are Phase 2.75 too: to the kernel an emulated program is the emulator, a native process, so the seam needs nothing of its own for it.  See DESIGN.md §Foreign architecture binaries.
 
 ### Phase 2.75: 32-bit and foreign-architecture guests
@@ -153,7 +150,7 @@ Numbered 2.75 for the same reason as 2.5.
 **Why here:**
 
 - 32-bit guests must be supported, most of all on 64-bit hosts that also run 32-bit, and the seam of Phase 2.5 is only proven once the ABI varies *within* a process: a 64-bit process can enter by `int $0x80`, and `execve` can change a process's ABI.
-- The handlers read structures from guest memory through the ABI already (Phase 2.5, proven with a test-only 32-bit ABI), so the handlers of Phase 3 on are written once; what this phase adds is what 2.5 could not prove without a real 32-bit task.
+- Every handler reads structures from guest memory: 27 `readMem` and `writeMem` calls in 12 files of `pkg/ptrace`, and about 15 kernel structures decoded at fixed offsets and sizes (`msghdr` and its relatives, `robust_list_head`, `flock`, `sigevent`, `siginfo`, `xattr_args`, and the like), counted by hand.  x86-64 and arm64 share those layouts, so Phase 2.5 has nothing for an ABI-generic access to vary, and it is made here, once, against the real 32-bit pointer width and layouts, which is what gives the abstraction its right shape, so that the handlers of Phase 3 on are written once.
 - Native 32-bit is a phase of its own, not part of 2.5, because it is a new risk island: the supervisor first meets a task whose ABI differs from what it expects, a process that changes ABI at `execve`, the registers a compat task has through `ptrace`, and a CI proof (arm32) that may not be available, and none of that should hold the arm64 port, or its proof of no change on x86-64, hostage.
 - The emulator route belongs with it, not later: it needs the same change to the exec path (today another architecture's programs are left to the kernel and 32-bit ones are ENOEXEC), and an emulator is how a 32-bit program runs on a host with no 32-bit support at all.  It is the cheaper half, since the emulator is a native process and the supervisor's existing table reads its syscalls.  If it proves blocked it splits off as a phase of its own, by the rules above, and is not dropped.
 
@@ -161,7 +158,8 @@ Implementation -- see DESIGN.md §Architectures and ABIs:
 
 - the 32-bit tables behind the seam: i386 on x86-64 hosts, arm32 on arm64 hosts, each with its `seccomp_data.arch` value
 - the calls an ABI multiplexes (`socketcall` and `ipc` on i386) unpacked into the calls they carry, so that each is handled once
-- the registers of a 32-bit task as the 64-bit host's `ptrace` presents them, and the real 32-bit pointer width and layouts behind Phase 2.5's guest-memory access, in place of its test-only ABI
+- the registers of a 32-bit task as the 64-bit host's `ptrace` presents them
+- guest memory reached only through the ABI: every structure, pointer array, and address the handlers read or write is accessed through the ABI's pointer width and layouts, with no offset or width written at a handler
 - the exec path: a 32-bit program is no longer ENOEXEC where the host can run it, and the supervisor learns whether the host can by trying, never by comparing versions
 - an ABI with no table (x32, or a 32-bit ABI the host cannot enter by) still fails ENOSYS, as the Phase 1 invariant has it
 - the emulator route, for foreign architectures and for 32-bit on hosts that cannot run it: the exec path learns when an emulator will take a program, again by trying, and where the host has no registration runs the emulator as DESIGN.md §Foreign architecture binaries specifies; the name the emulator sees for the program (`argv[0]`, `AT_EXECFN`, `/proc/self/exe`) is repaired as for a guest's own loader; the emulator's own opens and reads pass through the virtual path as the guest's would

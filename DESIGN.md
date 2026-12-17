@@ -1416,13 +1416,13 @@ Every guest syscall is read through the ABI it entered the kernel by.  What the 
 - The syscall census (§--unknown-syscall flag) is per ABI: every known call of every supported ABI is classified.
 - Nothing outside the per-architecture files names a syscall number or a register.
 
-**The seam** (Phase 2.5):
+**The seam** (Phase 2.5, with width and layouts in 2.75):
 
 - A traced thread has an ABI value that says which call a number names, which registers carry the number, the arguments, and the result (x86-64 reads them with `PTRACE_GETREGS`; arm64 by `PTRACE_GETREGSET` with `NT_PRSTATUS`, and sets the number with `NT_ARM_SYSTEM_CALL`), how wide a guest pointer is, and how the structures the supervisor reads and writes in guest memory are laid out (`stat`, `iovec`, `msghdr`, `sigaction`, the `timespec`s).
 - Handlers are keyed by the call, not the number: a legacy x86-64 call and the general form it aliases are one handler.
 - Per-architecture code lives in build-tagged files, as §Non-Linux frontend (the hardline path) already prescribes for the `posix_trap` frontend.
-- Guest memory is reached only through the ABI: the pointer width and the layout of every structure the supervisor reads or writes there (`epoll_event` and `struct stat` already differ between the two native ABIs) belong to it, never to a handler.
-- A second ABI of a different shape (arm64) is part of the seam's definition of done, and so is width, which no native ABI exercises: until a 32-bit ABI lands (Phase 2.75) a test-only ABI with 32-bit pointers proves it.  An abstraction with one implementation takes that implementation's shape.
+- Guest memory is reached only through the ABI (Phase 2.75): the pointer width and the layout of every structure the supervisor reads or writes there belong to it, never to a handler.  The two native ABIs share every layout the supervisor decodes (`struct stat` is Go's own, per architecture), so nothing varies until a 32-bit ABI does.
+- A second ABI of a different shape (arm64) is part of the seam's definition of done (Phase 2.5), and so is width, which no native ABI exercises: it is built against the real 32-bit layouts (Phase 2.75), not a stand-in.  An abstraction with one implementation takes that implementation's shape.
 
 **Emulated programs.**  To the kernel a program run by a `binfmt_misc` emulator is the emulator: a native process whose syscalls are the host ABI's, made on the guest's behalf.  Supervising it needs no table of its own, and neither does a 32-bit program on a host that cannot run one (qemu-i386 is a 64-bit program).  What does need design:
 
