@@ -5,12 +5,17 @@
 package ptrace
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"log/slog"
+	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"golang.org/x/sys/unix"
@@ -194,4 +199,52 @@ func startWithUmask(cmd *exec.Cmd, mask int) error {
 	unix.Umask(mask)
 	defer unix.Umask(0)
 	return cmd.Start()
+}
+
+// killRemainingGuests destroys every guest still alive when the supervisor stops, which is what PTRACE_O_EXITKILL is for, and lets go of them.  The first only fires when the tracer's OS thread exits, and Go does not always let it: a locked goroutine that ends on the process's main thread leaves that thread parked, still the tracer.  The second matters then: a task that dies while it is traced with PTRACE_O_TRACEEXIT stops at its exit event and stays there until its tracer continues or detaches it, which only the tracer's own thread can do, so without the detach the killed guest is wedged for good.  This runs on the tracer's thread.  A guest already gone is no error.
+func (s *supervisor) killRemainingGuests() {
+	var tasks []int
+	for _, p := range s.sim.Leaders() {
+		s.killGuest(p.HostTGID())
+		tasks = append(tasks, p.HostTGID())
+	}
+	s.threads.Range(func(tid, _ any) bool {
+		tasks = append(tasks, tid.(int))
+		return true
+	})
+	detachKilled(tasks)
+}
+
+// detachKilled detaches tasks that were sent SIGKILL, retrying for a task that is not in a ptrace-stop yet (PTRACE_DETACH answers ESRCH until it is) until it has detached or is gone, but not for long.
+func detachKilled(tasks []int) {
+	deadline := time.Now().Add(2 * time.Second)
+	for len(tasks) > 0 {
+		rest := tasks[:0]
+		for _, tid := range tasks {
+			// ISOLATION: native PTRACE_DETACH of a supervised task, by the supervisor that traces it.
+			// Checked against: the isolation invariant -- only tasks of the simulation are touched.
+			// Safe because: the IDs come from the simulation's own tables, the task has been sent SIGKILL, and the call fails for a task this thread does not trace.
+			if err := unix.PtraceDetach(tid); err != nil && !taskGone(tid) {
+				rest = append(rest, tid)
+			}
+		}
+		if tasks = rest; len(tasks) == 0 || time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// taskGone reports whether no live task has the ID: it is a zombie, or not there at all.
+func taskGone(tid int) bool {
+	// ISOLATION: read of the host's /proc for one task.
+	// Checked against: the supervisor file access rule -- the path is built from the supervisor's own task table, not from guest input.
+	// Safe because: nothing is modified, and nothing read reaches the guest.
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(tid) + "/stat")
+	if err != nil {
+		return true
+	}
+	// "pid (comm) state ...": comm may itself contain spaces and parentheses
+	fields := strings.Fields(string(data[bytes.LastIndexByte(data, ')')+1:]))
+	return len(fields) == 0 || fields[0] == "Z" || fields[0] == "X"
 }

@@ -31,6 +31,9 @@ const shimFlag = "--there-is-no-spoon"
 
 //go:generate sh -c "go -C .go-tools tool go-licenses report ../... > licenses.csv"
 
+// init pins the main goroutine to the main thread, so that no other goroutine runs there: the supervisor's tracer goroutine locks its OS thread and exits to end the simulation, and a locked goroutine that exits on the main thread cannot take the thread with it, which leaves the guests still traced.
+func init() { runtime.LockOSThread() }
+
 func main() {
 	// bootstrap must be the very first call: captures rlimits before any raise, sets umask(0), and exits immediately if _SIMULACRA_FUNC is set
 	supervisor.Bootstrap()

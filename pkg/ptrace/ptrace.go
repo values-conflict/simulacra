@@ -151,6 +151,7 @@ func (s *supervisor) setStatus(exitCode int, sig syscall.Signal) {
 // runTPtrace is the OS-locked goroutine that owns all ptrace() calls.  When its goroutine exits (normally, via panic recovery, or via ctx cancellation), the locked OS thread terminates, triggering PTRACE_O_EXITKILL on all remaining guests -- see runtime.LockOSThread's documented behavior. Never calls os.Exit/syscall.Exit: this is library code and must not terminate a process that may be running unrelated work (e.g. other Simulations in the same test binary).
 func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []string, startErrCh chan<- error) {
 	defer close(s.runnerDone)
+	defer s.killRemainingGuests() // runs before runnerDone closes
 	defer func() {
 		if r := recover(); r != nil {
 			slog.Error("T_ptrace panic", "panic", r)
@@ -306,9 +307,24 @@ func rawPtrace(op uintptr, pid int, addr, data uintptr) error {
 	return nil
 }
 
+// sendPtraceReq asks T_ptrace to run req and waits for its result.  When T_ptrace is gone nothing will ever answer, and a goroutine waiting here would never return, so ESRCH ("no such process", as for a task that died while stopped) is the answer then.
 func (s *supervisor) sendPtraceReq(req ptraceReq) error {
-	s.ptraceReqCh <- req
-	return <-req.resultCh
+	select {
+	case s.ptraceReqCh <- req:
+	case <-s.runnerDone:
+		return syscall.ESRCH
+	}
+	select {
+	case err := <-req.resultCh:
+		return err
+	case <-s.runnerDone:
+		select {
+		case err := <-req.resultCh: // answered just before it went
+			return err
+		default:
+			return syscall.ESRCH
+		}
+	}
 }
 
 // ptraceSyscall resumes pid with PTRACE_SYSCALL (used for ALL resumes in Phase 1).
