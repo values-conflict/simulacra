@@ -14,8 +14,10 @@ import (
 
 var (
 	preRaiseRlimits   [16]unix.Rlimit
+	startupUmask      int
 	startupOnce       sync.Once
 	rlimitCaptureOnce sync.Once
+	umaskOnce         sync.Once
 )
 
 // captureRlimits records the current rlimits into preRaiseRlimits exactly once.  Bootstrap() calls this before raising RLIMIT_NOFILE; runSim() calls it as a failsafe in case Bootstrap() was not called, accepting that the captured values may already reflect a raise by that point (degraded, not broken).
@@ -27,10 +29,15 @@ func captureRlimits() {
 	})
 }
 
+// setupUmask records the umask this process started with, which is the one the guest starts with, and makes the supervisor's own 0, so that a file it creates for the guest gets exactly the mode asked for.  The first call records; later ones change nothing.
+func setupUmask() {
+	umaskOnce.Do(func() { startupUmask = unix.Umask(0) })
+}
+
 // Bootstrap sets up the process environment and, if _SIMULACRA_FUNC is set, dispatches to the named registered function and exits.  Call it as the first statement in main() and TestMain().
 //
 // What it does:
-//   - Sets umask(0) and raises RLIMIT_NOFILE for the supervisor process.
+//   - Records the umask the process started with (the guest's), sets umask(0) for the supervisor, and raises RLIMIT_NOFILE for the supervisor process.
 //   - If _SIMULACRA_FUNC is set (re-exec'd test worker), dispatches to the registered function and calls os.Exit -- never returns in that case.
 //   - Phase 5 will add the --there-is-no-spoon shim check here as well.
 //
@@ -45,7 +52,7 @@ func Bootstrap() {
 
 func doStartup() {
 	captureRlimits() // must happen before the RLIMIT_NOFILE raise below
-	unix.Umask(0)
+	setupUmask()
 	var rl unix.Rlimit
 	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &rl); err == nil {
 		const maxNofile = 1048576

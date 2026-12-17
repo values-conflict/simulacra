@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/binary"
 	"log/slog"
+	"os/exec"
+	"sync"
 	"syscall"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
@@ -177,4 +179,19 @@ func (s *supervisor) finishInjection(hostPID int) {
 	s.displaced = nil
 	s.wantSubreaper = false
 	s.ptraceSyscall(hostPID, 0) //nolint:errcheck
+}
+
+// umaskMu serializes the changes startWithUmask makes to the process's umask, which other simulations in the same process may be making too.
+var umaskMu sync.Mutex
+
+// startWithUmask starts the guest with the umask simulacra itself was started with.  The supervisor's own umask is 0, so that a file it creates for the guest gets exactly the mode asked for, and a guest forked from it would inherit that and create files that anyone may write.  The umask belongs to the whole process, so it is the guest's only while the fork lasts, and the supervisor takes its 0 back afterwards.  A file the supervisor creates in another goroutine in that moment gets the guest's mask; none does today.  Phase 4's virtual umask, with every file creation made by the supervisor, makes this unnecessary.
+func startWithUmask(cmd *exec.Cmd, mask int) error {
+	umaskMu.Lock()
+	defer umaskMu.Unlock()
+	// ISOLATION: native umask of the supervisor process.
+	// Checked against: the isolation invariant -- a umask is per-process and reaches nothing outside the process.
+	// Safe because: it is put back to 0 before the lock is released, and the value set is the one simulacra itself was started with.
+	unix.Umask(mask)
+	defer unix.Umask(0)
+	return cmd.Start()
 }

@@ -84,6 +84,7 @@ type supervisor struct {
 	fatalCh    chan error    // receives at most one error: T_ptrace panic recovery or watchdog stall
 
 	preRaiseRlimits [16]unix.Rlimit
+	guestUmask      int // the umask the guest starts with: the one simulacra itself was started with
 
 	// pendingForkVirtualPID stores the virtual child PID at PTRACE_EVENT_CLONE so the parent's exit stop can rewrite RAX -- key: parentHostPID (int)
 	pendingForkVirtualPID sync.Map
@@ -93,7 +94,7 @@ type supervisor struct {
 }
 
 // Run forks and traces binary under the supervisor's ptrace control, returning once the initial process has exited and everything else with it.  The context controls the simulation's lifetime: cancelling ctx sends SIGKILL to all guest processes via PTRACE_O_EXITKILL and causes Run to return.
-func Run(ctx context.Context, sim *simulation.Simulation, preRaiseRlimits [16]unix.Rlimit, binary string, args []string) (*simulation.RunResult, error) {
+func Run(ctx context.Context, sim *simulation.Simulation, preRaiseRlimits [16]unix.Rlimit, guestUmask int, binary string, args []string) (*simulation.RunResult, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -105,6 +106,7 @@ func Run(ctx context.Context, sim *simulation.Simulation, preRaiseRlimits [16]un
 		runnerDone:      make(chan struct{}),
 		fatalCh:         make(chan error, 1),
 		preRaiseRlimits: preRaiseRlimits,
+		guestUmask:      guestUmask,
 	}
 
 	waits.join()
@@ -170,7 +172,7 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 	if cmd.Env == nil {
 		cmd.Env = []string{} // nil means empty, not "inherit supervisor environment"
 	}
-	if err := cmd.Start(); err != nil {
+	if err := startWithUmask(cmd, s.guestUmask); err != nil {
 		startErrCh <- err
 		return
 	}

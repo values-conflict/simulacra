@@ -32,6 +32,8 @@ const rlimitNofile = 7 // matches unix.RLIMIT_NOFILE on linux/amd64
 func init() { runtime.LockOSThread() }
 
 func TestMain(m *testing.M) {
+	// the umask the guests must start with, which Bootstrap records and then replaces with 0 for the supervisor
+	syscall.Umask(0o027)
 	// Bootstrap must be the first call: if _SIMULACRA_FUNC is set this process
 	// is a re-exec'd guest worker and Bootstrap will dispatch and os.Exit.
 	supervisor.Bootstrap()

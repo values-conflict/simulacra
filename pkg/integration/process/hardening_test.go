@@ -29,3 +29,29 @@ int main(void) {
 }
 `)
 }
+
+// The guest starts with the umask simulacra was started with, not the supervisor's own 0, so that what it creates is not writable by everyone.  TestMain starts this process with 027.
+func TestGuestStartsWithTheStartupUmask(t *testing.T) {
+	runCGuest(t, `
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+int main(void) {
+	mode_t mask = umask(0);
+	umask(mask);
+	if (mask != 027) { fprintf(stderr, "umask is %04o, want 0027\n", mask); return 10; }
+
+	char path[64];
+	snprintf(path, sizeof path, "/tmp/sim-umask-%d", (int)getpid());
+	int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0666);
+	if (fd < 0) return 12;
+	struct stat st;
+	fstat(fd, &st);
+	unlink(path);
+	if ((st.st_mode & 0777) != 0640) { fprintf(stderr, "created with %04o, want 0640\n", st.st_mode & 0777); return 13; }
+	return 0;
+}
+`)
+}
