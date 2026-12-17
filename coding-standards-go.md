@@ -367,6 +367,10 @@ Test behavior, not implementation.  Tests that reach into unexported fields or c
 
 Test the contract of a function: given these inputs, produce this output or error.  Do not test that a particular internal function was called (use `_test.go` stubs only when the external contract depends on the side effect).
 
+### The real user
+
+A test never assumes who the real user is: not that its uid is 1000, not that its gid equals its uid, not that a uid is below 65536, not that the user has a name or a home.  CI runs the test suite as root, as the runner's uid, and as an arbitrary uid and gid of 65536 and up, and a developer's own account is none of those, so a test that passes only for the account it was written on is found by the others.  Use `os.Getuid()` and `os.Getgid()` where the real ids matter, make the directories a test creates reachable by any user when a guest that runs as another virtual user must reach them, and keep values that stand for virtual ids (the guest's own identity, which the supervisor presents) apart from real ones.
+
 ### Mocking and fakes
 
 Mocks are often overused.  Before writing a mock, ask:
