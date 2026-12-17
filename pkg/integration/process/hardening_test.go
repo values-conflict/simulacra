@@ -3,6 +3,7 @@
 package process_test
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -267,6 +268,53 @@ int main(void) {
 		kill(child, SIGKILL);
 		waitpid(child, &status, 0);
 	}
+	return 0;
+}
+`)
+}
+
+// The supervisor raises its own open-file limit and gives the guest back the one it started with, so a guest sees what a program started in the same place would: here the 1024 that TestMain set before Bootstrap, not the raised million.
+func TestGuestSeesTheOpenFileLimitSimulacraStartedWith(t *testing.T) {
+	if startupNofile.Max < testNofileSoft {
+		t.Skip("the hard limit is below what the test starts from")
+	}
+	runCGuest(t, fmt.Sprintf(`
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/resource.h>
+
+int main(void) {
+	struct rlimit limit;
+	if (getrlimit(RLIMIT_NOFILE, &limit)) return 10;
+	if (limit.rlim_cur != %d) { fprintf(stderr, "soft limit %%lu, want %d\n", (unsigned long)limit.rlim_cur); return 11; }
+	if (limit.rlim_max != %d) { fprintf(stderr, "hard limit %%lu, want %d\n", (unsigned long)limit.rlim_max); return 12; }
+	/* what getrlimit says is the supervisor's record; the kernel enforces the real limit, which must have been given back as well */
+	if (fcntl(0, F_DUPFD, 2 * %d) >= 0) { fprintf(stderr, "a descriptor above the soft limit was allowed\n"); return 13; }
+	return 0;
+}
+`, testNofileSoft, testNofileSoft, startupNofile.Max, startupNofile.Max, testNofileSoft))
+}
+
+// vfork suspends the parent until the child execs, and the child shares its memory: with the supervisor following both, the parent is told the virtual PID, a failed exec leaves the child where it was, and the image that does exec is a supervised one (its shell sees PID 2).
+func TestVforkThenExecIsSupervised(t *testing.T) {
+	runCGuest(t, `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(void) {
+	pid_t child = vfork();
+	if (child == 0) {
+		execl("/no/such/program", "program", (char *)0); /* fails: the child is still the same supervised process */
+		execl("/bin/sh", "sh", "-c", "[ $$ = 2 ]", (char *)0);
+		_exit(127);
+	}
+	if (child != 2) { fprintf(stderr, "vfork returned %d, want virtual PID 2\n", child); return 10; }
+	int status;
+	if (waitpid(child, &status, 0) != child) return 11;
+	if (!WIFEXITED(status) || WEXITSTATUS(status)) { fprintf(stderr, "child status %d: the shell did not see PID 2\n", status); return 12; }
 	return 0;
 }
 `)

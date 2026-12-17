@@ -46,6 +46,33 @@ Practical rules learned while splitting:
 
 **Stopgaps, each with its successor:** `PRIO_USER` and `PRIO_PGRP` selectors (and the `ioprio` equivalents) fail EPERM until Phases 4 and 6, as do process group `fcntl` owners until Phase 6; priority-inheritance futexes fail ENOSYS pending a Phase 9 decision.  Host IDs still reach the guest through `SO_PEERCRED`, System V IPC (`shmctl`, `msgctl`, `semctl`), and the terminal's `TIOCGPGRP`/`TIOCSPGRP`/`TIOCGSID`, until Phase 6 (terminals and groups) and Phase 9 (sockets and IPC).  Robust mutexes work by swapping the host TID into held lock words just before the kernel releases them (`pkg/ptrace/robust_linux.go`).
 
+**Known gaps, found by review:**
+- A host PID is in guest memory for the instant between the kernel's write and the supervisor's rewrite (the `siginfo_t` of `waitid`, the credentials `recvmsg` returns, the `fcntl` lock and owner structures), visible to a sibling thread or a process sharing that memory.  The kernel can write only where the guest can, so a buffer the guest cannot see does not exist; `/proc` shows the same IDs (`/proc/self/status`) until Phase 6, so closing the window protects nothing before then.
+- `posix_trap` is a skeleton: the `ucontext64` layout and register helpers (unit-tested against the C library's own), a `SIGILL` handler that does nothing, and a `runSim` that returns "not yet implemented"; `pkg/loader` is empty and no `PtraceEngine` exists, so its CI job only proves it compiles.
+- The VirtualFD table holds the inherited descriptors 0, 1, and 2 and follows `clone` flags; nothing adds to it or reads it until Phase 2 tracks descriptors, so no guest-observable behaviour proves it.
+- The watchdog sees only thread-group leaders, because other threads are not in the process table: a stalled thread's goroutine goes unnoticed.
+- No test makes the tracer panic, so recovery to exit status 1 is untested; the watchdog's exit status 2 is covered by unit tests with injected timestamps only.
+- `signalfd` reports host PIDs in `ssi_pid` (for `SIGCHLD`, and for signals sent with `kill`).  Telling a `signalfd` from any other descriptor takes the descriptor table to say so, which Phase 2 begins to have, and the rest waits for Phase 6.
+- `timer_create` has the guest's thread ID in its `sigevent` replaced by the host's for the length of the call, so a sibling thread reading that memory then sees a host TID: the same window as `waitid`'s, and closed by the same Phase 6.
+- `RunRegisteredFunc` workers, which run the test binary as the guest, call `Bootstrap` inside the guest, which sets umask 0 and raises `RLIMIT_NOFILE` there, so they do not see the startup umask and limit that every other guest does.  Test support only.
+
+**Test coverage (the proof standard, added after review).**  Each row is unprovable by pass-through:
+
+| Guest | Pass-through gives | Phase 1 gives | Test |
+|---|---|---|---|
+| `getpid` in the initial process, a forked child, a `vfork`ed one, and after `exec` | host PIDs | virtual PIDs (1, 2, ...) | `process_test.go`, `TestVforkThenExecIsSupervised`, `TestCGuest` |
+| `clone(CLONE_UNTRACED)` | an unsupervised child with host PIDs | a supervised child | `TestCloneUntracedChildIsStillSupervised` |
+| `getpgid`, `getsid`, `setpgid`, `setsid` | host group and session IDs | virtual ones | `TestProcessGroupAndSessionIDsAreVirtual` |
+| `raise(SIGTRAP)`, `sigqueue`, `int3` | the signal | the signal | `TestSIGTRAPReachesTheGuest` |
+| `SIGSTOP` and the terminal stop signals, then `SIGCONT` | a parent told "stopped" about a running process | a stopped process, then a continued one | `TestJobControlStopsAndContinuesAGuest` |
+| `timer_create` with `SIGEV_THREAD` or `SIGEV_THREAD_ID` | EINVAL | the timer fires | `TestTimersSignalTheThreadsTheyName` |
+| `umask`, and a file created with mode 0666 | 0000, a world-writable file | the startup umask | `TestGuestStartsWithTheStartupUmask` |
+| the open-file limit | the raised million | the limit simulacra started with, enforced | `TestGuestSeesTheOpenFileLimitSimulacraStartedWith` |
+| open `/proc/PID/mem` of the supervisor read-write | succeeds (where Yama is 0) | refused | `TestGuestCannotOpenTheSupervisorsMemory` |
+| `clone` with a namespace flag, `unshare`, `setns`; a foreign ABI | the kernel's answer | ENOSYS, EINVAL, or EPERM | `namespaces_test.go`, `abi_test.go` |
+| a cancelled simulation | guests that outlive it | none left, and no goroutines | `TestCancelledSimulationLeavesNothingBehind`, `teardown_test.go` in `pkg/ptrace` |
+| `perf_event_open(pid -1)`, `madvise(MADV_HWPOISON)`, a hard-limit raise by a non-root guest | allowed on a privileged host | refused | `pkg/ptrace/hardening_test.go` |
+
 **Entry/exit pairing invariant:** `PTRACE_EVENT_EXEC` must not clear `AwaitingPassthroughExit`.  The `execve` exit stop still arrives and must pair with its entry; clearing it swaps every later entry and exit stop on the thread.
 
 ### Phase 2: Residual + read-only VFS

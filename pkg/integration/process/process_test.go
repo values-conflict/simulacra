@@ -31,9 +31,19 @@ const rlimitNofile = 7 // matches unix.RLIMIT_NOFILE on linux/amd64
 // guest functions that look at thread IDs expect to run on their process's first thread, where the main goroutine is only sure to stay if locked to it during init
 func init() { runtime.LockOSThread() }
 
+// testNofileSoft is the soft open-file limit this test process starts with when its hard limit allows; startupNofile is what it was set to.
+const testNofileSoft = 1024
+
+var startupNofile syscall.Rlimit
+
 func TestMain(m *testing.M) {
 	// the umask the guests must start with, which Bootstrap records and then replaces with 0 for the supervisor
 	syscall.Umask(0o027)
+	// the open-file limit the guests must start with, which Bootstrap raises for the supervisor
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &startupNofile); err == nil && startupNofile.Max >= testNofileSoft {
+		startupNofile.Cur = testNofileSoft
+		syscall.Setrlimit(syscall.RLIMIT_NOFILE, &startupNofile) //nolint:errcheck
+	}
 	// Bootstrap must be the first call: if _SIMULACRA_FUNC is set this process
 	// is a re-exec'd guest worker and Bootstrap will dispatch and os.Exit.
 	supervisor.Bootstrap()
