@@ -2,7 +2,11 @@
 
 package process_test
 
-import "testing"
+import (
+	"os"
+	"strings"
+	"testing"
+)
 
 // A guest that asks for a child its tracer will not see still gets one that is supervised: the child's own view of its PID is the virtual one, and so is what the parent is told.  Unsupervised, both would be host PIDs.
 func TestCloneUntracedChildIsStillSupervised(t *testing.T) {
@@ -178,6 +182,36 @@ int main(void) {
 	named._sigev_un._tid = 4242;
 	errno = 0;
 	if (timer_create(CLOCK_MONOTONIC, &named, &timer) != -1 || errno != EINVAL) { fprintf(stderr, "no such thread: errno %d\n", errno); return 14; }
+	return 0;
+}
+`)
+}
+
+// A guest cannot write the supervisor's memory through /proc: the supervisor's PID is plain to see in /proc/self/status, and where the kernel's ptrace scope lets a same-user process in (Yama 0), its /proc/PID/mem was open to a read-write open.
+func TestGuestCannotOpenTheSupervisorsMemory(t *testing.T) {
+	if scope, err := os.ReadFile("/proc/sys/kernel/yama/ptrace_scope"); err == nil && strings.TrimSpace(string(scope)) != "0" {
+		t.Skip("the kernel's ptrace scope already keeps a guest out of its ancestor; there is nothing for this test to show")
+	}
+	runCGuest(t, `
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(void) {
+	FILE *status = fopen("/proc/self/status", "r");
+	char line[256];
+	int parent = 0;
+	while (status && fgets(line, sizeof line, status))
+		if (sscanf(line, "PPid: %d", &parent) == 1) break;
+	if (parent <= 1) { fprintf(stderr, "no parent PID in /proc/self/status\n"); return 10; }
+
+	char path[64];
+	snprintf(path, sizeof path, "/proc/%d/mem", parent);
+	int fd = open(path, O_RDWR);
+	if (fd >= 0) { fprintf(stderr, "opened %s read-write\n", path); return 11; }
+	if (errno != EACCES && errno != EPERM) { fprintf(stderr, "open %s: %s\n", path, strerror(errno)); return 12; }
 	return 0;
 }
 `)
