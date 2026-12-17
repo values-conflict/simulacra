@@ -24,6 +24,7 @@ type injectedCall struct {
 type injection struct {
 	displaced syscall.PtraceRegs // the guest syscall being stood in for
 	pending   []injectedCall     // the head is in flight
+	want      uintptr            // the number of the call in flight
 }
 
 // loadCall points regs at the next call that wants to run, discarding those that do not, and reports whether there is one.
@@ -33,6 +34,7 @@ func (in *injection) loadCall(regs *syscall.PtraceRegs) bool {
 		if !ok {
 			continue
 		}
+		in.want = nr
 		regs.Orig_rax, regs.Rax = uint64(nr), uint64(nr)
 		for i, v := range args {
 			*argReg(regs, i) = v
@@ -88,7 +90,11 @@ func (s *supervisor) injectionExit(hostPID int) bool {
 		return false
 	}
 	in := v.(*injection)
-	if regs, err := s.ptraceGetRegs(hostPID); err == nil {
+	if regs, info, err := s.ptraceEntry(hostPID); err == nil {
+		if info.op != unix.PTRACE_SYSCALL_INFO_EXIT || syscallNumber(regs.Orig_rax) != in.want {
+			// the result below is meant to be this call's: a stop that is not its exit has the wrong one, and the rewind that follows would send the task to the wrong instruction
+			slog.Error("the stop taken for an injected call's exit is not it", "pid", hostPID, "op", info.op, "want", in.want, "orig_rax", int64(regs.Orig_rax), "rax", int64(regs.Rax), "rip", regs.Rip)
+		}
 		in.pending[0].finish(int64(regs.Rax))
 		in.pending = in.pending[1:]
 
