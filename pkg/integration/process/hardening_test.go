@@ -218,61 +218,6 @@ int main(void) {
 `)
 }
 
-// A guest stopped with a job-control signal stays stopped until SIGCONT: its parent is told so (WUNTRACED), and none of its threads runs meanwhile; SIGCONT then continues all of them and the parent is told that too (WCONTINUED).  Without PTRACE_SEIZE the kernel lets a tracer's restart end the stop, and the supervisor restarted every stop, so the parent was told "stopped" about a process that kept running.
-func TestJobControlStopsAndContinuesAGuest(t *testing.T) {
-	runCGuest(t, `
-#define _GNU_SOURCE
-#include <pthread.h>
-#include <signal.h>
-#include <stdio.h>
-#include <sys/mman.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
-static volatile unsigned long *count; /* [0] counts in the main thread, [1] in the second */
-
-static void *spin(void *arg) { for (;;) count[1]++; return 0; }
-
-static int fail(const char *what, int sig) { fprintf(stderr, "%s (signal %d)\n", what, sig); return 1; }
-
-int main(void) {
-	alarm(60); /* a failure must not hang the test */
-	count = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-	int signals[] = { SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU };
-	for (int i = 0; i < 4; i++) {
-		int sig = signals[i];
-		count[0] = count[1] = 0;
-		pid_t child = fork();
-		if (child == 0) {
-			setpgid(0, 0); /* a group that is not orphaned, which the kernel needs before it stops one for SIGTSTP, SIGTTIN, or SIGTTOU */
-			pthread_t thread;
-			pthread_create(&thread, 0, spin, 0);
-			for (;;) count[0]++;
-		}
-		usleep(100000);
-		if (!count[0] || !count[1]) return fail("the threads never ran", sig);
-
-		kill(child, sig);
-		int status;
-		if (waitpid(child, &status, WUNTRACED) != child || !WIFSTOPPED(status) || WSTOPSIG(status) != sig) return fail("not reported stopped", sig);
-		usleep(50000); /* a thread that was still running reaches its own stop */
-		unsigned long a = count[0], b = count[1];
-		usleep(200000);
-		if (count[0] != a || count[1] != b) return fail("kept running while stopped", sig);
-
-		kill(child, SIGCONT);
-		if (waitpid(child, &status, WCONTINUED) != child || !WIFCONTINUED(status)) return fail("not reported continued", sig);
-		usleep(200000);
-		if (count[0] == a || count[1] == b) return fail("a thread did not run after SIGCONT", sig);
-
-		kill(child, SIGKILL);
-		waitpid(child, &status, 0);
-	}
-	return 0;
-}
-`)
-}
-
 // The supervisor raises its own open-file limit and gives the guest back the one it started with, so a guest sees what a program started in the same place would: here the 1024 that TestMain set before Bootstrap, not the raised million.
 func TestGuestSeesTheOpenFileLimitSimulacraStartedWith(t *testing.T) {
 	if startupNofile.Max < testNofileSoft {

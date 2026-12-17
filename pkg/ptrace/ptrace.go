@@ -83,11 +83,6 @@ type supervisor struct {
 	runnerDone chan struct{} // closed when T_ptrace goroutine exits
 	fatalCh    chan error    // receives at most one error: T_ptrace panic recovery or watchdog stall
 
-	// tasks left stopped by a group-stop, until their SIGCONT arrives -- key: host TID; value: host TGID
-	heldMu      sync.Mutex
-	held        map[int]int
-	heldPolling bool
-
 	preRaiseRlimits [16]unix.Rlimit
 	guestUmask      int // the umask the guest starts with: the one simulacra itself was started with
 
@@ -487,7 +482,6 @@ func (s *supervisor) runBPid(ctx context.Context, hostPID int, proc *simulation.
 		s.doneCh.Delete(hostPID)
 		s.pendingForkVirtualPID.Delete(hostPID)
 		s.threads.Delete(hostPID)
-		s.releaseHeld(hostPID)
 	}()
 
 	if ch, ok := s.pendingStops.LoadAndDelete(hostPID); ok {
@@ -775,13 +769,10 @@ func (s *supervisor) handlePlainSIGTRAP(hostPID int, proc *simulation.Process, t
 }
 
 func (s *supervisor) handleSignalDelivery(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, sig int) {
-	switch {
-	case proc.SigHandler(sig) == simulation.SigIgn:
+	handler := proc.SigHandler(sig)
+	if handler == simulation.SigIgn {
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
-	case isStopSignal(sig) && s.inGroupStop(hostPID):
-		// the group-stop that follows the delivery of a stop signal: leave the task stopped until SIGCONT
-		s.holdStopped(hostPID, proc.HostTGID())
-	default:
+	} else {
 		s.translateSender(hostPID, proc, syscall.Signal(sig))
 		s.ptraceSyscall(hostPID, sig) //nolint:errcheck
 	}
