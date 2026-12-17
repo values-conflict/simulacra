@@ -1398,6 +1398,40 @@ Goroutine B_pid (NOT locked to any OS thread, one per guest thread):
 
     **CRITICAL: do NOT call `cmd.Wait()` on plugin `exec.Cmd` instances, AND do NOT call `cmd.Wait()` on the initial guest's `exec.Cmd` either.** The supervisor's `wait4(-1, WALL)`  loop already consumed ALL exit events (including the initial guest's).  Calling `cmd.Wait()`  after the event is reaped returns `ECHILD` and may corrupt cleanup logic.  After `cmd.Start()`, discard the `*exec.Cmd` reference (keep only `cmd.Process.Pid`) -- do NOT retain it for a later `cmd.Wait()`.  Go's GC finalizer for `*os.Process` may also trigger `Release()` which is safe on Linux, but retaining the `*exec.Cmd` in scope risks an accidental `cmd.Wait()`  call.  For the initial guest: record `cmd.Process.Pid` as the guest's initial hostPID and then drop the `cmd` variable.  Plugin processes must be registered by PID in the plugin registry so goroutine A can identify them; initial guest PID is similarly tracked via `Simulation.Processes`.
 
+### Architectures and ABIs
+
+Every guest syscall is read through the ABI it entered the kernel by.  What the guest must be able to run, in order of commitment:
+
+1. **The host's native 64-bit ABI:** x86-64 today, and arm64 (Phase 2.5).
+2. **32-bit ABIs on hosts that run them:** i386 on x86-64, arm32 on arm64 (Phase 2.75).  Required.
+3. **32-bit on hosts that cannot run it** (a kernel without 32-bit emulation, a CPU that cannot run AArch32), through an emulator: if that proves achievable (Phase 2.75).
+4. **Foreign architectures** (arm64 programs on an x86-64 host, and the like), through `binfmt_misc` emulators such as qemu-user (§Foreign architecture binaries), in Phase 2.75 with the 32-bit ABIs, since both need the exec path to change; if the emulator route proves blocked, it becomes a phase of its own.
+
+**Why a table belongs to an ABI.**  A number names a different call in each ABI, so one ABI's number read in another's table is the supervisor taking one call for another and letting the kernel act on the host (i386 `mount` is 21; 21 is `access` on x86-64).  arm64 uses the generic table, which has no `open`, `stat`, `fork`, or `dup2`, only their `*at` and `clone` forms; i386 numbers everything differently again and multiplexes some calls (`socketcall`, `ipc`).
+
+**Invariants, in every phase:**
+
+- The ABI of a syscall is what the kernel reports for that entry (`PTRACE_GET_SYSCALL_INFO`'s `arch`, and the x32 bit), never a property of the process: a 64-bit process can enter by `int $0x80`, and `execve` changes what a process is.
+- A syscall of an ABI with no table fails ENOSYS before anything reaches the kernel (§fakeroot and Permission Virtualization, "Reading a syscall as the kernel does").  Adding an ABI means adding its table; nothing is passed through for lack of one.
+- The syscall census (§--unknown-syscall flag) is per ABI: every known call of every supported ABI is classified.
+- Nothing outside the per-architecture files names a syscall number or a register.
+
+**The seam** (Phase 2.5):
+
+- A traced thread has an ABI value that says which call a number names, which registers carry the number, the arguments, and the result (x86-64 reads them with `PTRACE_GETREGS`; arm64 by `PTRACE_GETREGSET` with `NT_PRSTATUS`, and sets the number with `NT_ARM_SYSTEM_CALL`), how wide a guest pointer is, and how the structures the supervisor reads and writes in guest memory are laid out (`stat`, `iovec`, `msghdr`, `sigaction`, the `timespec`s).
+- Handlers are keyed by the call, not the number: a legacy x86-64 call and the general form it aliases are one handler.
+- Per-architecture code lives in build-tagged files, as §Non-Linux frontend (the hardline path) already prescribes for the `posix_trap` frontend.
+- Guest memory is reached only through the ABI: the pointer width and the layout of every structure the supervisor reads or writes there (`epoll_event` and `struct stat` already differ between the two native ABIs) belong to it, never to a handler.
+- A second ABI of a different shape (arm64) is part of the seam's definition of done, and so is width, which no native ABI exercises: until a 32-bit ABI lands (Phase 2.75) a test-only ABI with 32-bit pointers proves it.  An abstraction with one implementation takes that implementation's shape.
+
+**Emulated programs.**  To the kernel a program run by a `binfmt_misc` emulator is the emulator: a native process whose syscalls are the host ABI's, made on the guest's behalf.  Supervising it needs no table of its own, and neither does a 32-bit program on a host that cannot run one (qemu-i386 is a 64-bit program).  What does need design:
+
+- **The exec path.**  It leaves another architecture's programs to the kernel's `binfmt_misc` and refuses 32-bit ones (ENOEXEC), so it must learn when an emulator will take a program.  The registrations belong to the host kernel, so it learns by trying, never by comparing versions.
+- **The emulator's own footprint.**  Its reads of `/proc/self`, its re-execution of itself, and its `seccomp()` calls pass through the virtual path as though the guest made them, and the name it sees for the program (`argv[0]`, `AT_EXECFN`, `/proc/self/exe`) is a host path, repaired as for a guest's own loader (§Program interpreters).
+- **Values the emulator decides.**  `uname`'s machine name is one (§--uname-machine flag), and is not the supervisor's to override.
+
+32-bit and the emulator route are Phase 2.75.
+
 ### Watchdog (liveness monitoring)
 
 The dangerous deadlock is a stalled B_pid goroutine, not T_ptrace.  A stalled B_pid fills its buffered dispatchCh; T_ptrace then blocks on send, freezing ALL other guests.  The watchdog monitors per-B_pid liveness, not T_ptrace liveness.
@@ -3253,14 +3287,14 @@ Phases 1-7 share one invariant for ordinary file opens: **the guest's own kernel
 
 **The task's own `/proc` links:** `/proc/self/cwd`, `root`, and `exe` (and their `thread-self` and numeric spellings for the calling task) lead where the guest's view says, since the kernel's working directory stays where the process started, its root is the host's, and its executable may be a loader.  Other processes' links are the host's until Phase 6.
 
-**Reading a syscall as the kernel does** (`pkg/ptrace/abi_linux.go`): the number is the low 32 bits of the register, and only the native 64-bit table is supervised.  The 32-bit entry points, which any 64-bit process can use (`int $0x80`), and x32 number their calls differently, so the supervisor would take them for other calls and let the kernel act on the host; all fail ENOSYS.  Telling them apart takes `PTRACE_GET_SYSCALL_INFO` (Linux 5.3).  Under Phase 5 the BPF filter owes the same check of `seccomp_data.arch` and the x32 bit.  `io_uring_setup` fails ENOSYS, since a ring does its I/O where no syscall stop sees it.
+**Reading a syscall as the kernel does** (`pkg/ptrace/abi_linux.go`): the number is the low 32 bits of the register, and only the native 64-bit table is supervised.  The 32-bit entry points, which any 64-bit process can use (`int $0x80`), and x32 number their calls differently, so the supervisor would take them for other calls and let the kernel act on the host; all fail ENOSYS.  Telling them apart takes `PTRACE_GET_SYSCALL_INFO` (Linux 5.3).  Phase 2.5 turns "the native table" into a table per supported ABI (§Architectures and ABIs); an ABI with no table fails ENOSYS all the same.  Under Phase 5 the BPF filter owes the same check of `seccomp_data.arch` and the x32 bit.  `io_uring_setup` fails ENOSYS, since a ring does its I/O where no syscall stop sees it.
 
 **Program interpreters** (`pkg/ptrace/exec_linux.go`): the kernel looks up a `#!` line's interpreter and an ELF program's `PT_INTERP` loader by itself, which would be on the host.  The supervisor resolves both in the guest's view; one missing there is ENOENT whatever the host holds.
 
 - **Scripts:** the supervisor builds the argument vector the kernel would (interpreter, its one optional argument, the script as named, the rest), following scripts that name scripts to the kernel's limit.
 - **ELF loaders:** when the guest's loader is the very file the host holds at that path, the kernel loads it, as in a plain `simulacra run`.  Otherwise the supervisor runs the guest's loader on the program (`loader --argv0 NAME PROGRAM ...`; without `--argv0`, as before glibc 2.33, the program sees its path as `argv[0]`).  The loader must itself be a 64-bit ELF with no loader (ELIBBAD), and must be able to read the program: execute-only is not enough, and a program with no path (a `memfd`) cannot be run this way (ENOENT).
 - **What shows through:** the supervisor repairs the task name and `/proc/self/exe`.  `/proc/PID/cmdline` shows the loader's invocation, and the auxiliary vector's `AT_EXECFN` the loader's host path, until Phase 6.
-- **A program the supervisor cannot read** fails EACCES, and a **32-bit program** ENOEXEC: neither could be supervised.
+- **A program the supervisor cannot read** fails EACCES, and a **32-bit program** ENOEXEC: neither could be supervised yet (§Architectures and ABIs).
 - **Rejected:** a loader of our own, as `proot` has (more faithful, far more code); patching `PT_INTERP` in a copy of the program; a real mount namespace (unavailable).
 - **Known race:** a guest can rewrite a `memfd` between the supervisor reading it and the kernel executing it (TODO.md).
 
@@ -7097,7 +7131,11 @@ io_uring in our context: we can implement the interface, backing operations agai
 
 ### Foreign architecture binaries
 
-Foreign-arch binaries (ARM64, RISC-V, etc.) running on x86_64 hosts use `qemu-user-static` for CPU instruction translation.
+**Planned, not a side quest:** foreign architectures and 32-bit guests are part of the plan; §Architectures and ABIs holds the requirement and what it asks of the core, and this section the emulator mechanics.
+
+Foreign-arch binaries (ARM64, RISC-V, etc.) running on x86_64 hosts use qemu-user for CPU instruction translation.
+
+**Packaging** (checked against the Debian and Ubuntu archives, December 2026): `qemu-user` carries the static binaries since qemu 9.1, and `qemu-user-binfmt` registers them with `binfmt_misc`.  `qemu-user-static` is a compat package in Debian 13, is gone from Debian 14 (forky) and from Ubuntu 25.10 and 26.04, where `qemu-user-binfmt` provides the name, and is still a separate package in Ubuntu 24.04, which conflicts with `qemu-user-binfmt`.  `qemu-user-binfmt` exists in all of them, so it is the package to name.
 
 **The qemu-binfmt limitation** (documented by Tianon Gravi, the canonical docker-in-docker maintainer and simulacra author): `qemu-user-static` under `binfmt_misc` fails for complex programs like `dockerd` because:
 
@@ -7288,7 +7326,7 @@ Non-Linux (trap frontend):
   SIGILL/SEH/Mach --> [PtraceEngine] --> same Simulation
 ```
 
-**Cross-arch guests:** For foreign-architecture guests (ARM64 Linux on x86-64 macOS), CPU emulation is required.  The trap frontend delegates to `qemu-user-static`; syscall dispatch hooks into the emulator's syscall path.  Linux ABI layer unchanged.  Overhead 10-100× vs native.
+**Cross-arch guests:** For foreign-architecture guests (ARM64 Linux on x86-64 macOS), CPU emulation is required.  The trap frontend delegates to qemu-user; syscall dispatch hooks into the emulator's syscall path.  Linux ABI layer unchanged.  Overhead 10-100× vs native.
 
 **Implementation phasing:**
 

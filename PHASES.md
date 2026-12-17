@@ -74,43 +74,110 @@ Practical rules learned while splitting:
 
 **Entry/exit pairing invariant:** `PTRACE_EVENT_EXEC` must not clear `AwaitingPassthroughExit`.  The `execve` exit stop still arrives and must pair with its entry; clearing it swaps every later entry and exit stop on the thread.
 
-### Phase 2: Residual + read-only VFS
+### ~~Phase 2: Residual + read-only VFS~~
 
-**Status:** not complete: CI has not run it.
-
-`pkg/vfs`: the `inode` Residual database (format version 1, strict version-validated parse, deterministic marshal, atomic persist as a read-modify-write that adopts what others did to the file, and a stat-signature `Refresh` the VFS runs at every resolution so the guest sees outside changes (a file that cannot be adopted leaves the last good copy in service and fails writes with EIO until it is usable), whiteout/opaque + xattr records), the `upper` DirBackend (`os.Root`-confined host directory, COW `CopyFrom`), the mount table with overlay-union resolution (later-declared overlay = upper, opaque suppresses only lower *contents*), intermediate-symlink following (40 hops, ELOOP, `..` applied to resolved paths and capped at the virtual root), synthetic `/dev` (devtmpfs), merged `getdents64`/`getdents`, stat/statx synthesis (`struct statx` is the kernel ABI as `golang.org/x/sys/unix` defines it).  `pkg/simulation`: `BuildVFS`, the guest fd table, refcounted dir cursors.  `pkg/ptrace`: VFS handlers for `open`/`openat`/`openat2`, `creat`, `chdir`/`fchdir`/`getcwd`, `getdents`/`getdents64` (cursor-backed), `newfstatat`/`stat`/`lstat`/`statx`/`fstat`, `readlink`/`readlinkat`, `access`/`faccessat`/`faccessat2`, `statfs` and the extended attribute readers, execve SUID/SGID transitions, script interpreters and ELF loaders resolved in the guest's view, unix socket destinations (`connect`, `sendto`, `sendmsg`, `sendmmsg`; `bind` to a path is EROFS), descriptor tracking, and scratch memory for substituted paths, argument vectors, and socket addresses; every change to the tree is refused, by path or through a descriptor (the kernel is asked what a descriptor leads to: the table cannot say), as are the `ioctl`s that change a file; syscalls naming files that the VFS does not serve (mounts, `chroot`, file handles, `fanotify`, and the like) fail as where the facility is missing.  `openat2` `RESOLVE_` flags, extended attributes recorded in a Residual, the `nodev`, `noexec`, and `nosuid` mount flags, and a process's own `/proc` links to its working directory, root, and executable are answered in the guest's view.  CLI: `--root` (exactly one non-overlay `dst=/` bind), `--overlay`, `--user UID:GID` (default `0:0`), `--workdir`, `--read-only`; `--in-memory` is refused until Phase 3.  The initial command is looked up in the guest's view.
+`pkg/vfs`: the Residual database (`inode`: format version 1, atomic read-modify-write persistence, and a stat-signature `Refresh` at every resolution so that the guest sees outside changes, a file that cannot be adopted leaving the last good copy in service and failing writes with EIO), the `upper` directory backend (`os.Root`-confined, with copy-up), the mount table with overlay-union resolution, symlink and `..` resolution, a synthetic `/dev`, merged directory listings, and `stat`/`statx` synthesis with the Residual overlaid.  `pkg/ptrace`: every path-taking syscall anchored in the guest's view and either answered by the supervisor or passed through with the host path substituted, one that cannot be failing; every change to the tree refused, by path or through a descriptor, as are the `ioctl`s that change a file; script interpreters, ELF loaders, and unix socket destinations resolved in the guest's view; SUID/SGID transitions at `execve`; and scratch memory for the substitutions.  CLI: `--root`, `--overlay`, `--user`, `--workdir`, `--read-only`.
 
 **Goal:** every read the guest performs returns the *virtual* answer, not the host's -- `stat` under `--user 0:0` reports the recorded ownership, `ls` omits whiteout-ed entries, `cat` of a root-only file as a non-root guest fails EACCES even though the real kernel would allow it, setuid binaries transition credentials, and `--root` confines resolution to the configured rootfs.  "Read-only" means the guest cannot change anything through the VFS.  The write side of fakeroot is Phase 4: until then the `setuid` family never reaches the host and succeeds only where it changes nothing, so a setuid program that then changes its identity itself, as `sudo` and `su` do, gets EPERM.
 
-**Test coverage targets:**
+**Proof:** Tier 2, pass-through-differential (`pkg/integration/vfs`), each row unprovable by pass-through, plus the plain read-path smoke (`ls -la /`, `stat /`, `cat` of an overlay file).  Coverage of the implemented surface: 100% `inode`, 99.7% `vfs`, 96.4% `upper`, with five accepted exceptions marked `coverage exception` in the code, since reaching them takes a concurrent change or a failing call that a test cannot arrange without a seam added for it.
 
-- `pkg/vfs/inode`, `pkg/vfs/upper`, and `pkg/vfs` (implemented surface): 100% but for the exceptions below, including the full Residual write cycle (Set → Save → reload) and failure paths (version refusal, corrupt JSON, a write that fails partway; a failing rename shares that error handling and has no test of its own); 30+ table-driven path-resolution cases.  Measured: 100% `inode`, 99.7% `vfs`, 96.4% `upper`.
-  - Accepted exceptions, each marked `coverage exception` in the code, because reaching them takes a concurrent change or a failing call that a test cannot arrange without a seam added for it: five statements (an entry replaced between `lstat` and `readlink`; closing a layer; the `stat`, `close`, and set-times of a copy-up) and the empty branch for an entry vanishing during a listing
-- Tier 2, pass-through-differential (`pkg/integration/vfs`), each row unprovable by pass-through:
-
-  | Guest | Pass-through would give | Phase 2 gives |
-  |---|---|---|
-  | `stat` of a file a Residual re-owns | real host metadata | recorded uid/gid/mode |
-  | `ls` with a recorded whiteout | lists the name | omits it; `stat` is ENOENT |
-  | reading a file recorded 0600 for another user | succeeds | EACCES |
-  | `ls /dev` in a root with no `/dev` | ENOENT | synthetic devices with specified modes and numbers |
-  | `ls` under an overlay | one layer | the merged union, upper wins |
-  | `id` under `--user 0:0` | the host user | 0, with supplementary groups |
-  | running a file recorded setuid | no transition | the recorded identity |
-  | listing a layer root with a Residual | shows the file | hides it (ENOENT to read, EACCES to create) |
-  | changing a file through a descriptor it may only read | succeeds | EROFS, by every route to a descriptor |
-
-- Plus the plain read-path smoke: `ls -la /`, `stat /`, `cat` of an overlay file
-- CI backends: HostNative
+| Guest | Pass-through would give | Phase 2 gives |
+|---|---|---|
+| `stat` of a file a Residual re-owns | real host metadata | recorded uid/gid/mode |
+| `ls` with a recorded whiteout | lists the name | omits it; `stat` is ENOENT |
+| reading a file recorded 0600 for another user | succeeds | EACCES |
+| `ls /dev` in a root with no `/dev` | ENOENT | synthetic devices with specified modes and numbers |
+| `ls` under an overlay | one layer | the merged union, upper wins |
+| `id` under `--user 0:0` | the host user | 0, with supplementary groups |
+| running a file recorded setuid | no transition | the recorded identity |
+| listing a layer root with a Residual | shows the file | hides it (ENOENT to read, EACCES to create) |
+| changing a file through a descriptor it may only read | succeeds | EROFS, by every route to a descriptor |
 
 **Notes:**
 
-- Gaps that remain, with the phase that closes each: the supervisor is non-dumpable, so path substitution through `/proc/<its pid>/fd/N` fails EACCES where it is needed: for opening `/dev/stdout`, `/dev/stderr` or `/proc/self/fd/N` for writing, for changing the owner, mode or times of a descriptor that is not a file of the tree (a pipe, a memfd, a standard descriptor), and for connecting to a unix socket whose host path is longer than an address holds (TODO.md; Phase 8); a descriptor received through `SCM_RIGHTS` is untracked, so paths relative to it fail EBADF and its metadata and attributes are the host's (Phase 8); `/proc` is the host's, so exposing it in a private root is not confinement (Phase 6); `SO_PEERCRED` reports host IDs, and System V IPC and POSIX message queues are the host's (Phase 9); unlisted syscalls pass through, so `--root` is not yet a security boundary (Phase 5); the Landlock backstop is not built (Phase 5).
+- Gaps that remain, with the phase that closes each: the supervisor is non-dumpable, so path substitution through `/proc/<its pid>/fd/N` fails EACCES where it is needed: for opening `/dev/stdout`, `/dev/stderr` or `/proc/self/fd/N` for writing, for changing the owner, mode or times of a descriptor that is not a file of the tree (a pipe, a memfd, a standard descriptor), and for connecting to a unix socket whose host path is longer than an address holds (accepted until `SECCOMP_IOCTL_NOTIF_ADDFD` replaces the substitution in Phase 8, rather than leave the supervisor's memory and the layer roots' directory handles open to the guest; `/dev/stdout` is where container images send their logs, so this is a known gap, not a narrow one); a descriptor received through `SCM_RIGHTS` is untracked, so paths relative to it fail EBADF and its metadata and attributes are the host's (Phase 8); `/proc` is the host's, so exposing it in a private root is not confinement (Phase 6); `SO_PEERCRED` reports host IDs, and System V IPC and POSIX message queues are the host's (Phase 9); unlisted syscalls pass through, so `--root` is not yet a security boundary (Phase 5); the Landlock backstop is not built (Phase 5).
 - **Deviation from spec:** substitutes go in scratch memory rather than over the guest's strings; `openat2` runs as `openat` once the supervisor has applied its restrictions; `sendmmsg` sends one message per call.
 - **AT_FDCWD duality:** gcc zero-extends the 32-bit `AT_FDCWD` (0xffffff9c) into the 64-bit register; the supervisor must compare `int32(dirfd) == int32(AT_FDCWD)`, or relative opens silently revert to host-cwd passthrough.  glibc's `opendir()` is built on `open(2)`, so the plain form goes through the same handler as `openat`.
 - **Entry/exit pairing invariant:** `PTRACE_EVENT_EXEC` must *not* clear `AwaitingPassthroughExit` -- the execve's EXIT stop still arrives after the exec event and must pair with its entry.  Clearing it entry/exit-swaps every subsequent syscall on the thread (the bug behind the spurious-uid SUID report and rax=-30 on every syscall in the exec'd image).
-- CWD virtualization: the initial kernel cwd comes from `--workdir` (or, when unset, a reverse lookup of the host cwd through the non-overlay bind mounts -- longest `Source` prefix wins, newest declaration breaks ties, implicit `src=/,dst=/` is the fallback), resolved through the VFS.  An *explicit* `--workdir` that does not resolve is kept as-is: WARN, the kernel cwd is set to a placeholder, and relative syscalls answer ENOENT (the virtual cwd remains unresolvable).  An *implicit* miss falls back to `/` (WARN).  Exec'd images inherit the per-process virtual CWD.
+- **Working directory:** the initial kernel cwd comes from `--workdir`, or when unset a reverse lookup of the host cwd through the non-overlay bind mounts (longest `Source` prefix wins, newest declaration breaks ties, implicit `src=/,dst=/` is the fallback).  An *explicit* `--workdir` that does not resolve is kept as-is (WARN; relative syscalls answer ENOENT); an *implicit* miss falls back to `/` (WARN).  Exec'd images inherit the per-process virtual cwd.
 - The fakeroot read-side (fake UID/GID) landed here rather than in its own phase because it is unprovable in isolation: `id` returning 0 is a register rewrite, and fake credentials only become observable where something consults them -- the stat overlay and the permission checks.  The write side (setuid family, chown/chmod permission rules, guest-syscall-driven Residual mutation, COW on write-open) is Phase 4.
+
+### Phase 2.5: Architecture seam + arm64
+
+**Status:** not started.
+
+Numbered 2.5 so that no later phase is renumbered (that takes the repo-wide audit above).
+
+**Goal:** the supervisor reads every syscall through the ABI it entered the kernel by, and arm64 passes the demonstrations and smoke lines that x86-64 does, in CI on arm64.  Nothing a guest can observe changes on x86-64.
+
+**Why here:**
+
+- arm64 must be supported, so the port is owed, and it only gets dearer: `pkg/ptrace` names x86-64 registers and syscall numbers throughout (87 compile errors in 12 files on `GOARCH=arm64`, measured when this phase was planned), and every phase after this one adds handlers.
+- Phase 3's data-I/O path reads and writes structures in guest memory, and Phase 5's syscall census is per ABI by construction; written against one ABI first, each would be done twice.
+- 32-bit guests and emulated foreign architectures come next (Phase 2.75).  A seam designed against one table takes that table's shape, so a second, different table arrives with it: arm64 differs in every way that matters but one (no legacy calls, only the `*at` forms; registers reached through regsets, not `PTRACE_GETREGS`; other numbers and argument registers; other layouts, `struct stat` among them).  What arm64 does not exercise is width, so that is proven by a test-only ABI with 32-bit pointers and `long`s.
+- 27 calls of `readMem` and `writeMem` in 12 files of `pkg/ptrace`, and about 15 kernel structures decoded at fixed offsets and sizes (`msghdr` and its relatives, `robust_list_head`, `flock`, `sigevent`, `siginfo`, `xattr_args`, and the like), each with x86-64's widths and layouts (the comments say "(amd64)"; counted by hand when this phase was planned).  Rewriting them for arm64's layouts and again for 32-bit's widths would touch every one twice, so they are made ABI-generic once, here.
+
+Implementation -- see DESIGN.md §Architectures and ABIs for the specification:
+
+- an ABI value for each traced thread, taken from the `arch` the kernel reports for each syscall entry: the call a number names, the registers that carry the number, arguments, and result, the width of a guest pointer, and the layout of the structures read and written in guest memory
+- handlers keyed by call, not by number, so that a legacy x86-64 call and the general form it aliases are one handler; nothing outside the per-architecture, build-tagged files names a syscall number or a register
+- guest memory reached only through the ABI: every structure, pointer array, and address the handlers read or write is accessed through the ABI's pointer width and layouts, with no offset or width written at a handler
+- the x86-64 table moved behind the seam with no change of behavior: the whole existing suite passing unchanged is the proof
+- the arm64 table: the generic syscall table, registers by `PTRACE_GETREGSET` (`NT_PRSTATUS`, and `NT_ARM_SYSTEM_CALL` to change the number)
+- the foreign-ABI refusal of Phase 1 restated as "an ABI with no table", unchanged in effect
+- `pkg/seccomp`: the allow list per architecture (`AUDIT_ARCH_AARCH64`), with a test that every call of an ABI's table is classified
+- CI: an arm64 leg on the hosted `ubuntu-26.04-arm` runner, the arm64 image that matches the 26.04 that `ubuntu-latest` is for the amd64 legs today (arm64 images have no `latest` alias, so it is bumped by hand when `ubuntu-latest` moves), running what the amd64 legs run, the smoke step and the Docker confinement levels included, so that the port cannot rot unseen
+
+**Test coverage targets:**
+
+- the seam's implemented surface (ABI tables, register access, guest-memory access): 100%, by the usual rule above
+- guest-memory access through a test-only ABI with 32-bit pointers and `long`s and offsets of its own, so that no handler is width-generic only on paper before a real 32-bit ABI exists
+- a table test: every call a handler knows has a number in each registered table, or is recorded as absent from it (the legacy calls, on arm64)
+- Tier 2: the Phase 1 and Phase 2 demonstrations and smoke lines, unchanged, on arm64; the foreign-ABI refusal (`abi_test.go`) on each ABI the host can enter by
+- CI backends: HostNative, on x86-64 and arm64
+
+**Planned, and shaped by now (none of it built in this phase):**
+
+- 32-bit ABIs are Phase 2.75, and the seam is built for them: pointer width and layouts are the ABI's (above), and a process's ABI is not fixed (a 64-bit process can enter by `int $0x80`, and `execve` can change it), so the ABI is read at every syscall entry and never remembered per process.
+- foreign architectures through `binfmt_misc` emulators are Phase 2.75 too: to the kernel an emulated program is the emulator, a native process, so the seam needs nothing of its own for it.  See DESIGN.md §Foreign architecture binaries.
+
+### Phase 2.75: 32-bit and foreign-architecture guests
+
+**Status:** not started.
+
+Numbered 2.75 for the same reason as 2.5.
+
+**Goal:** a 32-bit program runs under the supervisor on a host that can run it (i386 on x86-64, arm32 on arm64), every syscall it makes is read through its own ABI's table, and a program of another architecture runs through a `binfmt_misc` emulator where the host has one, which also serves 32-bit programs on hosts that cannot run them.  The Phase 1 and Phase 2 demonstrations hold for each as they do for a native 64-bit program.
+
+**Why here:**
+
+- 32-bit guests must be supported, most of all on 64-bit hosts that also run 32-bit, and the seam of Phase 2.5 is only proven once the ABI varies *within* a process: a 64-bit process can enter by `int $0x80`, and `execve` can change a process's ABI.
+- The handlers read structures from guest memory through the ABI already (Phase 2.5, proven with a test-only 32-bit ABI), so the handlers of Phase 3 on are written once; what this phase adds is what 2.5 could not prove without a real 32-bit task.
+- Native 32-bit is a phase of its own, not part of 2.5, because it is a new risk island: the supervisor first meets a task whose ABI differs from what it expects, a process that changes ABI at `execve`, the registers a compat task has through `ptrace`, and a CI proof (arm32) that may not be available, and none of that should hold the arm64 port, or its proof of no change on x86-64, hostage.
+- The emulator route belongs with it, not later: it needs the same change to the exec path (today another architecture's programs are left to the kernel and 32-bit ones are ENOEXEC), and an emulator is how a 32-bit program runs on a host with no 32-bit support at all.  It is the cheaper half, since the emulator is a native process and the supervisor's existing table reads its syscalls.  If it proves blocked it splits off as a phase of its own, by the rules above, and is not dropped.
+
+Implementation -- see DESIGN.md §Architectures and ABIs:
+
+- the 32-bit tables behind the seam: i386 on x86-64 hosts, arm32 on arm64 hosts, each with its `seccomp_data.arch` value
+- the calls an ABI multiplexes (`socketcall` and `ipc` on i386) unpacked into the calls they carry, so that each is handled once
+- the registers of a 32-bit task as the 64-bit host's `ptrace` presents them, and the real 32-bit pointer width and layouts behind Phase 2.5's guest-memory access, in place of its test-only ABI
+- the exec path: a 32-bit program is no longer ENOEXEC where the host can run it, and the supervisor learns whether the host can by trying, never by comparing versions
+- an ABI with no table (x32, or a 32-bit ABI the host cannot enter by) still fails ENOSYS, as the Phase 1 invariant has it
+- the emulator route, for foreign architectures and for 32-bit on hosts that cannot run it: the exec path learns when an emulator will take a program, again by trying, and where the host has no registration runs the emulator as DESIGN.md §Foreign architecture binaries specifies; the name the emulator sees for the program (`argv[0]`, `AT_EXECFN`, `/proc/self/exe`) is repaired as for a guest's own loader; the emulator's own opens and reads pass through the virtual path as the guest's would
+- not here: what qemu-user cannot run (`dockerd`, the limitation DESIGN.md records) and the filter and namespace help DESIGN.md describes for it, which need Phase 5
+
+**Test coverage targets:**
+
+- the 32-bit tables and layouts: 100% on the implemented surface, and the table test of Phase 2.5 extended to each new ABI
+- Tier 2: the Phase 1 and Phase 2 demonstrations and smoke lines, run by static 32-bit programs on every host the CI has that can run them, and by static programs of another architecture through an emulator registered on the runner; the foreign-ABI refusal (`abi_test.go`) for the ABIs that stay refused
+- CI backends: HostNative, with a qemu-user registration in `binfmt_misc` on the runner for the emulated legs
+
+**Notes:**
+
+- Whether the hosted arm64 runners' CPUs run AArch32 at all is to be checked: if not, the arm32 proof needs another route (the emulator, or a host that does).
+- Whether the Docker legs can run an emulator the host registered is to be checked (a registration with the `F` flag is what reaches into containers).
+- Packaging is checked (DESIGN.md §Foreign architecture binaries): CI installs `qemu-user-binfmt`, which every release the CI uses has.  Which flags its registration carries, and so whether the Docker legs' containers reach it, is the check above.
 
 ### Phase 3: MemBackend + tmpfs mounts
 

@@ -33,11 +33,6 @@
 
 - (Phase 4) the Residual is JSON, so it cannot record a path or attribute name that is not UTF-8, and such writes fail EILSEQ -- keep refusing them, or define an encoding for them (a format version bump)?
 
-- (Phase 2) the supervisor is non-dumpable, as on `main`, so that a guest cannot write its memory through `/proc/<pid>/mem` (where the kernel's ptrace scope is 0) or open what it holds through `/proc/<pid>/fd/N`, but path substitution has the guest's own kernel open `/proc/<supervisor pid>/fd/N`, so these fail EACCES: opening `/dev/stdout`, `/dev/stderr` or `/proc/self/fd/N` for writing (`echo hi > /dev/stdout`, `tee /dev/stdout`; reading works), changing the owner, mode or times of a descriptor that is not a file of the tree (a pipe, a memfd, a standard descriptor), and connecting to a unix socket whose host path is longer than an address holds -- accept that until `SECCOMP_IOCTL_NOTIF_ADDFD` replaces the substitution (Phase 8), or make the supervisor dumpable again until then and accept that a guest can write its memory, or substitute some other way sooner (a helper process that holds only the files to be opened, so that the supervisor itself can be non-dumpable)?
-  - a way out of `--root` as well as a memory write, if left dumpable: the descriptors reachable through `/proc/<supervisor pid>/fd/N` include the directory handles of the layer roots, which `..` is not confined from
-  - the cost is not narrow in the target environment: `/dev/stdout` is where container images send logs (the official nginx image links its access log to it)
-  - the tests accept EACCES for those calls (`PINNED` in `TestPathSyscalls` and `TestDescriptorsCannotChangeTheTree`, never EROFS, which is the answer for a file of the tree) and `TestUnixSockets` skips its long-path variant; making the supervisor dumpable is `protectSupervisor()` in `pkg/supervisor/run_linux.go`, and those expectations then tighten to success
-
 - (Phase 3, 5) only `SECCOMP_IOCTL_NOTIF_ADDFD` hands a guest a descriptor that the supervisor holds, and it is scheduled for Phase 8, yet Phase 3 serves in-memory files from such descriptors, and Phase 5 cannot substitute the path of an `open` under `FLAG_CONTINUE` -- bring injection forward to the phase that first needs it, or avoid needing it: for Phase 3, by having the guest's kernel open the supervisor's `memfd` through `/proc` (untried), and for Phase 5, by keeping a `ptrace` stop on syscalls whose paths are substituted?
   - injection could not serve `chdir`, `statfs`, or the extended attribute calls, whose paths are substituted too
   - see PHASES.md, Phase 3 and Phase 5 → "Blocking decisions"
@@ -74,8 +69,6 @@
 
 - (Phase 11) DESIGN describes a TCP mode for plugins and PHASES.md rules one out -- which stands?
   - see PHASES.md, Phase 11 → "Blocking decisions"
-
-- (Phase 2+) 32-bit syscalls are refused (ENOSYS), so 32-bit programs cannot run, because the supervisor knows only the native table -- leave it so, or support i386 guests some day?
 
 - are there any FUSE-specific `-o` flags `simulacra fuse` should support? (distinct from the mount-helper `mount.simulacra` question, which is already deferred in DESIGN)
 - (Phase 10+) the live-view FUSE subcommand placement is TBD in DESIGN (`simulacra fuse --attach` vs `simulacra mount` vs `simulacractl fuse` vs a daemon API call) -- settle it with daemon mode
