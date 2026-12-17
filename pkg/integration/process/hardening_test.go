@@ -108,3 +108,33 @@ int main(void) {
 }
 `)
 }
+
+// Every way a guest can get a SIGTRAP reaches its handler: kill, raise (tgkill), sigqueue, and executing int3.  Each has a different si_code, and only some of them were delivered.
+func TestSIGTRAPReachesTheGuest(t *testing.T) {
+	runCGuest(t, `
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static volatile int count, sender = -1;
+static void handler(int sig, siginfo_t *info, void *context) { count++; sender = info->si_pid; }
+
+int main(void) {
+	struct sigaction sa = { .sa_sigaction = handler, .sa_flags = SA_SIGINFO };
+	sigaction(SIGTRAP, &sa, 0);
+
+	kill(getpid(), SIGTRAP);
+	if (count != 1) { fprintf(stderr, "after kill: %d handled\n", count); return 10; }
+	raise(SIGTRAP);
+	if (count != 2) { fprintf(stderr, "after raise: %d handled\n", count); return 11; }
+	union sigval value = { .sival_int = 7 };
+	sigqueue(getpid(), SIGTRAP, value);
+	if (count != 3) { fprintf(stderr, "after sigqueue: %d handled\n", count); return 12; }
+	if (sender != getpid()) { fprintf(stderr, "sender %d, want %d\n", sender, getpid()); return 13; }
+	__asm__ volatile("int3");
+	if (count != 4) { fprintf(stderr, "after int3: %d handled\n", count); return 14; }
+	return 0;
+}
+`)
+}

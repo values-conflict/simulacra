@@ -747,19 +747,9 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 	s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 }
 
+// handlePlainSIGTRAP delivers a SIGTRAP that stops a guest, whatever its si_code: every one is the guest's own.  Ptrace's own traps arrive as event stops and syscall stops (PTRACE_O_TRACESYSGOOD), and the initial exec's is consumed at startup, so what reaches here is a breakpoint the guest executed (int3 is SI_KERNEL, not TRAP_BRKPT), a hardware trap, or a signal sent to it: kill is SI_USER, but tgkill is SI_TKILL, and sigqueue SI_QUEUE, so `raise(SIGTRAP)` never arrived when only SI_USER, TRAP_BRKPT, and TRAP_TRACE were let through.
 func (s *supervisor) handlePlainSIGTRAP(hostPID int, proc *simulation.Process, thread *simulation.TracedThread) {
-	info, err := s.ptraceGetSiginfo(hostPID)
-	if err != nil {
-		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
-		return
-	}
-	switch info.Code {
-	case 1 /*TRAP_BRKPT*/, 0 /*SI_USER*/, 2 /*TRAP_TRACE*/ :
-		s.translateSender(hostPID, proc, syscall.SIGTRAP)
-		s.ptraceSyscall(hostPID, int(syscall.SIGTRAP)) //nolint:errcheck
-	default:
-		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
-	}
+	s.handleSignalDelivery(hostPID, proc, thread, int(syscall.SIGTRAP))
 }
 
 func (s *supervisor) handleSignalDelivery(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, sig int) {

@@ -2496,15 +2496,7 @@ Signals to virtual PID 1 (the init process for a virtual PID namespace) have spe
 
 2. Check `WSTOPSIG(wstatus) == (SIGTRAP | 0x80)` (with PTRACE_O_TRACESYSGOOD): syscall stop.  Handle normally (already in the syscall dispatch path).
 
-3. For remaining plain `SIGTRAP` (WSTOPSIG == `SIGTRAP`, high byte == 0): call PTRACE_GETSIGINFO.
-
-   - `si_code == TRAP_BRKPT` (1): genuine `int 3` breakpoint -- forward `SIGTRAP` to guest.
-
-   - `si_code == SI_USER` (0): `SIGTRAP` sent via kill()/raise() -- forward as real guest signal.
-
-   - `si_code == TRAP_TRACE` (2): single-step trap -- forward if guest has debug use.
-
-   - Other si_code values: treat as ptrace-internal, do NOT forward.  In all "forward" cases:  **Phase 1:** `ptrace(PTRACE_SYSEMU, pid, 0, syscall.SIGTRAP)` -- delivers the signal AND re-arms syscall interception.  Do NOT use PTRACE_CONT: PTRACE_CONT does not arm syscall stops.
+3. For remaining plain `SIGTRAP` (WSTOPSIG == `SIGTRAP`, high byte == 0): forward `SIGTRAP` to the guest whatever its `si_code`.  Every such stop is the guest's own: ptrace's SIGTRAPs arrive as event stops and syscall stops, and the initial exec's is consumed at startup.  The `si_code` says how it got there -- `SI_KERNEL` (0x80) for an `int3`, `TRAP_BRKPT` (1) for a breakpoint, `TRAP_TRACE` (2) for a single-step, `SI_USER` (0) for `kill`, `SI_TKILL` (-6) for `raise` and `tgkill`, `SI_QUEUE` (-1) for `sigqueue` -- and none is dropped: a guest's `raise(SIGTRAP)` must reach its handler.  To forward:  **Phase 1:** `ptrace(PTRACE_SYSEMU, pid, 0, syscall.SIGTRAP)` -- delivers the signal AND re-arms syscall interception.  Do NOT use PTRACE_CONT: PTRACE_CONT does not arm syscall stops.
 
      **Phase 5:** `ptrace(PTRACE_CONT, pid, 0, syscall.SIGTRAP)` -- delivers the signal; seccomp USER_NOTIF arms the next syscall intercept.  Do NOT use PTRACE_SYSEMU in Phase 5 -- it would create a conflicting second stop that races with the seccomp USER_NOTIF (line ~797-802).
 
