@@ -127,30 +127,30 @@ type mutation struct {
 const noArg = -1
 
 var mutations = map[uintptr]mutation{
-	unix.SYS_MKDIR:        {noArg, 0, true},
+	sysMkdir:              {noArg, 0, true},
 	unix.SYS_MKDIRAT:      {0, 1, true},
-	unix.SYS_MKNOD:        {noArg, 0, true},
+	sysMknod:              {noArg, 0, true},
 	unix.SYS_MKNODAT:      {0, 1, true},
-	unix.SYS_SYMLINK:      {noArg, 1, true},
+	sysSymlink:            {noArg, 1, true},
 	unix.SYS_SYMLINKAT:    {1, 2, true},
-	unix.SYS_LINK:         {noArg, 1, true},
+	sysLink:               {noArg, 1, true},
 	unix.SYS_LINKAT:       {2, 3, true},
-	unix.SYS_UNLINK:       {noArg, 0, false},
+	sysUnlink:             {noArg, 0, false},
 	unix.SYS_UNLINKAT:     {0, 1, false},
-	unix.SYS_RMDIR:        {noArg, 0, false},
-	unix.SYS_RENAME:       {noArg, 0, false},
+	sysRmdir:              {noArg, 0, false},
+	sysRename:             {noArg, 0, false},
 	unix.SYS_RENAMEAT:     {0, 1, false},
 	unix.SYS_RENAMEAT2:    {0, 1, false},
 	unix.SYS_TRUNCATE:     {noArg, 0, false},
-	unix.SYS_CHMOD:        {noArg, 0, false},
+	sysChmod:              {noArg, 0, false},
 	unix.SYS_FCHMODAT:     {0, 1, false},
 	sysFchmodat2:          {0, 1, false},
-	unix.SYS_CHOWN:        {noArg, 0, false},
-	unix.SYS_LCHOWN:       {noArg, 0, false},
+	sysChown:              {noArg, 0, false},
+	sysLchown:             {noArg, 0, false},
 	unix.SYS_FCHOWNAT:     {0, 1, false},
-	unix.SYS_UTIME:        {noArg, 0, false},
-	unix.SYS_UTIMES:       {noArg, 0, false},
-	unix.SYS_FUTIMESAT:    {0, 1, false},
+	sysUtime:              {noArg, 0, false},
+	sysUtimes:             {noArg, 0, false},
+	sysFutimesat:          {0, 1, false},
 	unix.SYS_UTIMENSAT:    {0, 1, false},
 	unix.SYS_SETXATTR:     {noArg, 0, false},
 	unix.SYS_LSETXATTR:    {noArg, 0, false},
@@ -172,7 +172,7 @@ func (s *supervisor) handleMutation(ctx *simulation.SyscallCtx, regs *ptraceRegs
 		dirfd = ctx.Args[m.dirfd]
 	}
 	// utimensat and futimesat name the descriptor itself by passing no path
-	nullPath := (ctx.Nr == unix.SYS_UTIMENSAT || ctx.Nr == unix.SYS_FUTIMESAT) && ctx.Args[1] == 0
+	nullPath := (ctx.Nr == unix.SYS_UTIMENSAT || ctx.Nr == sysFutimesat) && ctx.Args[1] == 0
 	if m.path == noArg || nullPath {
 		if nullPath && ctx.Nr == unix.SYS_UTIMENSAT && ctx.Args[3] != 0 {
 			s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
@@ -220,7 +220,7 @@ func ownDescriptor(proc *simulation.Process, host string) (simulation.VirtualFD,
 // handleAccess answers access(2), faccessat(2), and faccessat2(2) using virtual credentials and Residual-overlaid metadata (the host kernel would answer for the host user).
 func (s *supervisor) handleAccess(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	dirfd, pathArg, mode, flags := atFDCWD, 0, ctx.Args[1], uintptr(0)
-	if ctx.Nr != unix.SYS_ACCESS {
+	if ctx.Nr != sysAccess {
 		dirfd, pathArg, mode = ctx.Args[0], 1, ctx.Args[2]
 	}
 	if ctx.Nr == unix.SYS_FACCESSAT2 {

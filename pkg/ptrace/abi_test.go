@@ -16,8 +16,8 @@ func TestSupervisedABI(t *testing.T) {
 		nr   uintptr
 		want bool
 	}{
-		{"native", unix.AUDIT_ARCH_X86_64, unix.SYS_OPEN, unix.SYS_OPEN, true},
-		{"high bits are not part of the number", unix.AUDIT_ARCH_X86_64, 1<<32 | unix.SYS_OPEN, unix.SYS_OPEN, true},
+		{"native", unix.AUDIT_ARCH_X86_64, sysOpen, sysOpen, true},
+		{"high bits are not part of the number", unix.AUDIT_ARCH_X86_64, 1<<32 | sysOpen, sysOpen, true},
 		{"i386 entry", unix.AUDIT_ARCH_I386, 5, 5, false},
 		{"x32", unix.AUDIT_ARCH_X86_64, x32SyscallBit | 2, x32SyscallBit | 2, false},
 	}

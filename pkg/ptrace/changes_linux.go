@@ -108,8 +108,8 @@ func (s *supervisor) writableOnReadOnly(thread *simulation.TracedThread, r *vfs.
 
 // byPath gives, for each syscall that changes the file behind a descriptor, the syscall that does the same by path.  The pinned path takes the descriptor's place, so every other argument stays where it is.
 var byPath = map[uintptr]uintptr{
-	unix.SYS_FCHMOD:       unix.SYS_CHMOD,
-	unix.SYS_FCHOWN:       unix.SYS_CHOWN,
+	unix.SYS_FCHMOD:       sysChmod,
+	unix.SYS_FCHOWN:       sysChown,
 	unix.SYS_FSETXATTR:    unix.SYS_SETXATTR,
 	unix.SYS_FREMOVEXATTR: unix.SYS_REMOVEXATTR,
 }
@@ -128,7 +128,7 @@ func (s *supervisor) changeDescriptor(ctx *simulation.SyscallCtx, regs *ptraceRe
 		if s.redirectPath(ctx, regs, 0, path) {
 			setNumber(ctx.Thread, regs, uint64(byPath[ctx.Nr]))
 		}
-	case unix.SYS_UTIMENSAT, unix.SYS_FUTIMESAT, unix.SYS_FCHOWNAT, sysFchmodat2:
+	case unix.SYS_UTIMENSAT, sysFutimesat, unix.SYS_FCHOWNAT, sysFchmodat2:
 		// (dirfd, path, ...): the pinned path is absolute, and its magic link is to be followed
 		if !s.redirectPath(ctx, regs, 1, path) {
 			return
@@ -238,7 +238,7 @@ var refused = map[uintptr]syscall.Errno{
 	unix.SYS_QUOTACTL:    syscall.EPERM,
 	unix.SYS_QUOTACTL_FD: syscall.EPERM,
 	unix.SYS_BPF:         syscall.EPERM, // pins objects to paths
-	unix.SYS_USELIB:      syscall.ENOSYS,
+	sysUselib:            syscall.ENOSYS,
 
 	// inode attributes by path (kernels newer than this module's constants)
 	sysFileGetattr: syscall.ENOSYS,

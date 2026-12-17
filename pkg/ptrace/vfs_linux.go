@@ -198,7 +198,7 @@ func (s *supervisor) handleStatx(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 // handleStatLegacy synthesizes the legacy stat(2)/lstat(2) syscalls (single path pointer argument).
 func (s *supervisor) handleStatLegacy(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	var flags uintptr
-	if ctx.Nr == unix.SYS_LSTAT {
+	if ctx.Nr == sysLstat {
 		flags = unix.AT_SYMLINK_NOFOLLOW
 	}
 	s.serveStatAt(ctx, regs, atFDCWD, 0, flags, ctx.Args[1], false)

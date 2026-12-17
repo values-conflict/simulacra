@@ -982,7 +982,7 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *ptraceReg
 	case unix.SYS_IOPRIO_GET, unix.SYS_IOPRIO_SET:
 		s.handlePriority(ctx, regs, ioprioSelectors)
 
-	case unix.SYS_GETPGRP, unix.SYS_SETSID:
+	case sysGetpgrp, unix.SYS_SETSID:
 		ctx.Thread.PendingPID = &simulation.PendingPID{Group: true}
 
 	case unix.SYS_GETPGID, unix.SYS_GETSID:
@@ -1062,16 +1062,16 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *ptraceReg
 			s.handleStatx(ctx, regs)
 		}
 
-	case unix.SYS_STAT, unix.SYS_LSTAT:
+	case sysStat, sysLstat:
 		s.handleStatLegacy(ctx, regs)
 
 	case unix.SYS_FSTAT:
 		s.handleFstat(ctx, regs)
 
-	case unix.SYS_READLINK, unix.SYS_READLINKAT:
+	case sysReadlink, unix.SYS_READLINKAT:
 		s.handleReadlink(ctx, regs)
 
-	case unix.SYS_OPEN:
+	case sysOpen:
 		s.handleOpen(ctx, regs)
 
 	case unix.SYS_OPENAT:
@@ -1080,7 +1080,7 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *ptraceReg
 	case unix.SYS_OPENAT2:
 		s.handleOpenat2(ctx, regs)
 
-	case unix.SYS_GETDENTS64, unix.SYS_GETDENTS:
+	case unix.SYS_GETDENTS64, sysGetdents:
 		s.handleGetdents(ctx, regs)
 
 	case unix.SYS_LSEEK:
@@ -1090,7 +1090,7 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *ptraceReg
 		s.releaseRobustOnExec(ctx)
 		s.handleExecve(ctx, regs)
 
-	case unix.SYS_CREAT:
+	case sysCreat:
 		s.serveOpen(ctx, regs, atFDCWD, 0, unix.O_CREAT|unix.O_WRONLY|unix.O_TRUNC)
 
 	case unix.SYS_CLOSE:
@@ -1099,7 +1099,7 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *ptraceReg
 	case unix.SYS_CLOSE_RANGE:
 		s.handleCloseRange(ctx)
 
-	case unix.SYS_DUP, unix.SYS_DUP2, unix.SYS_DUP3:
+	case unix.SYS_DUP, sysDup2, unix.SYS_DUP3:
 		s.handleDup(ctx)
 
 	case unix.SYS_FCNTL:
@@ -1117,7 +1117,7 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *ptraceReg
 	case unix.SYS_MMAP:
 		s.handleMmap(ctx, regs)
 
-	case unix.SYS_ACCESS, unix.SYS_FACCESSAT, unix.SYS_FACCESSAT2:
+	case sysAccess, unix.SYS_FACCESSAT, unix.SYS_FACCESSAT2:
 		s.handleAccess(ctx, regs)
 
 	case unix.SYS_CHDIR, unix.SYS_FCHDIR:
