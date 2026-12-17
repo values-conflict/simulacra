@@ -183,7 +183,7 @@ go -C .go-tools tool go-licenses report ../... > licenses.csv
 
 Run `go-licenses report` as a `go generate` target (`main.go`) to keep `licenses.csv` current.  If a dependency has an unknown or restricted license, it must be replaced before merging.
 
-**Go version: 1.26 minimum.**  Declare `go 1.26.0` in `go.mod`.  The floor is set by `github.com/go-json-experiment/json`, which the Residual is read and written with (§fakeroot and Permission Virtualization → The Residual): `encoding/json/v2` ahead of Go 1.27, where that package joins the standard library and the module is only an alias for it.  Once the floor reaches 1.27, import the standard package and drop the module.  Otherwise `os.Root` write methods (Symlink, Link, Rename, Chmod, Chown, Lchown, Chtimes, MkdirAll, RemoveAll, Readlink) need 1.25, and `log/slog` 1.21.
+**Go version: 1.26 minimum.**  Declare `go 1.26.9` in `go.mod`.  The floor is set by `github.com/go-json-experiment/json`, which the Residual is read and written with (§fakeroot and Permission Virtualization → The Residual): `encoding/json/v2` ahead of Go 1.27, where that package joins the standard library and the module is only an alias for it.  Once the floor reaches 1.27, import the standard package and drop the module.  Otherwise `os.Root` write methods (Symlink, Link, Rename, Chmod, Chown, Lchown, Chtimes, MkdirAll, RemoveAll, Readlink) need 1.25, and `log/slog` 1.21.
 
 **Go version support matrix.** CI tests on three versions via `actions/setup-go` aliases:
 
@@ -195,7 +195,7 @@ The floor is only raised when a required feature demands it.  `GOTOOLCHAIN: loca
 
 **Dependency versioning policy.** Library deps: use the minimum version that satisfies correctness and avoids known vulnerabilities -- do not bump gratuitously.  Tool deps (in `.go-tools/`): use `@latest` on initial add; bump aggressively when `govulncheck` reports fixable issues, as long as the tool still works.  Because tool deps are isolated in `.go-tools/`, their version choices never constrain library consumers.
 
-**Workspace synchronization.**  The `.go-tools/` directory contains a `go.work` file to facilitate running tools against the library.  Whenever those tools require a newer Go version than the library does, `go work sync` within this workspace raises the library's `go.mod` to match, which breaks the project's compatibility floor.  (Both are at 1.26.0 today.)  After running it, check the `go` directive in the root `go.mod`, as the CI lint step does.
+**Workspace synchronization.**  The `.go-tools/` directory contains a `go.work` file to facilitate running tools against the library.  Whenever those tools require a newer Go version than the library does, `go work sync` within this workspace raises the library's `go.mod` to match, which breaks the project's compatibility floor.  (Both are at 1.26.9 today.)  After running it, check the `go` directive in the root `go.mod`, as the CI lint step does.
 
 **No CGo.** The entire implementation must be pure Go.  CGo complicates cross-compilation, increases binary size, introduces C toolchain dependencies, and makes the build environment significantly harder to reason about in container contexts.  gVisor netstack, WireGuard (`golang.zx2c4.com/wireguard`), and all other dependencies are pure Go.  Any dependency that requires CGo must be rejected or replaced.  This is a hard constraint, not a preference.
 

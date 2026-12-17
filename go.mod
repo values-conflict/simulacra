@@ -1,6 +1,6 @@
 module github.com/values-conflict/simulacra
 
-go 1.26.0
+go 1.26.9
 
 require (
 	github.com/go-json-experiment/json v1.27.2

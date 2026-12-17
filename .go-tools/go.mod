@@ -1,6 +1,6 @@
 module github.com/values-conflict/simulacra/.go-tools
 
-go 1.26.0
+go 1.26.9
 
 tool (
 	github.com/google/go-licenses
