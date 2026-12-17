@@ -20,7 +20,7 @@ const noSuchPID = math.MaxInt32
 // siginfoPIDOffset is the offset of si_pid in the amd64 siginfo_t
 const siginfoPIDOffset = 16
 
-// handleWait translates the PID argument of wait4 and waitid and arms the exit-stop translation.  Process group arguments pass through untouched: process groups are not virtualized yet.
+// handleWait translates the PID or process group argument of wait4 and waitid and arms the exit-stop translation.  A group is named by its leader's virtual PID, as getpgid reports it, and a group that no supervised leader names is waited for as one that does not exist.
 func (s *supervisor) handleWait(ctx *simulation.SyscallCtx, regs *syscall.PtraceRegs) {
 	// ISOLATION: native wait4/waitid on the guest's behalf.
 	// Checked against: the isolation invariant -- no resource shared outside the supervised process tree is modified.
@@ -30,17 +30,33 @@ func (s *supervisor) handleWait(ctx *simulation.SyscallCtx, regs *syscall.Ptrace
 
 	switch ctx.Nr {
 	case unix.SYS_WAIT4:
-		if pid := int32(ctx.Args[0]); pid > 0 {
+		switch pid := int32(ctx.Args[0]); {
+		case pid > 0:
 			setArg(ctx.Thread, regs, 0, waitTarget(ns, simulation.VirtualPID(pid)))
+		case pid < -1:
+			setArg(ctx.Thread, regs, 0, uint64(uint32(-int32(groupTarget(ns, simulation.VirtualPID(-pid))))))
 		}
 	case unix.SYS_WAITID:
 		wait.InfoAddr = ctx.Args[2]
 		// non-positive IDs are left for the kernel to reject
-		if id := int32(ctx.Args[1]); int32(ctx.Args[0]) == unix.P_PID && id > 0 {
-			setArg(ctx.Thread, regs, 1, waitTarget(ns, simulation.VirtualPID(id)))
+		if id := int32(ctx.Args[1]); id > 0 {
+			switch int32(ctx.Args[0]) {
+			case unix.P_PID:
+				setArg(ctx.Thread, regs, 1, waitTarget(ns, simulation.VirtualPID(id)))
+			case unix.P_PGID:
+				setArg(ctx.Thread, regs, 1, groupTarget(ns, simulation.VirtualPID(id)))
+			}
 		}
 	}
 	ctx.Thread.PendingWait = wait
+}
+
+// groupTarget returns the host process group ID that the virtual one names: the group is its leader's PID.  A group no supervised task leads is the one that does not exist.
+func groupTarget(ns *simulation.PIDNamespace, vgroup simulation.VirtualPID) uint64 {
+	if host, ok := ns.HostTID(vgroup); ok {
+		return uint64(host)
+	}
+	return noSuchPID
 }
 
 // waitTarget returns the host PID to wait for in place of vpid.

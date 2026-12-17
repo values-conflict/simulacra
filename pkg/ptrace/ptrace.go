@@ -849,6 +849,13 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *syscall.P
 	case unix.SYS_IOPRIO_GET, unix.SYS_IOPRIO_SET:
 		s.handlePriority(ctx, regs, ioprioSelectors)
 
+	case unix.SYS_GETPGRP, unix.SYS_SETSID:
+		ctx.Thread.PendingPID = &simulation.PendingPID{Group: true}
+
+	case unix.SYS_GETPGID, unix.SYS_GETSID:
+		s.translatePIDs(ctx, regs, firstArg)
+		ctx.Thread.PendingPID = &simulation.PendingPID{Group: true}
+
 	case unix.SYS_PIDFD_GETFD:
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EPERM)) // needs fd injection (Phase 8)
 

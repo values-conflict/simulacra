@@ -36,13 +36,20 @@ func (s *supervisor) handleKill(ctx *simulation.SyscallCtx, regs *syscall.Ptrace
 	}
 }
 
-// killMany implements kill(2) for pid 0 (the caller's process group), -1 (everything but the caller and the initial process), and -pgrp, over supervised processes only.  Process group IDs are host values here: they are not virtualized yet.
+// killMany implements kill(2) for pid 0 (the caller's process group), -1 (everything but the caller and the initial process), and -pgrp, over supervised processes only.  A process group is named by its leader's virtual PID, which becomes the host group ID the kernel keeps for it; the group's members are the supervised processes in it.
 func (s *supervisor) killMany(ctx *simulation.SyscallCtx, pid, sig int) uint64 {
 	if sig < 0 || sig > signalMax {
 		return negErrno(syscall.EINVAL)
 	}
 	caller := ctx.Process.Leader()
 	pgrp := -pid
+	if pid < -1 {
+		host, ok := ctx.Sim.RootPIDNS.HostTID(simulation.VirtualPID(pgrp))
+		if !ok {
+			return negErrno(syscall.ESRCH)
+		}
+		pgrp = host
+	}
 	if pid == 0 {
 		g, err := syscall.Getpgid(caller.HostTGID())
 		if err != nil {

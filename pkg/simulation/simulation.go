@@ -12,6 +12,9 @@ import (
 // VirtualPID is a PID as seen by processes inside a virtual PID namespace. The same real process has a different VirtualPID in each ancestor namespace.  Typed as int32 to match Linux pid_t.
 type VirtualPID int32
 
+// InitVirtualPID is the virtual PID of the initial process.
+const InitVirtualPID VirtualPID = 1
+
 // VirtualFD is a file descriptor number as seen by a guest process.  Distinct from the real host fd number.
 type VirtualFD int
 

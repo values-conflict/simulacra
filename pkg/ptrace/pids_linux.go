@@ -51,6 +51,7 @@ var (
 // pidSyscalls lists the syscalls handled purely by translating their task ID arguments.
 var pidSyscalls = map[uintptr]pidArguments{
 	unix.SYS_TKILL:                 firstArg,
+	unix.SYS_SETPGID:               firstTwo, // the group to join is the ID of its leader
 	unix.SYS_TGKILL:                firstTwo,
 	unix.SYS_RT_SIGQUEUEINFO:       firstArg,
 	unix.SYS_RT_TGSIGQUEUEINFO:     firstTwo,

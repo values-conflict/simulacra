@@ -260,8 +260,11 @@ func (t *TracedThread) SetExitRequested() { t.exitRequested = true }
 // ExitRequested reports whether B_pid should stop.
 func (t *TracedThread) ExitRequested() bool { return t.exitRequested }
 
-// PendingPID locates a task ID the kernel is about to report: at Addr in guest memory, or in the return value when Addr is zero.
-type PendingPID struct{ Addr uintptr }
+// PendingPID locates a task ID the kernel is about to report: at Addr in guest memory, or in the return value when Addr is zero.  Group says it is a process group or session ID, which the kernel reports as the ID of the leader: one that is no supervised task (the group the supervisor itself started in) reads as the initial process's, as in a container, whose init leads its own group, instead of as zero.
+type PendingPID struct {
+	Addr  uintptr
+	Group bool
+}
 
 // SavedArg is one syscall argument register as the guest set it.
 type SavedArg struct {

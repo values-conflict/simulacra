@@ -55,3 +55,56 @@ int main(void) {
 }
 `)
 }
+
+// Process groups and sessions are named by the ID of their leader, which is a host PID to the kernel.  The guest started in the supervisor's group, which no guest leads, so it reads as the initial process's, as a container's init leads its own; groups the guest makes are named by their leader's virtual PID, and an ID that names no task is ESRCH.  Pass-through would answer the first with the host's group and the second with a stranger's.
+func TestProcessGroupAndSessionIDsAreVirtual(t *testing.T) {
+	runCGuest(t, `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int fail(const char *what, long got) { fprintf(stderr, "%s: %ld\n", what, got); return 1; }
+
+int main(void) {
+	pid_t self = getpid();
+	if (self != 1) return fail("getpid", self);
+	if (getpgrp() != 1) return fail("getpgrp", getpgrp());
+	if (getpgid(0) != 1) return fail("getpgid(0)", getpgid(0));
+	if (getpgid(self) != 1) return fail("getpgid(self)", getpgid(self));
+	if (getsid(0) != 1) return fail("getsid(0)", getsid(0));
+	if (getsid(self) != 1) return fail("getsid(self)", getsid(self));
+
+	errno = 0;
+	if (getpgid(4242) != -1 || errno != ESRCH) return fail("getpgid of no task", errno);
+	errno = 0;
+	if (getsid(4242) != -1 || errno != ESRCH) return fail("getsid of no task", errno);
+
+	pid_t child = fork();
+	if (child == 0) { pause(); _exit(0); }
+	if (getpgid(child) != 1) return fail("a child shares its parent's group", getpgid(child));
+	if (setpgid(child, child) != 0) return fail("setpgid(child, child)", errno);
+	if (getpgid(child) != child) return fail("getpgid after setpgid", getpgid(child));
+	/* a shell signals and waits for a job by the group ID it was given */
+	if (kill(-child, SIGKILL)) return fail("kill(-group)", errno);
+	siginfo_t info;
+	if (waitid(P_PGID, child, &info, WEXITED) != 0 || info.si_pid != child || info.si_status != SIGKILL) return fail("waitid(P_PGID)", info.si_pid);
+
+	pid_t second = fork();
+	if (second == 0) { pause(); _exit(0); }
+	if (setpgid(second, second)) return fail("setpgid(second)", errno);
+	if (killpg(second, SIGKILL)) return fail("killpg", errno);
+	int status;
+	if (waitpid(-second, &status, 0) != second || !WIFSIGNALED(status)) return fail("waitpid(-group)", errno);
+	errno = 0;
+	if (kill(-4242, SIGKILL) != -1 || errno != ESRCH) return fail("kill of no group", errno);
+
+	pid_t leader = fork();
+	if (leader == 0) { pid_t s = setsid(); _exit(s == getpid() && getsid(0) == s && getpgrp() == s ? 0 : 20); }
+	if (waitpid(leader, &status, 0) != leader || !WIFEXITED(status) || WEXITSTATUS(status)) return fail("setsid in a child", status);
+	return 0;
+}
+`)
+}

@@ -85,7 +85,7 @@ func (s *supervisor) handleFcntlPIDs(ctx *simulation.SyscallCtx, regs *syscall.P
 	return true
 }
 
-// finishPID makes virtual a task ID the kernel has just reported: in the return value, or at an address in guest memory.  One with no virtual counterpart reads as zero.
+// finishPID makes virtual a task ID the kernel has just reported: in the return value, or at an address in guest memory.  One with no virtual counterpart reads as zero, or for a group or session as the initial process.
 func (s *supervisor) finishPID(hostPID int, ns *simulation.PIDNamespace, pending *simulation.PendingPID, regs *syscall.PtraceRegs) {
 	if int64(regs.Rax) < 0 || ns.Identity() {
 		return
@@ -94,7 +94,10 @@ func (s *supervisor) finishPID(hostPID int, ns *simulation.PIDNamespace, pending
 		if id <= 0 {
 			return id // unset, or not a task
 		}
-		v, _ := ns.VirtualID(int(id))
+		v, ok := ns.VirtualID(int(id))
+		if !ok && pending.Group {
+			return int32(simulation.InitVirtualPID)
+		}
 		return int32(v)
 	}
 	if pending.Addr == 0 {
