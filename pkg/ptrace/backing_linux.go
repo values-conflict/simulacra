@@ -23,6 +23,7 @@ type backingStore struct {
 	dir      string
 	next     uint64
 	programs map[programKey]program
+	names    map[string]string // the name a guest bound each real socket by, by the real one's path
 }
 
 // programKey is which file of which tree a copy is of, and program the copy and the version of the file it has.
@@ -37,6 +38,33 @@ type (
 		mtime time.Time
 	}
 )
+
+// name records that the real socket at host is the one the guest bound by name, which is what it is to be told its address is.
+func (b *backingStore) name(host, name string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.names == nil {
+		b.names = map[string]string{}
+	}
+	b.names[host] = name
+}
+
+// virtual is the name the guest bound the real socket at the host path by.  A path that has been cut short (a guest's buffer was too small for it) is the one it is the beginning of, if one is.
+func (b *backingStore) virtual(host string, truncated bool) (string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if name, ok := b.names[host]; ok {
+		return name, true
+	}
+	if truncated {
+		for real, name := range b.names {
+			if len(real) > len(host) && real[:len(host)] == host {
+				return name, true
+			}
+		}
+	}
+	return "", false
+}
 
 // path is a new, short host path in the store (a unix socket address holds 107 bytes), in a directory that is made if this is the first.
 func (b *backingStore) path() (string, error) {

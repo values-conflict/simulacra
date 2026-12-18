@@ -342,6 +342,26 @@ func main() {
 	want(55, uint32(fs.Type) == 0x01021994, fmt.Sprintf("fstatfs %+v", fs))
 	g.Close()
 
+	// a unix socket bound in the tree says the name it was bound by: getsockname, and accept
+	sock, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	check(70, err)
+	check(71, syscall.Bind(sock, &syscall.SockaddrUnix{Name: "/mnt/d/sock"}))
+	check(72, syscall.Listen(sock, 1))
+	sa, err := syscall.Getsockname(sock)
+	check(73, err)
+	un, isUnix := sa.(*syscall.SockaddrUnix)
+	want(74, isUnix && un.Name == "/mnt/d/sock", fmt.Sprintf("getsockname %#v", sa))
+	cl, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	check(75, err)
+	check(76, syscall.Connect(cl, &syscall.SockaddrUnix{Name: "/mnt/d/sock"}))
+	peer, err := syscall.Getpeername(cl)
+	check(77, err)
+	un, isUnix = peer.(*syscall.SockaddrUnix)
+	want(78, isUnix && un.Name == "/mnt/d/sock", fmt.Sprintf("getpeername %#v", peer))
+	syscall.Close(cl)
+	syscall.Close(sock)
+	check(79, os.Remove("/mnt/d/sock"))
+
 	entries, err := os.ReadDir("/mnt/d")
 	want(50, err == nil && len(entries) == 2 && entries[0].Name() == "g" && entries[1].Name() == "h", fmt.Sprintf("listing %v %v", entries, err))
 	check(60, os.Remove("/mnt/d/g"))
@@ -1222,3 +1242,95 @@ func TestMemProgramsRun(t *testing.T) {
 		}
 	}
 }
+
+// The address of a socket that is bound to a name in a tmpfs is the name the guest bound it by, wherever the guest is told it: getsockname, getpeername, accept, recvfrom and recvmsg; and never the path of the real socket the supervisor made for it, which is the host's.
+const memSockNameGuest = `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+
+static struct sockaddr_un addr(const char *path) {
+	struct sockaddr_un a = {.sun_family = AF_UNIX};
+	strcpy(a.sun_path, path);
+	return a;
+}
+
+// named is whether what the kernel said is the name, as it would have said it: the length of the family and the name and a NUL
+static int named(const struct sockaddr_un *a, socklen_t len, const char *name) {
+	return a->sun_family == AF_UNIX && strcmp(a->sun_path, name) == 0 && len == offsetof(struct sockaddr_un, sun_path) + strlen(name) + 1;
+}
+
+int main(void) {
+	struct sockaddr_un a = addr("/mnt/srv"), got;
+	socklen_t len;
+	int status;
+
+	int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+	CHECK(10, srv >= 0 && bind(srv, (struct sockaddr *)&a, sizeof a) == 0 && listen(srv, 4) == 0);
+	len = sizeof got;
+	CHECK(11, getsockname(srv, (struct sockaddr *)&got, &len) == 0 && named(&got, len, "/mnt/srv"));
+
+	// a name that is relative is told as it was given
+	CHECK(12, chdir("/mnt") == 0);
+	struct sockaddr_un rel = addr("rel.sock");
+	int r = socket(AF_UNIX, SOCK_STREAM, 0);
+	CHECK(13, r >= 0 && bind(r, (struct sockaddr *)&rel, sizeof rel) == 0);
+	len = sizeof got;
+	CHECK(14, getsockname(r, (struct sockaddr *)&got, &len) == 0 && named(&got, len, "rel.sock"));
+	CHECK(15, chdir("/") == 0);
+
+	// the other end is told it too, and a client that has no name is told none
+	int c = socket(AF_UNIX, SOCK_STREAM, 0);
+	CHECK(20, c >= 0 && connect(c, (struct sockaddr *)&a, sizeof a) == 0);
+	len = sizeof got;
+	CHECK(21, getpeername(c, (struct sockaddr *)&got, &len) == 0 && named(&got, len, "/mnt/srv"));
+	len = sizeof got;
+	CHECK(22, getsockname(c, (struct sockaddr *)&got, &len) == 0 && len == sizeof(sa_family_t));
+	len = sizeof got;
+	int s = accept(srv, (struct sockaddr *)&got, &len);
+	CHECK(23, s >= 0 && len == sizeof(sa_family_t));
+	len = sizeof got;
+	CHECK(24, getsockname(s, (struct sockaddr *)&got, &len) == 0 && named(&got, len, "/mnt/srv"));
+
+	// a buffer that is too small is filled as far as it goes, and the length is that of the whole
+	char small[8];
+	memset(small, 'Z', sizeof small);
+	len = 5;
+	CHECK(30, getsockname(srv, (struct sockaddr *)small, &len) == 0 && len == offsetof(struct sockaddr_un, sun_path) + strlen("/mnt/srv") + 1);
+	CHECK(31, memcmp(small + 2, "/mn", 3) == 0 && small[5] == 'Z');
+	len = 0;
+	CHECK(32, getsockname(srv, (struct sockaddr *)small, &len) == 0 && small[2] == '/' && small[5] == 'Z'); // room for nothing: nothing is written (and the length is the kernel's, since there is no address to tell it by)
+
+	// datagrams say who sent them, by recvfrom and by recvmsg
+	struct sockaddr_un da = addr("/mnt/dgram"), sa = addr("/mnt/sender");
+	int d = socket(AF_UNIX, SOCK_DGRAM, 0), e = socket(AF_UNIX, SOCK_DGRAM, 0);
+	CHECK(40, bind(d, (struct sockaddr *)&da, sizeof da) == 0 && bind(e, (struct sockaddr *)&sa, sizeof sa) == 0);
+	char buf[16];
+	CHECK(41, sendto(e, "1", 1, 0, (struct sockaddr *)&da, sizeof da) == 1);
+	len = sizeof got;
+	CHECK(42, recvfrom(d, buf, sizeof buf, 0, (struct sockaddr *)&got, &len) == 1 && named(&got, len, "/mnt/sender"));
+	CHECK(43, sendto(e, "2", 1, 0, (struct sockaddr *)&da, sizeof da) == 1);
+	struct iovec iov = {buf, sizeof buf};
+	struct msghdr m = {.msg_name = &got, .msg_namelen = sizeof got, .msg_iov = &iov, .msg_iovlen = 1};
+	CHECK(44, recvmsg(d, &m, 0) == 1 && named(&got, m.msg_namelen, "/mnt/sender"));
+	// a sender that has no name is told as none
+	int u = socket(AF_UNIX, SOCK_DGRAM, 0);
+	CHECK(45, sendto(u, "3", 1, 0, (struct sockaddr *)&da, sizeof da) == 1);
+	len = sizeof got;
+	CHECK(46, recvfrom(d, buf, sizeof buf, 0, (struct sockaddr *)&got, &len) == 1 && len == 0);
+	// and a call that wants no address is not troubled
+	CHECK(47, sendto(e, "4", 1, 0, (struct sockaddr *)&da, sizeof da) == 1 && recvfrom(d, buf, sizeof buf, 0, NULL, NULL) == 1);
+	return 0;
+}
+`
+
+func TestMemSocketNames(t *testing.T) { runCGuestIn(t, tmpfsConfig(), memSockNameGuest) }

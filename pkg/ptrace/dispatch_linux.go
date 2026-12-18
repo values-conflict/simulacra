@@ -87,7 +87,18 @@ func init() {
 
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		s.handleRecv(ctx)
+		if ctx.Nr == unix.SYS_RECVMSG {
+			s.translateRecvName(ctx) // the address of the sender
+		}
 	}, unix.SYS_RECVMSG, unix.SYS_RECVMMSG)
+
+	// the address of a unix socket the guest bound in a tree is the name it gave, and not the real one's
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.translateName(ctx, 1, 2)
+	}, unix.SYS_GETSOCKNAME, unix.SYS_GETPEERNAME, sysAccept, unix.SYS_ACCEPT4)
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.translateName(ctx, 4, 5)
+	}, unix.SYS_RECVFROM)
 
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		// priority-inheritance lock words hold virtual TIDs, which the kernel would resolve as host threads: report the operations as unsupported (the C library then refuses to create such mutexes)

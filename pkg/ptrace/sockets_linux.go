@@ -61,7 +61,7 @@ func (s *supervisor) hostAddress(ctx *simulation.SyscallCtx, regs *ptraceRegs, a
 	case binding && err == nil:
 		return fail(syscall.EADDRINUSE)
 	case binding:
-		return s.bindInTree(ctx, regs, joinVPath(ctx.Process.CWD(), name), opts)
+		return s.bindInTree(ctx, regs, joinVPath(ctx.Process.CWD(), name), name, opts)
 	case err != nil:
 		return fail(vfs.ErrnoOf(err))
 	case !r.HasAccessPerm(opts.Creds, 0o222):
@@ -86,7 +86,7 @@ func (s *supervisor) hostAddress(ctx *simulation.SyscallCtx, regs *ptraceRegs, a
 }
 
 // bindInTree makes the socket that a bind to a name in a tree is to make, and returns the address the kernel is to bind: the node of the tree is made now, with the host path of a real socket behind it (see backing_linux.go), which the kernel makes of the bind; and if the bind does not succeed the node is taken back.  A name where no tree can make one is refused as a read-only tree is.
-func (s *supervisor) bindInTree(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string, opts vfs.ResolveOpts) ([]byte, bool) {
+func (s *supervisor) bindInTree(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath, name string, opts vfs.ResolveOpts) ([]byte, bool) {
 	fail := func(errno syscall.Errno) ([]byte, bool) {
 		s.intercept(ctx.Thread, regs, negErrno(errno))
 		return nil, false
@@ -119,6 +119,7 @@ func (s *supervisor) bindInTree(ctx *simulation.SyscallCtx, regs *ptraceRegs, vp
 		target.Mem.Unlink(target.Rel) //nolint:errcheck // and so is it taken back
 		return fail(vfs.ErrnoOf(err))
 	}
+	s.backings.name(host, name) // which is what getsockname is to say
 	tree, rel := target.Mem, target.Rel
 	ctx.Thread.OnExit = func(result int64) {
 		if result != 0 {
@@ -126,6 +127,81 @@ func (s *supervisor) bindInTree(ctx *simulation.SyscallCtx, regs *ptraceRegs, vp
 		}
 	}
 	return unixAddress(host), true
+}
+
+// socklen_t, the type of the length of an address, is 4 bytes in every ABI.
+const socklenSize = 4
+
+// translateName arranges for the unix socket address that the call is to write at argument addrArg (and the length of it at argument lenArg), as getsockname, getpeername, accept and recvfrom do, to say the name the guest bound the socket by where the kernel will say the real path of the socket the supervisor made for it (backing_linux.go).  The kernel writes no more than the length it is given, so it is that length that bounds what is written back, as the length it says the address has is the whole length of the one that is said.
+func (s *supervisor) translateName(ctx *simulation.SyscallCtx, addrArg, lenArg int) {
+	addr, lenAddr := ctx.Args[addrArg], ctx.Args[lenArg]
+	if addr == 0 || lenAddr == 0 {
+		return
+	}
+	var given [socklenSize]byte
+	if ctx.ReadMem(lenAddr, given[:]) != nil {
+		return
+	}
+	hostPID := ctx.HostPID
+	capacity := int(binary.LittleEndian.Uint32(given[:]))
+	ctx.Thread.OnExit = func(result int64) {
+		if result >= 0 {
+			s.fixName(hostPID, addr, lenAddr, capacity)
+		}
+	}
+}
+
+// fixName rewrites the address at addr, which a call has written, if it is the real path of a socket that the supervisor made: the guest's name is written in its place, and the length at lenAddr is that of the whole of it, as the kernel's is.
+func (s *supervisor) fixName(hostPID int, addr, lenAddr uintptr, capacity int) {
+	var lenBuf [socklenSize]byte
+	if s.readMem(hostPID, lenAddr, lenBuf[:]) != nil {
+		return
+	}
+	told := int(binary.LittleEndian.Uint32(lenBuf[:])) // the length of the address, which may be more than what was room for
+	got := min(told, capacity, familySize+sunPathMax)
+	if got <= familySize {
+		return
+	}
+	raw := make([]byte, got)
+	if s.readMem(hostPID, addr, raw) != nil {
+		return
+	}
+	real, ok := socketPath(raw)
+	if !ok {
+		return
+	}
+	name, ok := s.backings.virtual(real, told > got)
+	if !ok {
+		return
+	}
+	out := unixAddress(name)
+	if capacity > 0 {
+		if s.writeMem(hostPID, addr, out[:min(len(out), capacity)]) != nil {
+			return
+		}
+	}
+	s.writeMem(hostPID, lenAddr, binary.LittleEndian.AppendUint32(nil, uint32(len(out)))) //nolint:errcheck // a guest that can no longer be written to is gone
+}
+
+// translateRecvName is translateName for the address of the message that recvmsg is to receive, in the header at argument 1: the pointer to the address, and the length of it in the header.
+func (s *supervisor) translateRecvName(ctx *simulation.SyscallCtx) {
+	l := msgLayoutOf(abi(ctx.Thread.ABI))
+	var header [56]byte
+	if ctx.ReadMem(ctx.Args[1], header[:l.size]) != nil {
+		return
+	}
+	addr := word(header[l.name:], uintptr(l.align))
+	namelenAddr := ctx.Args[1] + uintptr(l.namelen)
+	if addr == 0 {
+		return
+	}
+	capacity := int(binary.LittleEndian.Uint32(header[l.namelen:]))
+	hostPID := ctx.HostPID
+	ctx.Thread.OnExit = func(result int64) {
+		if result >= 0 {
+			s.fixName(hostPID, addr, namelenAddr, capacity)
+		}
+	}
 }
 
 // handleAddress serves the calls that take a socket address in argument i and its length in the next: connect(2), bind(2), and sendto(2).
