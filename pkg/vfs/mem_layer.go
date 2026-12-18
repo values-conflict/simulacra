@@ -15,8 +15,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// memHostPath is the host path a guest's kernel is given to open for a directory of an in-memory layer, which has none of its own: the host's root, a directory that exists wherever the supervisor runs.  What the guest reads from the descriptor is the supervisor's (a listing it serves, a stat it answers), never what the kernel would say of this.
-const memHostPath = "/"
+// MemHostPath is the host path a guest's kernel is given to open for a directory of an in-memory layer, which has none of its own: the host's root, a directory that exists wherever the supervisor runs.  What the guest reads from the descriptor is the supervisor's (a listing it serves, a stat it answers), never what the kernel would say of this.
+const MemHostPath = "/"
 
 // IsMem reports whether the layer is an in-memory tree.
 func (l Layer) IsMem() bool { return l.Mem != nil }
@@ -79,7 +79,7 @@ func (l Layer) hostPath(rel string, isDir bool) string {
 	case l.Mem == nil:
 		return joinHostPath(l.Backend.Dir(), rel)
 	case isDir:
-		return memHostPath
+		return MemHostPath
 	default:
 		return ""
 	}

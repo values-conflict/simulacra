@@ -1,0 +1,371 @@
+//go:build linux
+
+// Opening the regular files of an in-memory layer.  Their data is an anonymous file the supervisor holds, and the guest's own kernel is to do the reads, writes and mappings on it, so the guest is given a descriptor of it, and that descriptor is the result of its open.  The supervisor makes the file description the open is to make (opening its own /proc link of the file, with the access mode and the other flags that mean something to a file the guest asked for, so that its offset and its flags are its own, as any open's are), and gets it into the guest over a socket: the guest makes one and connects it to a listening socket of the supervisor's (whose name nothing but the supervisor knows, and which accepts only the process it is expecting), the supervisor sends the description, and the guest receives it with a recvmsg.  Those calls, and the buffers they need, are injected before the guest's own syscall, which is then answered with the number of the descriptor and not run.  (A socket pair whose one end the supervisor took a copy of, by pidfd_getfd, would not need the listener, but container runtimes commonly refuse that call.)
+//
+// The supervisor's /proc entry cannot be the way for the guest to open the file itself: the supervisor is not dumpable, on purpose, so that a guest cannot reach into it through /proc, and that closes the descriptors it holds to the guest as well.
+//
+// What the supervisor reads of the guest's memory in the course of this, the number of the descriptor received, the guest could change, since the kernel wrote it where it can: a thread of its own process that did would be told its open gave a descriptor of its own that it already had, which is nothing it could not do.
+
+package ptrace
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/values-conflict/simulacra/pkg/simulation"
+	"github.com/values-conflict/simulacra/pkg/vfs"
+	"github.com/values-conflict/simulacra/pkg/vfs/mem"
+	"golang.org/x/sys/unix"
+)
+
+// the open flags of the guest that the file description made for it keeps: the access mode, and what changes how it is read and written; the rest is the work of the open that finds the file (creating, truncating, following), or of the descriptor's own flags
+const memOpenKept = unix.O_ACCMODE | unix.O_APPEND | unix.O_NOATIME | unix.O_SYNC | unix.O_DSYNC | unix.O_NONBLOCK
+
+// the memory the injected calls work in: a page the guest maps for them, in which are the address the socket is connected to, the byte the descriptor travels with, its iovec, the message header, and the control message
+const (
+	memPage          = 4096
+	memAddrOffset    = 0
+	memDataOffset    = 96
+	memIovecOffset   = 112
+	memHeaderOffset  = 144
+	memControlOffset = 208
+	memControlSize   = 32
+)
+
+// guestUmask is the file creation mask of the process, which only the kernel keeps.
+func guestUmask(tgid int) uint32 {
+	// ISOLATION: read of the host's /proc for one process.
+	// Checked against: the supervisor file access rule -- the path is built from the ID of a supervised process, not from guest input.
+	// Safe because: nothing is modified, and what is read, a number, decides only the mode a file is made with.
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", tgid))
+	if err == nil {
+		for line := range strings.Lines(string(data)) {
+			if v, ok := strings.CutPrefix(line, "Umask:"); ok {
+				if mask, err := strconv.ParseUint(strings.TrimSpace(v), 8, 32); err == nil {
+					return uint32(mask)
+				}
+			}
+		}
+	}
+	return 0o022
+}
+
+// createInMemory makes the file the guest's open of vpath asks for where it is not, if the directory it would be in is one of an in-memory layer, and gives the guest the open of it.  handled is false where it is not one, which is left as a tree that cannot be changed; otherwise the syscall is dealt with.
+func (s *supervisor) createInMemory(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string, flags int32, mode uint32, creds *vfs.Creds, opts vfs.ResolveOpts) (handled bool) {
+	fail := func(errno syscall.Errno) bool {
+		s.intercept(ctx.Thread, regs, negErrno(errno))
+		return true
+	}
+	target, err := ctx.Sim.VFS.CreateTarget(vpath, opts)
+	switch {
+	case err == syscall.EROFS:
+		return false
+	case err != nil:
+		return fail(vfs.ErrnoOf(err))
+	case !target.Parent.HasAccessPerm(creds, 0o222) || !target.Parent.HasAccessPerm(creds, 0o111):
+		return fail(syscall.EACCES)
+	}
+	gid := creds.EGID
+	if target.Parent.Mode&unix.S_ISGID != 0 {
+		gid = target.Parent.GID
+	}
+	h, _, err := target.Mem.Create(target.Rel, mode&^guestUmask(ctx.Process.HostTGID())&0o7777, creds.EUID, gid, flags&unix.O_EXCL != 0)
+	if err != nil {
+		return fail(vfs.ErrnoOf(err))
+	}
+	s.handOver(ctx, regs, path.Join(target.Parent.VPath, path.Base(vpath)), flags, h)
+	return true
+}
+
+// openMemFile opens the regular file r of an in-memory layer as the guest's open asks, and deals with the syscall.
+func (s *supervisor) openMemFile(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *vfs.Resolved, flags int32, exclusive bool, creds *vfs.Creds) {
+	fail := func(errno syscall.Errno) {
+		s.intercept(ctx.Thread, regs, negErrno(errno))
+	}
+	access := flags & unix.O_ACCMODE
+	writes := access != unix.O_RDONLY || flags&unix.O_TRUNC != 0
+	switch {
+	case exclusive:
+		fail(syscall.EEXIST)
+		return
+	case flags&unix.O_DIRECTORY != 0:
+		fail(syscall.ENOTDIR)
+		return
+	case writes && !r.Mount.Layers[r.Layer].Writable:
+		fail(syscall.EROFS)
+		return
+	case access != unix.O_WRONLY && !r.HasAccessPerm(creds, 0o444) || access != unix.O_RDONLY && !r.HasAccessPerm(creds, 0o222):
+		fail(syscall.EACCES)
+		return
+	}
+	h, err := r.Mem.Open(r.Rel)
+	if err != nil {
+		fail(vfs.ErrnoOf(err))
+		return
+	}
+	s.handOver(ctx, regs, r.VPath, flags, h)
+}
+
+// handOver arranges for the guest to be given the file h in answer to its open of vpath: the open is not run, but answered with the number of the descriptor that the calls queued to run before it deliver.  It takes the handle.
+func (s *supervisor) handOver(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string, flags int32, h *mem.Handle) {
+	fd, err := h.Fd() // the file is made if it has none yet
+	if err == nil && flags&unix.O_TRUNC != 0 {
+		err = h.Truncate(0)
+	}
+	if err != nil {
+		h.Close() //nolint:errcheck // nothing was handed over
+		s.intercept(ctx.Thread, regs, negErrno(vfs.ErrnoOf(err)))
+		return
+	}
+	// the open is answered, not run; its result is the descriptor received, which the last of the calls puts there
+	s.intercept(ctx.Thread, regs, 0)
+	ctx.Thread.PendingOpenRecord = true
+	ctx.Thread.PendingOpenVFSPath = vpath
+
+	tgid, l := ctx.Process.HostTGID(), msgLayoutOf(abi(ctx.Thread.ABI))
+	s.queueInjection(ctx.HostPID, func(in *injection) []injectedCall {
+		return s.handOverCalls(in, h, fd, flags, tgid, l)
+	})
+}
+
+// handOverCalls are the calls that give a task a file description of h made as flags say, and leave its number as the result of the open that is answered.
+func (s *supervisor) handOverCalls(in *injection, h *mem.Handle, memfd uintptr, flags int32, tgid int, l msgLayout) []injectedCall {
+	var (
+		page   uintptr
+		sock   = int32(-1) // the guest's socket
+		failed bool
+		once   sync.Once
+	)
+	done := func() { once.Do(func() { h.Close() }) } //nolint:errcheck // the guest has its own file description by now
+	die := func(errno syscall.Errno) {
+		if !failed {
+			failed = true
+			in.fail(s, errno)
+			in.thread.ClearPendingOpenState()
+		}
+	}
+	tid := in.hostPID
+	w := int(l.align)
+	word := func(buf []byte, off int, v uintptr) {
+		if w == 8 {
+			binary.LittleEndian.PutUint64(buf[off:], uint64(v))
+		} else {
+			binary.LittleEndian.PutUint32(buf[off:], uint32(v))
+		}
+	}
+	name, err := s.descriptorSocketName()
+	if err != nil {
+		slog.Error("cannot listen for the descriptors of in-memory files", "err", err)
+		return []injectedCall{{
+			prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) { return 0, [6]uint64{}, false },
+			finish:  func(int64) {},
+		}, {
+			prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) { return 0, [6]uint64{}, false },
+			finish:  func(int64) { die(syscall.EIO); done() },
+		}}
+	}
+	addrLen := 2 + 1 + len(name) // the family, and an abstract name: a NUL, then the name
+	return []injectedCall{{      // a page to work in
+		prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) {
+			// ISOLATION: native mmap in the guest process.
+			// Checked against: the isolation invariant -- it maps anonymous memory of the guest's own, which is unmapped again before the guest's syscall is answered.
+			// Safe because: it maps nothing of the host, and what is read from it is read with care for what a thread of the guest could have written there.
+			return sysMmap, [6]uint64{0, memPage, unix.PROT_READ | unix.PROT_WRITE, unix.MAP_PRIVATE | unix.MAP_ANONYMOUS, ^uint64(0), 0}, true
+		},
+		finish: func(result int64) {
+			if result < 0 && result > -4096 {
+				die(syscall.Errno(-result))
+				return
+			}
+			page = uintptr(result)
+			if in.thread.ABI == uint8(abiNarrow) {
+				page = uintptr(uint32(result))
+			}
+			buf := make([]byte, memControlOffset+memControlSize)
+			binary.LittleEndian.PutUint16(buf[memAddrOffset:], unix.AF_UNIX)
+			copy(buf[memAddrOffset+3:], name) // the byte after the family is the NUL that makes the name abstract
+			// the message the descriptor is received in: one byte of data, and room for the control message that carries it
+			word(buf, memIovecOffset, page+memDataOffset)
+			word(buf, memIovecOffset+w, 1)
+			hdr := memHeaderOffset
+			word(buf, hdr+l.namelen+w, page+memIovecOffset) // msg_iov
+			word(buf, hdr+l.namelen+2*w, 1)                 // msg_iovlen
+			word(buf, hdr+l.control, page+memControlOffset)
+			word(buf, hdr+l.controllen, memControlSize)
+			if err := s.writeMem(tid, page, buf); err != nil {
+				die(syscall.EFAULT)
+			}
+		},
+	}, { // a socket
+		prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) {
+			if failed {
+				return 0, [6]uint64{}, false
+			}
+			// ISOLATION: native socket in the guest process.
+			// Checked against: the isolation invariant -- it makes one descriptor of the guest's own, which is closed again before the guest's syscall is answered.
+			// Safe because: nothing is bound, and it is connected only to the supervisor's own listening socket.
+			return unix.SYS_SOCKET, [6]uint64{unix.AF_UNIX, unix.SOCK_STREAM | unix.SOCK_CLOEXEC, 0}, true
+		},
+		finish: func(result int64) {
+			if failed {
+				return
+			}
+			if result < 0 {
+				die(syscall.Errno(-result))
+				return
+			}
+			sock = int32(result)
+		},
+	}, { // connected to the supervisor, which sends the description
+		prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) {
+			if failed {
+				return 0, [6]uint64{}, false
+			}
+			// ISOLATION: native connect in the guest process.
+			// Checked against: the isolation invariant -- the address is the supervisor's own abstract listening socket, which the supervisor wrote and which no path of the guest's view leads to.
+			// Safe because: the supervisor accepts the one connection it is expecting, from this process, and closes any other.
+			return unix.SYS_CONNECT, [6]uint64{uint64(sock), uint64(page + memAddrOffset), uint64(addrLen)}, true
+		},
+		finish: func(result int64) {
+			if failed {
+				return
+			}
+			if result < 0 {
+				die(syscall.Errno(-result))
+				return
+			}
+			if err := s.sendDescription(tgid, memfd, flags); err != nil {
+				slog.Error("cannot give a guest a descriptor of an in-memory file", "pid", tgid, "err", err)
+				die(syscall.EIO)
+			}
+		},
+	}, { // the description, received
+		prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) {
+			if failed {
+				return 0, [6]uint64{}, false
+			}
+			recvFlags := uint64(0)
+			if flags&unix.O_CLOEXEC != 0 {
+				recvFlags = unix.MSG_CMSG_CLOEXEC
+			}
+			// ISOLATION: native recvmsg in the guest process.
+			// Checked against: the isolation invariant -- it receives, on the guest's own socket, the one description the supervisor sent.
+			// Safe because: the data is waiting already, so it cannot block, and what arrives is a description of the file the guest asked to open.
+			return unix.SYS_RECVMSG, [6]uint64{uint64(sock), uint64(page + memHeaderOffset), recvFlags}, true
+		},
+		finish: func(result int64) {
+			if failed {
+				return
+			}
+			var control [memControlSize]byte
+			if result < 0 || s.readMem(tid, page+memControlOffset, control[:]) != nil {
+				die(syscall.EIO)
+				return
+			}
+			// the message is a header of the ABI's size, then the descriptor
+			if w == 8 && binary.LittleEndian.Uint64(control[:]) < 20 || w == 4 && binary.LittleEndian.Uint32(control[:]) < 16 {
+				die(syscall.EIO)
+				return
+			}
+			in.thread.PendingRax = uint64(binary.LittleEndian.Uint32(control[l.cmsgHeader:]))
+		},
+	}, {
+		prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) {
+			return unix.SYS_CLOSE, [6]uint64{uint64(sock)}, sock >= 0
+		},
+		finish: func(int64) {},
+	}, {
+		prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) {
+			return unix.SYS_MUNMAP, [6]uint64{uint64(page), memPage}, page != 0
+		},
+		finish: func(int64) { done() },
+	}}
+}
+
+// descriptorSocket is the supervisor's listening socket for the descriptors it gives guests, made when the first is wanted: an abstract one with a name made at random, which no path of any guest's view leads to.
+type descriptorSocket struct {
+	once sync.Once
+	l    *net.UnixListener
+	name string
+	err  error
+}
+
+// descriptorSocketName is the abstract name of the supervisor's listening socket, without the NUL.
+func (s *supervisor) descriptorSocketName() (string, error) {
+	s.descriptors.once.Do(func() {
+		var random [16]byte
+		if _, err := rand.Read(random[:]); err != nil { // coverage exception: the system's randomness does not fail
+			s.descriptors.err = err
+			return
+		}
+		name := "simulacra-" + hex.EncodeToString(random[:])
+		l, err := net.ListenUnix("unix", &net.UnixAddr{Name: "@" + name, Net: "unix"})
+		if err != nil {
+			s.descriptors.err = err
+			return
+		}
+		l.SetUnlinkOnClose(false) // abstract: there is no file
+		s.descriptors.l, s.descriptors.name = l, name
+	})
+	return s.descriptors.name, s.descriptors.err
+}
+
+// closeDescriptorSocket closes the listening socket, if it was made.
+func (s *supervisor) closeDescriptorSocket() {
+	if s.descriptors.l != nil {
+		s.descriptors.l.Close() //nolint:errcheck
+	}
+}
+
+// sendDescription sends a new file description of the anonymous file memfd, opened as flags say, to the connection the guest process tgid has made to the listening socket.  A connection from any other process is closed, and the wait for the right one is short, since it has been made already.
+func (s *supervisor) sendDescription(tgid int, memfd uintptr, flags int32) error {
+	// ISOLATION: open of the supervisor's own descriptor through its own /proc, and the descriptors of a socket the supervisor listens on.
+	// Checked against: the supervisor file access rule -- the file is the anonymous memfd the supervisor itself holds for the file the guest asked to open, and the connection is the supervisor's own.
+	// Safe because: what is sent is a file the guest was entitled to open, with the access it asked for and was checked for, to the process that asked, and every descriptor made here is closed in this function.
+	desc, err := unix.Open(fmt.Sprintf("/proc/self/fd/%d", memfd), int(flags)&memOpenKept|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open the file: %w", err)
+	}
+	defer unix.Close(desc) //nolint:errcheck
+	l := s.descriptors.l
+	l.SetDeadline(time.Now().Add(2 * time.Second)) //nolint:errcheck
+	for range 16 {
+		conn, err := l.AcceptUnix()
+		if err != nil {
+			return fmt.Errorf("accept: %w", err)
+		}
+		if peer, ok := peerPID(conn); ok && peer == tgid {
+			_, _, err := conn.WriteMsgUnix([]byte{0}, unix.UnixRights(desc), nil)
+			conn.Close() //nolint:errcheck // the guest has the description or has not, whatever closing does
+			return err
+		}
+		conn.Close() //nolint:errcheck // not who is expected
+	}
+	return errors.New("no connection from the expected process")
+}
+
+// peerPID is the process at the other end of the connection.
+func peerPID(conn *net.UnixConn) (int, bool) {
+	raw, err := conn.SyscallConn()
+	if err != nil { // coverage exception: a connection accepted a moment ago has its descriptor
+		return 0, false
+	}
+	var cred *unix.Ucred
+	var credErr error
+	if err := raw.Control(func(fd uintptr) { cred, credErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) }); err != nil || credErr != nil {
+		return 0, false
+	}
+	return int(cred.Pid), true
+}

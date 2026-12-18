@@ -1,6 +1,6 @@
 //go:build linux
 
-// Syscall injection: setup the supervisor runs inside a new process image, in place of (and before) the image's first syscall.  At that point the task is the only one using its address space and has installed no signal handlers, so nothing of the guest's can observe or interrupt the sequence.
+// Syscall injection: calls the supervisor runs in a task before a syscall of its own, by rewinding the task onto the syscall instruction once for each.  The first use is the setup of a new process image, in place of (and before) the image's first syscall, when the task is the only one using its address space and has installed no signal handlers, so that nothing of the guest's can observe or interrupt the sequence.  The others are made at the entry of a syscall of a running task, whose other threads can see what it does to the descriptor table while it does it, and nothing else.
 
 package ptrace
 
@@ -25,6 +25,14 @@ type injection struct {
 	displaced ptraceRegs     // the guest syscall being stood in for
 	pending   []injectedCall // the head is in flight
 	want      uintptr        // the number of the call in flight
+	hostPID   int
+	thread    *simulation.TracedThread
+	replay    bool // the syscall was dealt with before the calls were injected: it is not to be again when it runs
+}
+
+// fail makes the syscall the calls are made before fail with errno, instead of running: what it was going to do cannot be done.
+func (in *injection) fail(s *supervisor, errno syscall.Errno) {
+	s.intercept(in.thread, &in.displaced, negErrno(errno))
 }
 
 // loadCall points regs at the next call that wants to run, discarding those that do not, and reports whether there is one.
@@ -49,7 +57,7 @@ func (s *supervisor) startSetup(hostPID int, proc *simulation.Process, thread *s
 	if _, due := s.needsSetup.LoadAndDelete(hostPID); !due {
 		return false
 	}
-	in := &injection{displaced: *regs}
+	in := &injection{displaced: *regs, hostPID: hostPID, thread: thread}
 	if hostPID == s.initHostPID && s.wantSubreaper {
 		s.wantSubreaper = false
 		in.pending = append(in.pending, s.subreaperCall())
@@ -59,6 +67,27 @@ func (s *supervisor) startSetup(hostPID int, proc *simulation.Process, thread *s
 		in.pending = append(in.pending, s.commCall(hostPID, proc, name.(string)))
 	}
 
+	return s.runInjection(hostPID, thread, regs, in)
+}
+
+// startInjection starts the calls a handler queued for the syscall it has just dealt with, which are to run before it does, reporting whether there were any.  The registers are the syscall's as the handler left them; the task is resumed with the first call's.
+func (s *supervisor) startInjection(hostPID int, thread *simulation.TracedThread, regs *ptraceRegs) bool {
+	v, queued := s.queuedInjections.LoadAndDelete(hostPID)
+	if !queued {
+		return false
+	}
+	in := &injection{displaced: *regs, hostPID: hostPID, thread: thread, replay: true}
+	in.pending = v.(func(in *injection) []injectedCall)(in)
+	return s.runInjection(hostPID, thread, regs, in)
+}
+
+// queueInjection has the calls build makes run in the task before the syscall that is being dealt with.
+func (s *supervisor) queueInjection(hostPID int, build func(in *injection) []injectedCall) {
+	s.queuedInjections.Store(hostPID, build)
+}
+
+// runInjection sets the task up to run the first call of in, if it has one.
+func (s *supervisor) runInjection(hostPID int, thread *simulation.TracedThread, regs *ptraceRegs, in *injection) bool {
 	next := *regs
 	if !in.loadCall(&next) {
 		return false
@@ -68,6 +97,17 @@ func (s *supervisor) startSetup(hostPID int, proc *simulation.Process, thread *s
 		return false
 	}
 	s.injections.Store(hostPID, in)
+	thread.AwaitingPassthroughExit = true
+	s.ptraceSyscall(hostPID, 0) //nolint:errcheck
+	return true
+}
+
+// resumeReplay lets the entry stop of a syscall that is run again go by to its exit stop without looking at it again: it is not the guest's, but the supervisor's, to run as it set it up.
+func (s *supervisor) resumeReplay(hostPID int, thread *simulation.TracedThread) bool {
+	if !thread.ReplayEntry {
+		return false
+	}
+	thread.ReplayEntry = false
 	thread.AwaitingPassthroughExit = true
 	s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 	return true
@@ -104,6 +144,7 @@ func (s *supervisor) injectionExit(hostPID int) bool {
 			next = in.displaced
 			next.rearm()
 			s.injections.Delete(hostPID)
+			in.thread.ReplayEntry = in.replay
 		}
 		next.setPC(next.pc() - next.syscallLen())
 		if err := s.ptraceSetRegs(hostPID, &next); err != nil {

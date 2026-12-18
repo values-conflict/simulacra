@@ -8,6 +8,7 @@ package mem
 import (
 	"errors"
 	"io"
+	"os"
 	"path"
 	"sort"
 	"strings"
@@ -34,6 +35,8 @@ type File interface {
 	// Fd is the host descriptor, for mmap and for handing the file to a guest.
 	Fd() uintptr
 	Truncate(size int64) error
+	// Stat is what the kernel says of the file: its size and its modification time, which a descriptor handed to a guest changes without the backend's knowing.
+	Stat() (os.FileInfo, error)
 	Close() error
 }
 
@@ -269,7 +272,26 @@ func (b *Backend) release(n *node) {
 	n.size = 0
 }
 
+// sync takes from the anonymous file what a descriptor of it, which a guest writes through, has changed behind the backend's back: the size, which counts against the limit, and the modification time.  A file that cannot be asked keeps what the backend had.
+func (b *Backend) sync(n *node) {
+	if n.file == nil {
+		return
+	}
+	fi, err := n.file.Stat()
+	if err != nil {
+		return
+	}
+	if size := fi.Size(); size != n.size {
+		b.used += size - n.size
+		n.size = size
+	}
+	if mt := fi.ModTime(); mt.After(n.mtime) {
+		n.mtime = mt
+	}
+}
+
 func (b *Backend) info(n *node) Info {
+	b.sync(n)
 	i := Info{Ino: n.ino, Mode: n.mode, Nlink: n.nlink, UID: n.uid, GID: n.gid, Rdev: n.rdev, Atime: n.atime, Mtime: n.mtime, Ctime: n.ctime}
 	switch {
 	case n.isDir():
@@ -701,10 +723,18 @@ func (b *Backend) Removexattr(p, name string) error {
 	return nil
 }
 
-// Usage is the bytes the regular files hold, and the limit they may (zero for none).
+// Usage is the bytes the regular files hold, and the limit they may (zero for none).  A file a guest has open and writes through is asked what size it is now.
 func (b *Backend) Usage() (used, limit int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	var walk func(n *node)
+	walk = func(n *node) {
+		b.sync(n)
+		for _, c := range n.children {
+			walk(c)
+		}
+	}
+	walk(b.root)
 	return b.used, b.limit
 }
 

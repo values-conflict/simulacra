@@ -183,7 +183,7 @@ func init() {
 	}, unix.SYS_EXECVE, unix.SYS_EXECVEAT) // reading its vectors in the ABI's pointers
 
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
-		s.serveOpen(ctx, regs, atFDCWD, 0, unix.O_CREAT|unix.O_WRONLY|unix.O_TRUNC)
+		s.serveOpen(ctx, regs, atFDCWD, 0, unix.O_CREAT|unix.O_WRONLY|unix.O_TRUNC, uint32(ctx.Args[1]))
 	}, sysCreat)
 
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) { s.handleClose(ctx) }, unix.SYS_CLOSE)

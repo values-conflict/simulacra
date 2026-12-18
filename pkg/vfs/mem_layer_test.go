@@ -51,7 +51,7 @@ func TestAnInMemoryLayerResolvesLikeAHostOne(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if root.Mem == nil || root.Backend != nil || root.Mode != unix.S_IFDIR|0o1777 || root.HostPath != memHostPath || !v.DirNeedsMerge(root) {
+	if root.Mem == nil || root.Backend != nil || root.Mode != unix.S_IFDIR|0o1777 || root.HostPath != MemHostPath || !v.DirNeedsMerge(root) {
 		t.Errorf("the tree's root = %+v: want a directory 01777 of the in-memory layer, with the host's root to open and a listing the supervisor serves", root)
 	}
 
@@ -227,7 +227,7 @@ func TestLayerWithNoHostDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := Layer{Mem: mb}
-	if !l.IsMem() || l.hostDir() != "" || l.hostPath("/x", false) != "" || l.hostPath("/x", true) != memHostPath {
+	if !l.IsMem() || l.hostDir() != "" || l.hostPath("/x", false) != "" || l.hostPath("/x", true) != MemHostPath {
 		t.Errorf("an in-memory layer has a host path")
 	}
 	if err := l.close(); err != nil {
@@ -245,5 +245,89 @@ func TestLayerWithNoHostDirectory(t *testing.T) {
 	}
 	if _, err := l.lstat("/nowhere"); err != syscall.ENOENT {
 		t.Errorf("lstat of a missing name = %v", err)
+	}
+}
+
+func TestCreateTarget(t *testing.T) {
+	// a tmpfs of its own, and the host's tree under an in-memory layer
+	v, mb := memVFS(t)
+	if err := mb.Mkdir("/d", 0o755, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if h, _, err := mb.Create("/file", 0o644, 0, 0, true); err != nil {
+		t.Fatal(err)
+	} else {
+		h.Close() //nolint:errcheck
+	}
+	opts := ResolveOpts{}
+	target, err := v.CreateTarget("/mnt/d/new", opts)
+	if err != nil || target.Mem != mb || target.Rel != "/d/new" || target.Parent.VPath != "/mnt/d" || target.Mount.Target != "/mnt" {
+		t.Errorf("CreateTarget = %+v, %v, want /d/new of the tree, below /mnt/d", target, err)
+	}
+	if target, err = v.CreateTarget("/mnt/new", opts); err != nil || target.Rel != "/new" || target.Parent.VPath != "/mnt" {
+		t.Errorf("CreateTarget in the root of the tree = %+v, %v", target, err)
+	}
+	for _, tt := range []struct {
+		name, vpath string
+		want        syscall.Errno
+	}{
+		{"a directory that is not there", "/mnt/nowhere/new", syscall.ENOENT},
+		{"below a file", "/mnt/file/new", syscall.ENOTDIR},
+		{"a host directory's writes, which are not served", "/dir/new", syscall.EROFS},
+		{"below a device of the synthetic /dev", "/dev/null/x", syscall.ENOTDIR},
+		{"a directory of the synthetic /dev", "/dev/new", syscall.EROFS},
+	} {
+		if _, err := v.CreateTarget(tt.vpath, opts); err != tt.want {
+			t.Errorf("%s: CreateTarget(%s) = %v, want %v", tt.name, tt.vpath, err, tt.want)
+		}
+	}
+}
+
+func TestCreateTargetCopiesDirectoriesUpFromBelow(t *testing.T) {
+	lower := t.TempDir()
+	layerTree(t, lower) // /dir/inner and the rest
+	tv := buildTestVFS(t, lower, "", nil, nil)
+	base := tv.V.MountForPath("/")
+	mb, err := mem.New(mem.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mb.Close() //nolint:errcheck
+	base.Layers = append([]Layer{{Mem: mb, Writable: true}}, base.Layers...)
+
+	target, err := tv.V.CreateTarget("/dir/new", ResolveOpts{})
+	if err != nil || target.Rel != "/dir/new" {
+		t.Fatalf("CreateTarget = %+v, %v", target, err)
+	}
+	info, err := mb.Lstat("/dir")
+	if err != nil || !info.IsDir() || info.Mode&0o777 != 0o755 {
+		t.Errorf("the tree's /dir = %+v, %v, want the host's directory copied up with its mode", info, err)
+	}
+	// below a file of a lower layer there is no directory to copy
+	if _, err := tv.V.CreateTarget("/file1/new", ResolveOpts{}); err != syscall.ENOTDIR {
+		t.Errorf("below a file = %v, want ENOTDIR", err)
+	}
+	// and a file in the tree where a directory of the lower layers is
+	if h, _, err := mb.Create("/hidden2", 0o644, 0, 0, true); err == nil {
+		h.Close() //nolint:errcheck
+	}
+	if err := tv.V.copyUpDirs(base, mb, 0, "/hidden2/x"); err != syscall.ENOTDIR {
+		t.Errorf("copying a directory up below a file of the tree = %v, want ENOTDIR", err)
+	}
+	// a directory the lower layers do not have either
+	if err := tv.V.copyUpDirs(base, mb, 0, "/nowhere/x"); err != syscall.ENOENT {
+		t.Errorf("copying a directory up that is nowhere = %v, want ENOENT", err)
+	}
+	// ... or has as a file
+	if err := tv.V.copyUpDirs(base, mb, 0, "/file1/x"); err != syscall.ENOTDIR {
+		t.Errorf("copying a directory up that is a file below = %v, want ENOTDIR", err)
+	}
+}
+
+func TestCreateTargetOnAReadOnlyTree(t *testing.T) {
+	v, _ := memVFS(t)
+	v.MountForPath("/mnt").Layers[0].Writable = false
+	if _, err := v.CreateTarget("/mnt/new", ResolveOpts{}); err != syscall.EROFS {
+		t.Errorf("CreateTarget on a read-only tmpfs = %v, want EROFS", err)
 	}
 }

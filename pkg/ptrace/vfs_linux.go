@@ -278,23 +278,23 @@ func (s *supervisor) handleReadlink(ctx *simulation.SyscallCtx, regs *ptraceRegs
 
 // handleOpenat implements the openat protocol: the guest path is resolved through the VFS, the path argument is pointed at the host path in scratch memory, and the syscall passes through to the kernel (which opens the real file).  At the exit stop the guest's argument is put back and, on success, the fd is recorded in the process fd table with its VFS path and (for merged/synthetic directories) its listing cursor.
 func (s *supervisor) handleOpenat(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
-	s.serveOpen(ctx, regs, ctx.Args[0], 1, int32(ctx.Args[2]))
+	s.serveOpen(ctx, regs, ctx.Args[0], 1, int32(ctx.Args[2]), uint32(ctx.Args[3]))
 }
 
 // handleOpen serves open(2) -- glibc's opendir() is built on open(), not openat, so the plain form must go through the same VFS path (dirfd is AT_FDCWD).
 func (s *supervisor) handleOpen(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
-	s.serveOpen(ctx, regs, atFDCWD, 0, int32(ctx.Args[1]))
+	s.serveOpen(ctx, regs, atFDCWD, 0, int32(ctx.Args[1]), uint32(ctx.Args[2]))
 }
 
 // serveOpen is the open(2) family's read side, for the path argument pathArg anchored at dirfd.
-func (s *supervisor) serveOpen(ctx *simulation.SyscallCtx, regs *ptraceRegs, dirfd uintptr, pathArg int, flags int32) {
+func (s *supervisor) serveOpen(ctx *simulation.SyscallCtx, regs *ptraceRegs, dirfd uintptr, pathArg int, flags int32, mode uint32) {
 	if vpath, _, ok := s.virtualPath(ctx, regs, dirfd, ctx.Args[pathArg], false); ok {
-		s.openPath(ctx, regs, vpath, pathArg, flags, nil)
+		s.openPath(ctx, regs, vpath, pathArg, flags, mode, nil)
 	}
 }
 
-// openPath resolves the anchored path vpath, within limits, refuses what would change the filesystem (phase 2), and otherwise substitutes what the kernel is to open for argument pathArg, allocating a getdents64 cursor for merged and synthetic directories.  It reports false after failing the syscall.
-func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string, pathArg int, flags int32, limits *vfs.Limits) bool {
+// openPath resolves the anchored path vpath, within limits, refuses what would change the filesystem (phase 2), and otherwise substitutes what the kernel is to open for argument pathArg, allocating a getdents64 cursor for merged and synthetic directories.  mode is what a file it makes is to have.  It reports whether the kernel is to run the call with the path substituted, and false after failing the syscall, or after dealing with it altogether, as the open of a file of an in-memory layer is, which gives the guest a descriptor and the call a result of its own.
+func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string, pathArg int, flags int32, mode uint32, limits *vfs.Limits) bool {
 	fail := func(errno syscall.Errno) bool {
 		s.intercept(ctx.Thread, regs, negErrno(errno))
 		return false
@@ -307,14 +307,25 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 	if err != nil {
 		errno := vfs.ErrnoOf(err)
 		if errno == syscall.ENOENT && flags&unix.O_CREAT != 0 && !pathOnly {
-			errno = syscall.EROFS // phase 2: read-only VFS
 			if ctx.Sim.VFS.Reserved(vpath, opts) {
-				errno = syscall.EACCES
+				return fail(syscall.EACCES)
 			}
+			// a directory of an in-memory layer takes the file; any other is a tree that cannot be changed
+			if handled := s.createInMemory(ctx, regs, vpath, flags, mode, opts.Creds, opts); handled {
+				return false
+			}
+			errno = syscall.EROFS // phase 2: read-only VFS
 		}
 		return fail(errno)
 	}
+	if r.Mem != nil && !pathOnly && r.Mode&unix.S_IFMT == unix.S_IFREG {
+		s.openMemFile(ctx, regs, r, flags, exclusive, opts.Creds)
+		return false
+	}
 	host := r.HostPath
+	if pathOnly && r.Mem != nil && r.Mode&unix.S_IFMT != unix.S_IFDIR {
+		host = vfs.MemHostPath // a descriptor to name the file by, which the supervisor answers for
+	}
 	if !pathOnly {
 		var errno syscall.Errno
 		if host, errno = s.openTarget(ctx.Thread, r, opts.Creds, flags, exclusive); errno != 0 {

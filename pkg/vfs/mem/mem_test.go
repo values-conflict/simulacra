@@ -3,6 +3,7 @@ package mem
 import (
 	"errors"
 	"io"
+	"os"
 	"syscall"
 	"testing"
 	"time"
@@ -734,3 +735,53 @@ func TestWhenTheAnonymousFileCannotBeTruncated(t *testing.T) {
 		t.Errorf("used %d after a failed truncation", used)
 	}
 }
+
+// A guest writes through the descriptor it was handed, and the backend is not told: it asks the file.
+func TestWhatADescriptorChangesIsNoticed(t *testing.T) {
+	b := newBackend(t, Options{Limit: 100})
+	h := create(t, b, "/f")
+	defer h.Close()
+	write(t, h, 0, "abc")
+	before, _ := b.Lstat("/f")
+	fd, err := h.Fd()
+	ok(t, err)
+	time.Sleep(20 * time.Millisecond) // the kernel's clock for file times ticks coarsely
+	if _, err := unix.Pwrite(int(fd), []byte("defgh"), 3); err != nil {
+		t.Fatal(err)
+	}
+	after, err := b.Lstat("/f")
+	ok(t, err)
+	if after.Size != 8 || !after.Mtime.After(before.Mtime) {
+		t.Errorf("after a write through the descriptor: size %d, mtime %v (was %v), want 8 and later", after.Size, after.Mtime, before.Mtime)
+	}
+	if used, _ := b.Usage(); used != 8 {
+		t.Errorf("used %d, want 8", used)
+	}
+	if err := unix.Ftruncate(int(fd), 2); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := h.Info(); info.Size != 2 {
+		t.Errorf("size %d after a truncation through the descriptor, want 2", info.Size)
+	}
+	if used, _ := b.Usage(); used != 2 {
+		t.Errorf("used %d, want 2", used)
+	}
+	// a file the kernel cannot be asked about keeps what the backend had
+	broken := newBackend(t, Options{NewFile: func() (File, error) {
+		f, err := newMemFile()
+		if err != nil {
+			return nil, err
+		}
+		return &statFails{File: f}, nil
+	}})
+	g := create(t, broken, "/g")
+	defer g.Close()
+	write(t, g, 0, "xyz")
+	if info, err := broken.Lstat("/g"); err != nil || info.Size != 3 {
+		t.Errorf("Lstat with a file that cannot be asked = %+v, %v, want the size the backend had", info, err)
+	}
+}
+
+type statFails struct{ File }
+
+func (statFails) Stat() (os.FileInfo, error) { return nil, errors.New("no stat") }

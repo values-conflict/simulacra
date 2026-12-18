@@ -80,9 +80,14 @@ type supervisor struct {
 
 	needsSetup sync.Map // tasks whose new image awaits setup -- key: host TID (int)
 	injections sync.Map // setup in progress -- key: host TID (int); value: *injection
-	arenas     sync.Map // scratch memory of each task's image -- key: host TID (int); value: *scratchArena
-	comms      sync.Map // task names awaiting a new image's setup -- key: host TID (int); value: string
-	handed     sync.Map // files the initial process was given for writing -- key: fileID
+
+	// descriptors is the listening socket for the descriptors given to guests
+	descriptors descriptorSocket
+
+	queuedInjections sync.Map // calls a handler has asked to have run before the syscall it is serving -- key: host TID (int); value: func(*injection) []injectedCall
+	arenas           sync.Map // scratch memory of each task's image -- key: host TID (int); value: *scratchArena
+	comms            sync.Map // task names awaiting a new image's setup -- key: host TID (int); value: string
+	handed           sync.Map // files the initial process was given for writing -- key: fileID
 
 	done       chan struct{} // closed when all guest processes have exited
 	doneOnce   sync.Once
@@ -125,6 +130,8 @@ func run(ctx context.Context, sim *simulation.Simulation, preRaiseRlimits [16]un
 		guestUmask:      guestUmask,
 		hostBinary:      hostBinary,
 	}
+
+	defer s.closeDescriptorSocket()
 
 	waits.join()
 	defer waits.leave()
@@ -738,7 +745,7 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 		*regs.arg(thread.RestartArg.Index) = thread.RestartArg.Value
 		thread.HasRestartArg = false
 	}
-	if s.injectionEntry(hostPID, thread) || s.resumeRetried(hostPID, thread) {
+	if s.injectionEntry(hostPID, thread) || s.resumeReplay(hostPID, thread) {
 		return
 	}
 	if !known {
@@ -783,6 +790,11 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 
 	if sctx.Unknown {
 		s.logUnknownSyscall(&sctx)
+	}
+
+	// calls the handler has asked to have run before the syscall, which then runs again as it left it
+	if s.startInjection(hostPID, thread, regs) {
+		return
 	}
 
 	// write back any register changes (ORIG_RAX redirect, etc)
@@ -884,8 +896,12 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 // finishVFSExit applies the exit-stop bookkeeping of open (recording the new descriptor) and of dup(2).
 func (s *supervisor) finishVFSExit(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, regs *ptraceRegs) {
 	if thread.PendingOpenRecord {
-		if int64(regs.result()) >= 0 {
-			fd := simulation.VirtualFD(int32(regs.result()))
+		result := int64(regs.result())
+		if thread.HasPendingRaxRewrite { // an open the supervisor served itself: the descriptor it gave the guest is the result
+			result = int64(thread.PendingRax)
+		}
+		if result >= 0 {
+			fd := simulation.VirtualFD(int32(result))
 			if old, replaced := proc.GetFD(fd); replaced {
 				s.sim.ReleaseDirCursor(old.DirCursorKey) // closed without the supervisor seeing
 			}

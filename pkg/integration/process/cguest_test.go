@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
+	"github.com/values-conflict/simulacra/pkg/simulation"
+	"github.com/values-conflict/simulacra/pkg/supervisor"
 )
 
 // cGuest is a C guest for what Go guests cannot observe: SA_SIGINFO sender PIDs, and the C library's cached thread IDs (CLONE_PARENT_SETTID / CLONE_CHILD_SETTID).
@@ -80,7 +82,10 @@ int main(void) {
 func TestCGuest(t *testing.T) { runCGuest(t, cGuest) }
 
 // runCGuest compiles source and runs it as a guest, expecting success.
-func runCGuest(t *testing.T, program string) {
+func runCGuest(t *testing.T, program string) { runCGuestIn(t, simulation.Config{}, program) }
+
+// runCGuestIn is runCGuest in a simulation of the configuration cfg.
+func runCGuestIn(t *testing.T, cfg simulation.Config, program string) {
 	t.Helper()
 	cc, err := exec.LookPath("cc")
 	if err != nil {
@@ -95,7 +100,7 @@ func runCGuest(t *testing.T, program string) {
 		t.Fatalf("cannot compile the C guest: %v\n%s", err, out)
 	}
 	supervisable.Require(t, binary)
-	rt := newRT()
+	rt := supervisor.New(cfg)
 	defer rt.Close()
 	result, err := rt.Run(context.Background(), binary)
 	if err != nil {

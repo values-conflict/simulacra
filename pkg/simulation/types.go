@@ -307,9 +307,10 @@ type TracedThread struct {
 	// Exec describes the image of the execve in flight; consumed at PTRACE_EVENT_EXEC.
 	Exec PendingExec
 
-	// ExecRetry is the execve to run again, with the emulator of another architecture, if the kernel answers ENOEXEC for the program it is first asked to run (nil if there is none); RetryingExec is set while that second execve is in flight, which is not the guest's own and is not looked at again.
-	ExecRetry    *ExecRetry
-	RetryingExec bool
+	// ExecRetry is the execve to run again, with the emulator of another architecture, if the kernel answers ENOEXEC for the program it is first asked to run (nil if there is none).
+	ExecRetry *ExecRetry
+	// ReplayEntry is set when the entry stop that comes next is a syscall the supervisor has dealt with already, run again after calls it injected, or a retry of it: it is not the guest's own to be looked at again.
+	ReplayEntry bool
 
 	// PendingWait is set while a wait4 or waitid passthrough is in flight (nil otherwise).
 	PendingWait *PendingWait

@@ -170,18 +170,7 @@ func (s *supervisor) retryExec(hostPID int, thread *simulation.TracedThread, reg
 		slog.Error("PTRACE_SETREGS to run an emulator", "pid", hostPID, "err", err)
 		return false
 	}
-	thread.Exec, thread.RetryingExec = retry.Exec, true
-	s.ptraceSyscall(hostPID, 0) //nolint:errcheck
-	return true
-}
-
-// resumeRetried lets the entry stop of the execve that retryExec rewound the task onto go by, to its exit stop, without looking at it again: it is not the guest's.
-func (s *supervisor) resumeRetried(hostPID int, thread *simulation.TracedThread) bool {
-	if !thread.RetryingExec {
-		return false
-	}
-	thread.RetryingExec = false
-	thread.AwaitingPassthroughExit = true
+	thread.Exec, thread.ReplayEntry = retry.Exec, true
 	s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 	return true
 }

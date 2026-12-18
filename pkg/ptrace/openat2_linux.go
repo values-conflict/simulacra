@@ -109,7 +109,7 @@ func (s *supervisor) handleOpenat2(ctx *simulation.SyscallCtx, regs *ptraceRegs)
 		fail(errno)
 		return
 	}
-	if s.openPath(ctx, regs, vpath, 1, int32(flags), limits) {
+	if s.openPath(ctx, regs, vpath, 1, int32(flags), uint32(mode), limits) {
 		setNumber(ctx.Thread, regs, unix.SYS_OPENAT)
 		setArg(ctx.Thread, regs, 2, flags)
 		setArg(ctx.Thread, regs, 3, mode)

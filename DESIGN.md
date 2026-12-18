@@ -2730,7 +2730,7 @@ Create a VFS `FilesystemInstance` with `FSType="overlay"` and the parsed layer l
 
 All implementations correctly support `mmap()` (kernel manages page tables), `ftruncate()`, and the other operations that raw Go byte slices cannot support.
 
-**I/O bypass (Linux ptrace path only):** on the Linux ptrace frontend, the host memfd fd is injected into the guest via `SECCOMP_NOTIF_ADDFD` at `open()` time so that subsequent guest `read()`/`write()` go directly to the kernel without supervisor involvement.  On the Hardline (same-process trap) frontend, the guest and supervisor share a process and address space -- fd numbers are shared directly and I/O bypass is implicit: no injection mechanism is needed.
+**I/O bypass:** the guest's own kernel does the reads, writes and mappings on the file, on a descriptor it is given at `open()` time, so that they go directly to the kernel without supervisor involvement.  On the Linux ptrace frontend the supervisor makes the file description the open is to make (a fresh open of its memfd, with the guest's access mode, `O_APPEND` and the like, so that the offset and flags are the open's own) and has the guest receive it: the guest is made to run a `socket` and a `connect` to an abstract listening socket of the supervisor's, the supervisor sends the description over the connection it accepts from that process, and the guest's `recvmsg` gets it, in calls injected before the guest's own syscall (`pkg/ptrace/memopen_linux.go`), which is then answered with the number of the descriptor and not run.  The guest's open cannot instead be run on a `/proc/PID/fd/N` link of the supervisor's memfd, which was tried: the supervisor is not dumpable, so that a guest cannot reach into it through `/proc`, and that closes its descriptors to the guest as well.  `pidfd_getfd` would spare the listener, and is refused by container runtimes' default seccomp profiles.  Under the unotify frontend `SECCOMP_NOTIF_ADDFD` does the same in one call.  On the Hardline (same-process trap) frontend, the guest and supervisor share a process and address space -- fd numbers are shared directly and I/O bypass is implicit: no injection mechanism is needed.
 
 Lazy promotion (start as byte slice, promote to MemFile on first `mmap()`) is not worth the complexity: I/O bypass requires a kernel-backed fd from the start.  There is no useful intermediate state.  Always use MemFile.
 
@@ -2742,7 +2742,7 @@ The performance tiers are therefore:
 |---|---|---|---|---|
 | 1 | Real `mount("tmpfs", ...)` | Yes | Exact (kernel) | Probe succeeds (see below) |
 | 2 | Host dir on `TMPFS_MAGIC` | No (VFS-mediated; no fd injection for directories) | None (skip if `size=` set) | `$TMPDIR`/`/tmp` on host tmpfs |
-| 3 | MemBackend (memfd) | Phase 8+: Yes (via NOTIF_ADDFD); Phases 3-4: No (process_vm_readv/writev) | Exact (supervisor byte counter) | Always |
+| 3 | MemBackend (memfd) | Yes (the descriptor is injected: by calls the supervisor runs in the guest under ptrace, by NOTIF_ADDFD under unotify) | Exact (the supervisor reads the file's size back from the memfd at every syscall that can change it) | Always |
 
 **Tier 3 is always available and the correct fallback.** Host directories on non-tmpfs filesystems (e.g. `$TMPDIR` on an SSD) are NOT a supported backing for `type=tmpfs` -- they have the wrong semantics (real disk pages, not anonymous kernel memory).  Users who want a real-directory backing on a non-tmpfs path should use `type=bind` explicitly.
 
