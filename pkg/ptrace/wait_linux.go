@@ -17,8 +17,13 @@ import (
 // noSuchPID is far above any kernel pid_max, so waiting for it always fails ECHILD (after the kernel's own argument validation)
 const noSuchPID = math.MaxInt32
 
-// siginfoPIDOffset is the offset of si_pid in the amd64 siginfo_t
-const siginfoPIDOffset = 16
+// siginfoPIDOffset is the offset of si_pid in the siginfo_t of the ABI: after the three ints of its header, at the next 8-byte boundary where a pointer is that wide
+func siginfoPIDOffset(a abi) uintptr {
+	if a == abiNarrow {
+		return 12
+	}
+	return 16
+}
 
 // handleWait translates the PID or process group argument of wait4 and waitid and arms the exit-stop translation.  A group is named by its leader's virtual PID, as getpgid reports it, and a group that no supervised leader names is waited for as one that does not exist.
 func (s *supervisor) handleWait(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
@@ -89,7 +94,7 @@ func (s *supervisor) finishWait(hostPID int, ns *simulation.PIDNamespace, wait *
 			return
 		}
 		var buf [4]byte
-		if err := s.readMem(hostPID, wait.InfoAddr+siginfoPIDOffset, buf[:]); err != nil {
+		if err := s.readMem(hostPID, wait.InfoAddr+siginfoPIDOffset(regs.abi), buf[:]); err != nil {
 			regs.setResult(negErrno(syscall.EFAULT))
 			return
 		}
@@ -102,7 +107,7 @@ func (s *supervisor) finishWait(hostPID int, ns *simulation.PIDNamespace, wait *
 			slog.Error("waitid reported an unknown child", "hostPID", child)
 		}
 		binary.LittleEndian.PutUint32(buf[:], uint32(vpid)) // zero when unknown: never leak the host PID
-		if err := s.writeMem(hostPID, wait.InfoAddr+siginfoPIDOffset, buf[:]); err != nil {
+		if err := s.writeMem(hostPID, wait.InfoAddr+siginfoPIDOffset(regs.abi), buf[:]); err != nil {
 			regs.setResult(negErrno(syscall.EFAULT))
 			return
 		}

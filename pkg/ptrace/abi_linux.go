@@ -7,6 +7,7 @@ package ptrace
 //go:generate go run gen_sysnames.go
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -89,6 +90,9 @@ type numberedRow struct {
 	call uintptr
 }
 
+// callLlseek is the identity of `_llseek`, which both 32-bit ABIs have and the native ones do not (they seek by a 64-bit offset in one register).
+const callLlseek = 0x7ffd0000
+
 // narrowRows are the calls of the 32-bit ABI the supervisor serves, each with the call of the native ABI it stands for: the name every handler and the allow list know it by.  A call with no row is refused ENOSYS (§Architectures and ABIs): nothing is passed through for lack of a table.
 //
 // A row is a decision that the two calls take their arguments in the same places wherever a handler or the allow list's condition looks, and that what a handler reads or writes in the guest's memory is the same: a name is not enough to go by (i386 `mmap` takes a pointer to its arguments, where x86-64's takes them in registers, and `mmap2` is the one that matches).  So a call joins when the handler it reaches has been made to read the guest through the ABI (Phase 2.75), or when none touches it: the allow list's, and the few unclassified calls that go by the unknown-syscall policy.  The names are the kernel's, and each has been checked in every 32-bit ABI served (i386 and arm32 number the same names, and take these in the same places).
@@ -111,8 +115,45 @@ var narrowRows = []narrowRow{
 	{"fcntl64", unix.SYS_FCNTL},
 	{"fcntl", unix.SYS_FCNTL},
 	{"getdents64", unix.SYS_GETDENTS64},
+	{"getdents", sysGetdents}, // its entries hold the C library's long: its handler is not yet read for the 32-bit ABIs, and the call is refused
+	{"lseek", unix.SYS_LSEEK},
+	{"_llseek", callLlseek},
+	{"ioctl", unix.SYS_IOCTL},
+	{"statfs", unix.SYS_STATFS},
+	{"statfs64", unix.SYS_STATFS},
+	{"fstatfs", unix.SYS_FSTATFS},
+	{"fstatfs64", unix.SYS_FSTATFS},
+	{"sendfile64", unix.SYS_SENDFILE},
+	{"getcwd", unix.SYS_GETCWD},
+	{"chdir", unix.SYS_CHDIR},
+	{"fchdir", unix.SYS_FCHDIR},
+	{"readlink", sysReadlink},
+	{"readlinkat", unix.SYS_READLINKAT},
+	{"access", sysAccess},
+	{"faccessat", unix.SYS_FACCESSAT},
+	{"faccessat2", unix.SYS_FACCESSAT2},
+
+	// what a file has of its own, in the 32-bit ABI's own struct stat64 (statx has one layout everywhere)
+	{"stat64", sysStat},
+	{"lstat64", sysLstat},
+	{"fstat64", unix.SYS_FSTAT},
+	{"fstatat64", unix.SYS_NEWFSTATAT},
+	{"statx", unix.SYS_STATX},
+
+	// the credentials, in their 32-bit forms (the 16-bit ones cannot hold a virtual ID)
+	{"getuid32", unix.SYS_GETUID},
+	{"geteuid32", unix.SYS_GETEUID},
+	{"getgid32", unix.SYS_GETGID},
+	{"getegid32", unix.SYS_GETEGID},
+	{"getresuid32", unix.SYS_GETRESUID},
+	{"getresgid32", unix.SYS_GETRESGID},
+	{"getgroups32", unix.SYS_GETGROUPS},
 
 	// tasks
+	{"execve", unix.SYS_EXECVE},
+	{"execveat", unix.SYS_EXECVEAT},
+	{"wait4", unix.SYS_WAIT4},
+	{"waitid", unix.SYS_WAITID},
 	{"clone", unix.SYS_CLONE},
 	{"fork", sysFork},
 	{"vfork", sysVfork},
@@ -122,6 +163,8 @@ var narrowRows = []narrowRow{
 	{"sched_getaffinity", unix.SYS_SCHED_GETAFFINITY},
 	{"sched_setaffinity", unix.SYS_SCHED_SETAFFINITY},
 	{"prlimit64", unix.SYS_PRLIMIT64},
+	{"ugetrlimit", unix.SYS_GETRLIMIT},
+	{"setrlimit", unix.SYS_SETRLIMIT},
 
 	// what the supervisor runs in a task itself when a new image starts (injection): a row gives the call its number and no more, so a guest that makes one of them is still refused until a handler is made to read it
 	{"prctl", unix.SYS_PRCTL},
@@ -141,6 +184,14 @@ var narrowRows = []narrowRow{
 	{"epoll_pwait", unix.SYS_EPOLL_PWAIT},
 	{"eventfd2", unix.SYS_EVENTFD2},
 	{"uname", unix.SYS_UNAME},
+	{"umask", unix.SYS_UMASK},
+	{"getrusage", unix.SYS_GETRUSAGE},
+	{"sysinfo", unix.SYS_SYSINFO},
+	{"times", unix.SYS_TIMES},
+	{"clock_nanosleep", unix.SYS_CLOCK_NANOSLEEP},
+	{"clock_nanosleep_time64", unix.SYS_CLOCK_NANOSLEEP},
+	{"rt_sigsuspend", unix.SYS_RT_SIGSUSPEND},
+	{"rseq", unix.SYS_RSEQ},
 	{"rt_sigaction", unix.SYS_RT_SIGACTION},
 	{"rt_sigprocmask", unix.SYS_RT_SIGPROCMASK},
 	{"rt_sigpending", unix.SYS_RT_SIGPENDING},
@@ -208,3 +259,35 @@ func narrowNumber(call uintptr) (uintptr, bool) {
 
 // isNarrow reports whether the syscall in flight entered by a 32-bit ABI.
 func isNarrow(ctx *simulation.SyscallCtx) bool { return abi(ctx.Thread.ABI) != abiNative }
+
+// stat32Layout is where a 32-bit ABI's `struct stat64` holds the fields whose places differ between them; the rest are at the same offsets in both (the kernel's own struct, which Go's `syscall.Stat_t` for the ABI mirrors): dev 0, the low half of the inode 12, mode 16, nlink 20, uid 24, gid 28, rdev 32.  arm32 aligns its 64-bit fields to 8 bytes and i386 to 4.
+type stat32Layout struct {
+	total   int // sizeof(struct stat64)
+	size    int
+	blksize int
+	blocks  int
+	times   int // atime, then mtime and ctime, each of seconds and nanoseconds as 32-bit words
+	ino     int
+}
+
+// stat64Bytes serializes st as the 32-bit ABI's struct stat64, which holds 32-bit seconds, as the kernel's does.
+func stat64Bytes(st *syscall.Stat_t, l stat32Layout) []byte {
+	b := make([]byte, l.total)
+	le := binary.LittleEndian
+	le.PutUint64(b[0:], uint64(st.Dev))
+	le.PutUint32(b[12:], uint32(st.Ino))
+	le.PutUint32(b[16:], uint32(st.Mode))
+	le.PutUint32(b[20:], uint32(st.Nlink))
+	le.PutUint32(b[24:], st.Uid)
+	le.PutUint32(b[28:], st.Gid)
+	le.PutUint64(b[32:], uint64(st.Rdev))
+	le.PutUint64(b[l.size:], uint64(st.Size))
+	le.PutUint32(b[l.blksize:], uint32(st.Blksize))
+	le.PutUint64(b[l.blocks:], uint64(st.Blocks))
+	for i, ts := range [3]syscall.Timespec{st.Atim, st.Mtim, st.Ctim} {
+		le.PutUint32(b[l.times+8*i:], uint32(ts.Sec))
+		le.PutUint32(b[l.times+8*i+4:], uint32(ts.Nsec))
+	}
+	le.PutUint64(b[l.ino:], st.Ino)
+	return b
+}

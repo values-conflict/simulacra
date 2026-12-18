@@ -125,12 +125,23 @@ const goProgram = `package main
 
 import (
 	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"syscall"
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "child" {
+		// the same program run by itself: a new process, with a virtual ID of its own that it tells its parent by its status
+		direct := len(os.Args) == 3 && os.Args[2] == "with an argument"
+		script := len(os.Args) == 4 && os.Args[2] == filepath.Join(filepath.Dir(os.Args[0]), "script") && os.Args[3] == "and another"
+		if os.Getpid() <= 1 || os.Getpid() > 255 || !direct && !script {
+			os.Exit(30)
+		}
+		os.Exit(os.Getpid())
+	}
 	if os.Getpid() != 1 {
 		os.Exit(10)
 	}
@@ -154,6 +165,55 @@ func main() {
 	var magic [4]byte
 	if _, err := f.Read(magic[:]); err != nil || string(magic[:]) != "\x7fELF" {
 		os.Exit(13)
+	}
+	// what the supervisor says of a file, in the guest's own struct stat64: its size is the length of what is read, it is a regular file the owner may run, and the times, link count, inode and blocks are there
+	self, err := os.ReadFile(os.Args[0])
+	if err != nil {
+		os.Exit(14)
+	}
+	fi, err := os.Stat(os.Args[0])
+	if err != nil || fi.Size() != int64(len(self)) || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o100 == 0 || fi.ModTime().Year() < 2000 {
+		os.Exit(15)
+	}
+	if st := fi.Sys().(*syscall.Stat_t); st.Nlink == 0 || st.Ino == 0 || st.Blocks == 0 {
+		os.Exit(16)
+	}
+	if fi2, err := f.Stat(); err != nil || fi2.Size() != fi.Size() || !fi2.ModTime().Equal(fi.ModTime()) {
+		os.Exit(17)
+	}
+	if root, err := os.Stat("/"); err != nil || !root.IsDir() {
+		os.Exit(18)
+	}
+	if entries, err := os.ReadDir("/"); err != nil || len(entries) == 0 {
+		os.Exit(19)
+	}
+	if err := os.Chdir("/"); err != nil {
+		os.Exit(20)
+	}
+	if wd, err := os.Getwd(); err != nil || wd != "/" {
+		os.Exit(21)
+	}
+	// a child that is waited for: started by the 32-bit ABI's clone and execve, with a vector of 4-byte pointers, and reaped by wait4
+	child := exec.Command(os.Args[0], "child", "with an argument")
+	child.Stderr = os.Stderr
+	err = child.Run()
+	if _, exited := err.(*exec.ExitError); err != nil && !exited {
+		println(err.Error())
+		os.Exit(22)
+	}
+	if code := child.ProcessState.ExitCode(); code != child.ProcessState.Pid() || code <= 1 {
+		os.Exit(23)
+	}
+	// and a script, whose interpreter is this program: the supervisor builds its vector, of 4-byte pointers, from the guest's
+	script := exec.Command(filepath.Join(filepath.Dir(os.Args[0]), "script"), "and another")
+	script.Stderr = os.Stderr
+	err = script.Run()
+	if _, exited := err.(*exec.ExitError); err != nil && !exited {
+		println(err.Error())
+		os.Exit(24)
+	}
+	if code := script.ProcessState.ExitCode(); code != script.ProcessState.Pid() || code <= 1 {
+		os.Exit(25)
 	}
 	os.Exit(0)
 }
@@ -183,7 +243,11 @@ func TestStaticGoProgram32(t *testing.T) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("cannot build the guest: %v\n%s", err, out)
 	}
+	script := filepath.Join(dir, "script")
+	if err := os.WriteFile(script, []byte("#!"+path+" child\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if got := runNarrow(t, path, arch); got != 0 {
-		t.Errorf("exit status %d, want 0 (10: process ID, 11: thread ID, 12: open, 13: read; others: the runtime itself)", got)
+		t.Errorf("exit status %d, want 0 (10: process ID, 11: thread ID, 12: open, 13: read, 14 to 17: stat of a file, 18 and 19: a directory, 20 and 21: the working directory, 22 to 25: a child, and a script, that are run and waited for; others: the runtime itself)", got)
 	}
 }

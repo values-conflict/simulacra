@@ -92,7 +92,7 @@ func (s *supervisor) translateSender(hostPID int, proc *simulation.Process, sig 
 		return // group-stop: no siginfo to rewrite
 	}
 	raw := unsafe.Slice((*byte)(unsafe.Pointer(&info)), siginfoHeader)
-	if !s.rewriteSender(proc, sig, info.Code, raw[siginfoPIDOffset:]) {
+	if !s.rewriteSender(proc, sig, info.Code, raw[siginfoPIDOffset(abiNative):]) {
 		return
 	}
 	if err := s.ptraceSetSiginfo(hostPID, &info); err != nil {
@@ -108,7 +108,7 @@ func (s *supervisor) translateCollected(hostPID int, proc *simulation.Process, a
 	}
 	sig := syscall.Signal(binary.LittleEndian.Uint32(raw[0:4]))
 	code := int32(binary.LittleEndian.Uint32(raw[8:12]))
-	if s.rewriteSender(proc, sig, code, raw[siginfoPIDOffset:]) {
+	if s.rewriteSender(proc, sig, code, raw[siginfoPIDOffset(abiNative):]) {
 		if err := s.writeMem(hostPID, addr, raw[:]); err != nil {
 			slog.Debug("rewrite collected siginfo", "pid", hostPID, "err", err)
 		}

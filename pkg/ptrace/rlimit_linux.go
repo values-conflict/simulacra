@@ -24,6 +24,30 @@ func rlimitBytes(rl unix.Rlimit) []byte {
 	return buf
 }
 
+// rlimit32Infinity is what a 32-bit ABI's struct rlimit, of two 32-bit words, holds for no limit.
+const rlimit32Infinity = 0xffffffff
+
+// rlimit32Bytes is a limit as the 32-bit ABIs' struct rlimit holds it: a value that does not fit is the limit that is none.
+func rlimit32Bytes(rl unix.Rlimit) []byte {
+	clamp := func(v uint64) uint32 { return uint32(min(v, rlimit32Infinity)) }
+	return binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint32(nil, clamp(rl.Cur)), clamp(rl.Max))
+}
+
+// readRlimit32 reads a 32-bit ABI's struct rlimit.
+func readRlimit32(ctx *simulation.SyscallCtx, addr uintptr) (unix.Rlimit, error) {
+	var buf [8]byte
+	if err := ctx.ReadMem(addr, buf[:]); err != nil {
+		return unix.Rlimit{}, err
+	}
+	widen := func(v uint32) uint64 {
+		if v == rlimit32Infinity {
+			return unix.RLIM_INFINITY
+		}
+		return uint64(v)
+	}
+	return unix.Rlimit{Cur: widen(binary.LittleEndian.Uint32(buf[0:4])), Max: widen(binary.LittleEndian.Uint32(buf[4:8]))}, nil
+}
+
 func readRlimit(ctx *simulation.SyscallCtx, addr uintptr) (unix.Rlimit, error) {
 	var buf [rlimitSize]byte
 	if err := ctx.ReadMem(addr, buf[:]); err != nil {
@@ -67,6 +91,10 @@ func (s *supervisor) handleGetrlimit(ctx *simulation.SyscallCtx, regs *ptraceReg
 		return
 	}
 	s.intercept(ctx.Thread, regs, 0)
+	if isNarrow(ctx) {
+		ctx.Thread.StageWrite(ctx.Args[1], rlimit32Bytes(ctx.Process.GetRlimit(resource)))
+		return
+	}
 	ctx.Thread.StageWrite(ctx.Args[1], rlimitBytes(ctx.Process.GetRlimit(resource)))
 }
 
@@ -76,7 +104,11 @@ func (s *supervisor) handleSetrlimit(ctx *simulation.SyscallCtx, regs *ptraceReg
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
 		return
 	}
-	rl, err := readRlimit(ctx, ctx.Args[1])
+	read := readRlimit
+	if isNarrow(ctx) {
+		read = readRlimit32
+	}
+	rl, err := read(ctx, ctx.Args[1])
 	if err != nil {
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT))
 		return

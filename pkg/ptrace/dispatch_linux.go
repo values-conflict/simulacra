@@ -18,9 +18,8 @@ import (
 type serves uint8
 
 const (
-	nativeOnly   serves = iota // the native ABI's: it reads the guest's memory as that lays it out, or has not been looked at for another
-	allABIs                    // every ABI's: it reads nothing of the guest's memory that an ABI lays out, or reads it through the ABI
-	narrowIfPass               // the native ABI's, and a 32-bit call only where the allow list passes it without a handler: what the handler is there for is refused
+	nativeOnly serves = iota // the native ABI's: it reads the guest's memory as that lays it out, or has not been looked at for another
+	allABIs                  // every ABI's: it reads nothing of the guest's memory that an ABI lays out, or reads it through the ABI
 )
 
 type handlerFunc func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs)
@@ -132,7 +131,7 @@ func init() {
 		s.intercept(ctx.Thread, regs, negErrno(syscall.ENOSYS)) // a ring does its I/O where no syscall stop sees it
 	}, unix.SYS_IO_URING_SETUP)
 
-	serve(nativeOnly, (*supervisor).handleWait, unix.SYS_WAIT4, unix.SYS_WAITID)
+	serve(allABIs, (*supervisor).handleWait, unix.SYS_WAIT4, unix.SYS_WAITID) // the kernel writes the status, rusage and siginfo; only the PIDs are the supervisor's, and where one is in a siginfo is the ABI's
 	serve(allABIs, (*supervisor).handleClone, unix.SYS_CLONE)
 	serve(nativeOnly, (*supervisor).handleUnshare, unix.SYS_UNSHARE)
 	serve(nativeOnly, (*supervisor).handleSetns, unix.SYS_SETNS)
@@ -143,35 +142,36 @@ func init() {
 		ctx.Thread.PendingRax = negErrno(syscall.ENOSYS)
 	}, unix.SYS_CLONE3)
 
-	serve(nativeOnly, (*supervisor).handleGetrlimit, unix.SYS_GETRLIMIT)
-	serve(nativeOnly, (*supervisor).handleSetrlimit, unix.SYS_SETRLIMIT)
+	serve(allABIs, (*supervisor).handleGetrlimit, unix.SYS_GETRLIMIT)
+	serve(allABIs, (*supervisor).handleSetrlimit, unix.SYS_SETRLIMIT)
 	serve(allABIs, (*supervisor).handlePrlimit64, unix.SYS_PRLIMIT64)
 
 	// VFS read-side (phase 2): fakeroot IDs, stat synthesis, openat/getdents/readlink/execve
-	serve(nativeOnly, (*supervisor).handleGetID, unix.SYS_GETUID, unix.SYS_GETEUID, unix.SYS_GETGID, unix.SYS_GETEGID)
-	serve(nativeOnly, (*supervisor).handleGetres, unix.SYS_GETRESUID, unix.SYS_GETRESGID)
-	serve(nativeOnly, (*supervisor).handleGetgroups, unix.SYS_GETGROUPS)
+	serve(allABIs, (*supervisor).handleGetID, unix.SYS_GETUID, unix.SYS_GETEUID, unix.SYS_GETGID, unix.SYS_GETEGID)
+	serve(allABIs, (*supervisor).handleGetres, unix.SYS_GETRESUID, unix.SYS_GETRESGID)
+	serve(allABIs, (*supervisor).handleGetgroups, unix.SYS_GETGROUPS)
 	serve(nativeOnly, (*supervisor).handleSetID,
 		unix.SYS_SETUID, unix.SYS_SETGID, unix.SYS_SETREUID, unix.SYS_SETREGID,
 		unix.SYS_SETRESUID, unix.SYS_SETRESGID, unix.SYS_SETFSUID, unix.SYS_SETFSGID)
 	serve(nativeOnly, (*supervisor).handleSetgroups, unix.SYS_SETGROUPS)
 
-	serve(nativeOnly, (*supervisor).handleNewfstatat, unix.SYS_NEWFSTATAT)
-	serve(nativeOnly, (*supervisor).handleStatx, unix.SYS_STATX)
-	serve(nativeOnly, (*supervisor).handleStatLegacy, sysStat, sysLstat)
-	serve(nativeOnly, (*supervisor).handleFstat, unix.SYS_FSTAT)
-	serve(nativeOnly, (*supervisor).handleReadlink, sysReadlink, unix.SYS_READLINKAT)
+	serve(allABIs, (*supervisor).handleNewfstatat, unix.SYS_NEWFSTATAT)
+	serve(allABIs, (*supervisor).handleStatx, unix.SYS_STATX)
+	serve(allABIs, (*supervisor).handleStatLegacy, sysStat, sysLstat)
+	serve(allABIs, (*supervisor).handleFstat, unix.SYS_FSTAT)
+	serve(allABIs, (*supervisor).handleReadlink, sysReadlink, unix.SYS_READLINKAT)
 	serve(allABIs, (*supervisor).handleOpen, sysOpen)
 	serve(allABIs, (*supervisor).handleOpenat, unix.SYS_OPENAT)
 	serve(nativeOnly, (*supervisor).handleOpenat2, unix.SYS_OPENAT2)
 	serve(allABIs, (*supervisor).handleGetdents, unix.SYS_GETDENTS64)
 	serve(nativeOnly, (*supervisor).handleGetdents, sysGetdents) // its entries hold the C library's long, which a 32-bit program's is half the width of
-	serve(nativeOnly, (*supervisor).handleLseek, unix.SYS_LSEEK)
+	serve(allABIs, (*supervisor).handleLseek, unix.SYS_LSEEK)
+	serve(allABIs, (*supervisor).handleLlseek, callLlseek)
 
-	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		s.releaseRobustOnExec(ctx)
 		s.handleExecve(ctx, regs)
-	}, unix.SYS_EXECVE, unix.SYS_EXECVEAT)
+	}, unix.SYS_EXECVE, unix.SYS_EXECVEAT) // reading its vectors in the ABI's pointers
 
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		s.serveOpen(ctx, regs, atFDCWD, 0, unix.O_CREAT|unix.O_WRONLY|unix.O_TRUNC)
@@ -182,19 +182,19 @@ func init() {
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) { s.handleDup(ctx) }, unix.SYS_DUP, sysDup2, unix.SYS_DUP3)
 	serve(allABIs, (*supervisor).handleFcntl, unix.SYS_FCNTL) // but not the lock queries, which report a task in a structure the ABI lays out
 
-	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
-		s.substituteHostPath(ctx, regs, atFDCWD, 0, true, false)
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.substituteHostPath(ctx, regs, atFDCWD, 0, true, false) // the kernel writes the structure
 	}, unix.SYS_STATFS)
 
 	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		s.substituteHostPath(ctx, regs, atFDCWD, 1, ctx.Args[2]&unix.IN_DONT_FOLLOW == 0, false)
 	}, unix.SYS_INOTIFY_ADD_WATCH)
 
-	serve(nativeOnly, (*supervisor).handleIoctl, unix.SYS_IOCTL)
-	serve(narrowIfPass, (*supervisor).handleMmap, unix.SYS_MMAP)
-	serve(nativeOnly, (*supervisor).handleAccess, sysAccess, unix.SYS_FACCESSAT, unix.SYS_FACCESSAT2)
-	serve(nativeOnly, (*supervisor).handleChdir, unix.SYS_CHDIR, unix.SYS_FCHDIR)
-	serve(nativeOnly, (*supervisor).handleGetcwd, unix.SYS_GETCWD)
+	serve(allABIs, (*supervisor).handleIoctl, unix.SYS_IOCTL) // whatever the command's encoding, a file of the tree answers none it does not list, and a filesystem's are refused by type
+	serve(allABIs, (*supervisor).handleMmap, unix.SYS_MMAP)   // only the protection, flags, and descriptor matter to it, in the same places
+	serve(allABIs, (*supervisor).handleAccess, sysAccess, unix.SYS_FACCESSAT, unix.SYS_FACCESSAT2)
+	serve(allABIs, (*supervisor).handleChdir, unix.SYS_CHDIR, unix.SYS_FCHDIR)
+	serve(allABIs, (*supervisor).handleGetcwd, unix.SYS_GETCWD)
 }
 
 // ---- Syscall dispatcher ---------------------------------------------------
@@ -216,7 +216,6 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *ptraceReg
 		switch {
 		case !narrow, h.abis == allABIs:
 			h.fn(s, ctx, regs)
-		case h.abis == narrowIfPass && seccomp.Allowed(ctx.Nr, ctx.Args):
 		default:
 			s.refuseNarrow(ctx, regs)
 		}

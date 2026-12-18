@@ -50,3 +50,6 @@ var archNumberedRows []numberedRow
 func archNarrowPassthrough(call uintptr) bool {
 	return call == callSetThreadArea || call == callGetThreadArea
 }
+
+// stat32 is i386's struct stat64 (96 bytes).
+var stat32 = stat32Layout{total: 96, size: 44, blksize: 52, blocks: 56, times: 64, ino: 88}

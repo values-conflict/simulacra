@@ -259,7 +259,8 @@ func (s *supervisor) handleExecve(ctx *simulation.SyscallCtx, regs *ptraceRegs) 
 		}
 	}
 
-	argv0, errno := argvHead(ctx.ReadMem, ctx.Args[pathArg+1])
+	w := ptrSize(abi(ctx.Thread.ABI))
+	argv0, errno := argvHead(ctx.ReadMem, ctx.Args[pathArg+1], w)
 	if errno != 0 {
 		s.intercept(ctx.Thread, regs, negErrno(errno))
 		return
@@ -299,31 +300,55 @@ func heldProgram(hostPID int, fd int32, vpath string) (*vfs.Resolved, bool) {
 	return &vfs.Resolved{VPath: vpath, HostPath: host, Magic: true, Info: info, Mode: st.Mode, UID: st.Uid, GID: st.Gid}, true
 }
 
-// argvHead returns argv[0] of the vector at addr, which may be null or empty.
-func argvHead(read func(uintptr, []byte) error, addr uintptr) (execArg, syscall.Errno) {
+// ptrSize is the width of a pointer of the ABI: 8 bytes, or 4 for a 32-bit one.
+func ptrSize(a abi) uintptr {
+	if a == abiNarrow {
+		return 4
+	}
+	return 8
+}
+
+// word reads a pointer of w bytes (4 or 8) from the start of b.
+func word(b []byte, w uintptr) uintptr {
+	if w == 4 {
+		return uintptr(binary.LittleEndian.Uint32(b))
+	}
+	return uintptr(binary.LittleEndian.Uint64(b))
+}
+
+// appendWord appends the pointer p as w bytes (4 or 8).
+func appendWord(b []byte, p uintptr, w uintptr) []byte {
+	if w == 4 {
+		return binary.LittleEndian.AppendUint32(b, uint32(p))
+	}
+	return binary.LittleEndian.AppendUint64(b, uint64(p))
+}
+
+// argvHead returns argv[0] of the vector at addr of pointers w bytes wide, which may be null or empty.
+func argvHead(read func(uintptr, []byte) error, addr, w uintptr) (execArg, syscall.Errno) {
 	if addr == 0 {
 		return execArg{}, 0
 	}
-	var word [8]byte
-	if err := read(addr, word[:]); err != nil {
+	var buf [8]byte
+	if err := read(addr, buf[:w]); err != nil {
 		return execArg{}, syscall.EFAULT
 	}
-	return execArg{guest: uintptr(binary.LittleEndian.Uint64(word[:]))}, 0
+	return execArg{guest: word(buf[:], w)}, 0
 }
 
-// readPointers reads the null-terminated array of pointers at addr (null itself being empty), E2BIG beyond limit entries.
-func readPointers(read func(uintptr, []byte) error, addr uintptr, limit int) ([]uintptr, syscall.Errno) {
+// readPointers reads the null-terminated array of pointers w bytes wide at addr (null itself being empty), E2BIG beyond limit entries.
+func readPointers(read func(uintptr, []byte) error, addr uintptr, limit int, w uintptr) ([]uintptr, syscall.Errno) {
 	var out []uintptr
 	var chunk [512]byte
 	for addr != 0 {
-		at := addr + uintptr(8*len(out))
+		at := addr + w*uintptr(len(out))
 		// never past the page the terminator might end in, though one entry may straddle two
-		n := max(8, min(len(chunk), int(pageSize-at%pageSize))&^7)
+		n := max(int(w), min(len(chunk), int(pageSize-at%pageSize))&^int(w-1))
 		if err := read(at, chunk[:n]); err != nil {
 			return nil, syscall.EFAULT
 		}
-		for b := chunk[:n]; len(b) > 0; b = b[8:] {
-			p := uintptr(binary.LittleEndian.Uint64(b))
+		for b := chunk[:n]; len(b) > 0; b = b[w:] {
+			p := word(b, w)
 			if p == 0 {
 				return out, 0
 			}
@@ -338,7 +363,8 @@ func readPointers(read func(uintptr, []byte) error, addr uintptr, limit int) ([]
 
 // redirectArgv points argument i of the current syscall at a copy of the vector it names, with head in place of the first entry.
 func (s *supervisor) redirectArgv(ctx *simulation.SyscallCtx, regs *ptraceRegs, i int, head []execArg) bool {
-	rest, errno := readPointers(ctx.ReadMem, ctx.Args[i], argvSlotSize/8)
+	w := ptrSize(abi(ctx.Thread.ABI))
+	rest, errno := readPointers(ctx.ReadMem, ctx.Args[i], argvSlotSize/int(w), w)
 	if errno != 0 {
 		s.intercept(ctx.Thread, regs, negErrno(errno))
 		return false
@@ -346,7 +372,7 @@ func (s *supervisor) redirectArgv(ctx *simulation.SyscallCtx, regs *ptraceRegs, 
 	if len(rest) > 0 {
 		rest = rest[1:]
 	}
-	strings := 8 * (len(head) + len(rest) + 1) // where the new strings start, after the array
+	strings := int(w) * (len(head) + len(rest) + 1) // where the new strings start, after the array
 	size := strings
 	for _, a := range head {
 		if a.guest == 0 {
@@ -370,12 +396,12 @@ func (s *supervisor) redirectArgv(ctx *simulation.SyscallCtx, regs *ptraceRegs, 
 			view[strings] = 0
 			strings++
 		}
-		pointers = binary.LittleEndian.AppendUint64(pointers, uint64(p))
+		pointers = appendWord(pointers, p, w)
 	}
 	for _, p := range rest {
-		pointers = binary.LittleEndian.AppendUint64(pointers, uint64(p))
+		pointers = appendWord(pointers, p, w)
 	}
-	copy(view, binary.LittleEndian.AppendUint64(pointers, 0))
+	copy(view, appendWord(pointers, 0, w))
 	setArg(ctx.Thread, regs, i, uint64(addr))
 	return true
 }

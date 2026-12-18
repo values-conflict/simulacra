@@ -159,14 +159,11 @@ int main(void) { execl("` + target + `", "` + target + `", (char *)0); return 99
 	}
 }
 
-// A call with a row whose handler has not been made to read the guest through the ABI is refused too, where the kernel would have run it: mapping a file is the native handler's, and only an anonymous mapping passes without it.  mmap2 of descriptor 0 would have failed or succeeded in the kernel, not with ENOSYS.
-func TestI386FileMappingIsRefused(t *testing.T) {
+// A call with a row whose handler has not been reviewed for the ABI is refused too, where the kernel would have run it: getdents (the old call, whose entries hold the C library's `long`, which a 32-bit program's is half the width of) of descriptor 0 would have failed in the kernel, not with ENOSYS.
+func TestI386UnreviewedHandlerIsRefused(t *testing.T) {
 	path := i386Program(t, func(uint32) []byte {
 		return join(
-			movEAX(192), xorEBXEBX, movECX(4096), movEDX(1), // mmap2(0, 4096, PROT_READ,
-			[]byte{0xbe, 2, 0, 0, 0},  // mov esi, MAP_PRIVATE
-			[]byte{0x31, 0xff},        // xor edi, edi: descriptor 0
-			[]byte{0x31, 0xed}, int80, // xor ebp, ebp: offset 0
+			movEAX(141), xorEBXEBX, xorECXECX, movEDX(0), int80, // getdents(0, NULL, 0)
 			negEAX, movEBXEAX,
 			movEAX(exitGroupNR), int80,
 		)

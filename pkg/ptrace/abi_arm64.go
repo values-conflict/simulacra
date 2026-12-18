@@ -53,3 +53,6 @@ var archNumberedRows = []numberedRow{
 func archNarrowPassthrough(call uintptr) bool {
 	return call == callCacheflush || call == callSetTLS
 }
+
+// stat32 is arm32's struct stat64 (104 bytes).
+var stat32 = stat32Layout{total: 104, size: 48, blksize: 56, blocks: 64, times: 72, ino: 96}

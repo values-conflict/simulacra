@@ -6,6 +6,8 @@ package ptrace
 
 import (
 	"bytes"
+	"encoding/binary"
+	"math"
 	"path"
 	"strings"
 	"syscall"
@@ -69,8 +71,11 @@ func toVFSCreds(c *simulation.SharedCreds) *vfs.Creds {
 	return creds
 }
 
-// statTBytes serializes a syscall.Stat_t into the kernel's struct stat wire layout (its size and layout are the architecture's, 144 bytes on x86-64 and 128 on arm64; Go's Stat_t matches the kernel field-for-field).
-func statTBytes(st *syscall.Stat_t) []byte {
+// statTBytes serializes a syscall.Stat_t into the wire layout of the struct stat the guest's ABI has: for the native one, its size and layout are the architecture's, 144 bytes on x86-64 and 128 on arm64, and Go's Stat_t matches the kernel field-for-field; a 32-bit ABI's is its struct stat64.
+func statTBytes(st *syscall.Stat_t, a abi) []byte {
+	if a == abiNarrow {
+		return stat64Bytes(st, stat32)
+	}
 	b := make([]byte, unsafe.Sizeof(*st))
 	*(*syscall.Stat_t)(unsafe.Pointer(&b[0])) = *st
 	return b
@@ -103,7 +108,7 @@ func (s *supervisor) serveResolvedStat(thread *simulation.TracedThread, regs *pt
 	} else {
 		var st *syscall.Stat_t
 		if st, err = r.StatT(); err == nil {
-			data = statTBytes(st)
+			data = statTBytes(st, abi(thread.ABI))
 		}
 	}
 	if err != nil {
@@ -414,12 +419,39 @@ func (s *supervisor) handleLseek(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	if cur == nil {
 		return
 	}
-	offset, ok := cur.Reposition(int64(ctx.Args[1]), int(int32(ctx.Args[2])))
+	want := int64(ctx.Args[1])
+	if isNarrow(ctx) {
+		want = int64(int32(ctx.Args[1])) // a signed 32-bit offset
+	}
+	offset, ok := cur.Reposition(want, int(int32(ctx.Args[2])))
+	switch {
+	case !ok:
+		s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
+	case isNarrow(ctx) && offset > math.MaxInt32:
+		s.intercept(ctx.Thread, regs, negErrno(syscall.EOVERFLOW))
+	default:
+		s.intercept(ctx.Thread, regs, uint64(offset))
+	}
+}
+
+// handleLlseek serves _llseek(fd, offset_high, offset_low, result, whence), the way the 32-bit ABIs seek by a 64-bit offset: it is two words, and the new position is written through a pointer.  Other descriptors are the kernel's.
+func (s *supervisor) handleLlseek(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	e, ok := ctx.Process.GetFD(simulation.VirtualFD(int32(ctx.Args[0])))
+	if !ok || e.DirCursorKey == 0 {
+		return
+	}
+	cur := ctx.Sim.DirCursorFor(e.DirCursorKey)
+	if cur == nil {
+		return
+	}
+	want := int64(uint64(uint32(ctx.Args[1]))<<32 | uint64(uint32(ctx.Args[2])))
+	offset, ok := cur.Reposition(want, int(int32(ctx.Args[4])))
 	if !ok {
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
 		return
 	}
-	s.intercept(ctx.Thread, regs, uint64(offset))
+	s.intercept(ctx.Thread, regs, 0)
+	ctx.Thread.StageWrite(ctx.Args[3], binary.LittleEndian.AppendUint64(nil, uint64(offset)))
 }
 
 // dotEntries returns the "." and ".." entries that head the listing of the directory r.

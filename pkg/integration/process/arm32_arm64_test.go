@@ -186,12 +186,12 @@ int main(void) { execl("` + target + `", "` + target + `", (char *)0); return 99
 	}
 }
 
-// A call with a row whose handler has not been made to read the guest through the ABI is refused too, where the kernel would have run it: mapping a file is the native handler's, and only an anonymous mapping passes without it.  mmap2 of descriptor 0 would have failed or succeeded in the kernel, not with ENOSYS.
-func TestArm32FileMappingIsRefused(t *testing.T) {
+// A call with a row whose handler has not been reviewed for the ABI is refused too, where the kernel would have run it: getdents (the old call, whose entries hold the C library's `long`, which a 32-bit program's is half the width of) of descriptor 0 would have failed in the kernel, not with ENOSYS.
+func TestArm32UnreviewedHandlerIsRefused(t *testing.T) {
 	path := armProgram(t, func(uint32) []uint32 {
 		return []uint32{
-			mov0, 0xe3011000, mov2 | 1, 0xe3a03002, 0xe3a04000, 0xe3a05000, // mmap2(0, 4096, PROT_READ, MAP_PRIVATE, 0, 0)
-			movw7(192), svc,
+			mov0, mov1, mov2, // getdents(0, NULL, 0)
+			mov7 | 141, svc,
 			rsbR0,
 			mov7 | exitGroup, svc,
 		}

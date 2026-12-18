@@ -7,6 +7,7 @@ import (
 	"debug/elf"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"strings"
 	"syscall"
 	"testing"
@@ -71,45 +72,49 @@ func TestParseImage(t *testing.T) {
 }
 
 func TestReadPointers(t *testing.T) {
-	memory := make([]byte, 2*pageSize) // guest memory is [pageSize, 3*pageSize)
-	read := func(addr uintptr, buf []byte) error {
-		if addr < pageSize || addr+uintptr(len(buf)) > 3*pageSize {
-			return errors.New("unmapped")
-		}
-		copy(buf, memory[addr-pageSize:])
-		return nil
-	}
-	put := func(addr uintptr, words ...uint64) {
-		for i, w := range words {
-			binary.LittleEndian.PutUint64(memory[addr-pageSize+uintptr(8*i):], w)
-		}
-	}
-	put(3*pageSize-24, 1, 2, 0)  // ends at the last mapped byte
-	put(2*pageSize-12, 7, 8, 0)  // unaligned, with an entry straddling a page
-	put(pageSize+64, 1, 2, 3, 0) // more than the limit below
-
-	tests := []struct {
-		name  string
-		addr  uintptr
-		want  []uintptr
-		errno syscall.Errno
-	}{
-		{"null", 0, nil, 0},
-		{"ends at the last mapped byte", 3*pageSize - 24, []uintptr{1, 2}, 0},
-		{"straddles a page", 2*pageSize - 12, []uintptr{7, 8}, 0},
-		{"unmapped", 3 * pageSize, nil, syscall.EFAULT},
-		{"too many", pageSize + 64, nil, syscall.E2BIG},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, errno := readPointers(read, tt.addr, 2)
-			if len(got) != len(tt.want) || errno != tt.errno {
-				t.Fatalf("readPointers(%#x) = %v, %v; want %v, %v", tt.addr, got, errno, tt.want, tt.errno)
-			}
-			for i := range got {
-				if got[i] != tt.want[i] {
-					t.Errorf("entry %d = %d, want %d", i, got[i], tt.want[i])
+	for _, w := range []uintptr{8, 4} {
+		t.Run(fmt.Sprintf("%d-byte pointers", w), func(t *testing.T) {
+			memory := make([]byte, 2*pageSize) // guest memory is [pageSize, 3*pageSize)
+			read := func(addr uintptr, buf []byte) error {
+				if addr < pageSize || addr+uintptr(len(buf)) > 3*pageSize {
+					return errors.New("unmapped")
 				}
+				copy(buf, memory[addr-pageSize:])
+				return nil
+			}
+			put := func(addr uintptr, words ...uint64) {
+				for i, v := range words {
+					copy(memory[addr-pageSize+w*uintptr(i):], appendWord(nil, uintptr(v), w))
+				}
+			}
+			put(3*pageSize-3*w, 1, 2, 0)   // ends at the last mapped byte
+			put(2*pageSize-3*w/2, 7, 8, 0) // unaligned, with an entry straddling a page
+			put(pageSize+8*w, 1, 2, 3, 0)  // more than the limit below
+
+			tests := []struct {
+				name  string
+				addr  uintptr
+				want  []uintptr
+				errno syscall.Errno
+			}{
+				{"null", 0, nil, 0},
+				{"ends at the last mapped byte", 3*pageSize - 3*w, []uintptr{1, 2}, 0},
+				{"straddles a page", 2*pageSize - 3*w/2, []uintptr{7, 8}, 0},
+				{"unmapped", 3 * pageSize, nil, syscall.EFAULT},
+				{"too many", pageSize + 8*w, nil, syscall.E2BIG},
+			}
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					got, errno := readPointers(read, tt.addr, 2, w)
+					if len(got) != len(tt.want) || errno != tt.errno {
+						t.Fatalf("readPointers(%#x) = %v, %v; want %v, %v", tt.addr, got, errno, tt.want, tt.errno)
+					}
+					for i := range got {
+						if got[i] != tt.want[i] {
+							t.Errorf("entry %d = %d, want %d", i, got[i], tt.want[i])
+						}
+					}
+				})
 			}
 		})
 	}
