@@ -74,6 +74,8 @@ func (s *supervisor) createInMemory(ctx *simulation.SyscallCtx, regs *ptraceRegs
 		return false
 	case err != nil:
 		return fail(vfs.ErrnoOf(err))
+	case target.Slash:
+		return fail(syscall.EISDIR) // a file is not made with a slash after its name
 	case !target.Parent.HasAccessPerm(creds, 0o222) || !target.Parent.HasAccessPerm(creds, 0o111):
 		return fail(syscall.EACCES)
 	}

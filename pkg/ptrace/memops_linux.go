@@ -294,6 +294,8 @@ func makeEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, umask uint32, op memOp) (
 		return false, 0
 	case err != nil:
 		return true, errnoOf(err)
+	case target.Slash && op.kind != opMkdir:
+		return true, syscall.ENOENT // only a directory is made with a slash after its name
 	case v.Reserved(op.path, opts):
 		return true, syscall.EACCES
 	case !mayChangeDirectory(creds, target.Parent):
@@ -370,6 +372,8 @@ func linkEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscall.
 		return false, 0
 	case err != nil:
 		return true, errnoOf(err)
+	case target.Slash:
+		return true, syscall.ENOENT
 	case target.Mem != old.Mem:
 		return true, syscall.EXDEV
 	case old.Entry.Mode&unix.S_IFMT == unix.S_IFDIR:
@@ -396,6 +400,8 @@ func linkHeld(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscall.E
 		return false, 0
 	case err != nil:
 		return true, errnoOf(err)
+	case target.Slash:
+		return true, syscall.ENOENT
 	case target.Mem != op.heldTree:
 		return true, syscall.EXDEV
 	case !mayChangeDirectory(creds, target.Parent):
@@ -463,6 +469,7 @@ func renameEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscal
 	var toMem *mem.Backend
 	var toRel string
 	var toParent *vfs.Resolved
+	var toSlash bool // the new name ends in a slash, which only a directory may be moved to
 	if existing, err := v.FindMemEntry(op.path2, opts); err == nil {
 		if existing.Parent == nil {
 			return true, syscall.EBUSY
@@ -475,11 +482,13 @@ func renameEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscal
 		if cerr != nil {
 			return cerr != syscall.EROFS, errnoOf(cerr)
 		}
-		toMem, toRel, toParent = target.Mem, target.Rel, target.Parent
+		toMem, toRel, toParent, toSlash = target.Mem, target.Rel, target.Parent, target.Slash
 	}
 	switch {
 	case toMem != from.Mem:
 		return true, syscall.EXDEV
+	case toSlash && !fromDir:
+		return true, syscall.ENOTDIR
 	case to != nil && op.flags&mem.RenameNoReplace != 0:
 		return true, syscall.EEXIST
 	case !mayChangeDirectory(creds, from.Parent) || !mayChangeDirectory(creds, toParent):

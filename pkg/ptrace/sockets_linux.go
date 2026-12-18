@@ -98,6 +98,8 @@ func (s *supervisor) bindInTree(ctx *simulation.SyscallCtx, regs *ptraceRegs, vp
 	switch {
 	case err != nil:
 		return fail(vfs.ErrnoOf(err)) // EROFS where no tree takes it
+	case target.Slash:
+		return fail(syscall.ENOENT)
 	case !mayChangeDirectory(opts.Creds, target.Parent):
 		return fail(syscall.EACCES)
 	}

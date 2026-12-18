@@ -23,11 +23,17 @@ type MemTarget struct {
 	Mount  *Mount    // the mount whose layer it is
 	Parent *Resolved // the directory it is made in, as the guest sees it: its owner and mode say who may make it
 	Layer  int       // the index of the tree's layer in the mount
+	// Slash is whether the name ended in a slash, which the kernel takes of a directory that is made, and refuses (ENOENT) for anything else that is, and for a file that is opened with O_CREAT (EISDIR).
+	Slash bool
 }
 
 // CreateTarget finds where the entry at vpath would be made: the mount that holds it must have an in-memory layer as its topmost writable one (EROFS if not: a host directory's writes are not served yet), and the directory it goes in must be there (ENOENT) and be one (ENOTDIR).  A directory that only a lower layer has is made in the tree first, as the lower one is, its owner and mode copied, as an overlay copies a directory up.
 func (v *VirtualFS) CreateTarget(vpath string, opts ResolveOpts) (*MemTarget, error) {
 	opts.Follow = true
+	slash := false
+	for len(vpath) > 1 && vpath[len(vpath)-1] == '/' { // the name is what is before the slashes, and the directory it goes in is not it
+		vpath, slash = vpath[:len(vpath)-1], true
+	}
 	parent, err := v.Resolve(path.Dir(vpath), opts)
 	if err != nil {
 		return nil, err
@@ -48,7 +54,7 @@ func (v *VirtualFS) CreateTarget(vpath string, opts ResolveOpts) (*MemTarget, er
 	if err := v.copyUpDirs(m, tree, w, path.Dir(rel)); err != nil {
 		return nil, err
 	}
-	return &MemTarget{Mem: tree, Rel: rel, Mount: m, Layer: w, Parent: parent}, nil
+	return &MemTarget{Mem: tree, Rel: rel, Mount: m, Layer: w, Parent: parent, Slash: slash}, nil
 }
 
 // copyUpDirs makes the directories of rel in the tree of layer w where the layers below have them and the tree does not.

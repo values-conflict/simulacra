@@ -1101,3 +1101,37 @@ func TestMemGuestMountNeedsRoot(t *testing.T) {
 	cfg.VirtualUID, cfg.VirtualGID = 1000, 1000
 	runCGuestIn(t, cfg, memMountUnprivilegedGuest)
 }
+
+// A slash after the name of what is made is a directory's, and nothing else's: mkdir takes it, anything else that would make a name with one is ENOENT, opening a file with O_CREAT is EISDIR, and moving a file to one is ENOTDIR.
+const memSlashGuest = `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+#define FAILS(n, call, want) CHECK(n, (call) < 0 && errno == (want))
+
+int main(void) {
+	struct stat st;
+	CHECK(10, mkdir("/mnt/d/", 0755) == 0 && stat("/mnt/d", &st) == 0 && S_ISDIR(st.st_mode));
+	CHECK(11, mkdir("/mnt/e//", 0755) == 0 && mkdir("/mnt/d/q/", 0755) == 0 && stat("/mnt/d/q", &st) == 0);
+	FAILS(12, mkdir("/mnt/d/", 0755), EEXIST);
+	FAILS(13, mknod("/mnt/f/", S_IFIFO | 0600, 0), ENOENT);
+	FAILS(14, symlink("x", "/mnt/l/"), ENOENT);
+	FAILS(15, open("/mnt/g/", O_CREAT | O_RDWR, 0600), EISDIR);
+	CHECK(16, creat("/mnt/h", 0600) >= 0);
+	FAILS(17, link("/mnt/h", "/mnt/h2/"), ENOENT);
+	FAILS(18, rename("/mnt/h", "/mnt/h3/"), ENOTDIR);
+	FAILS(19, unlink("/mnt/h/"), ENOTDIR);
+	FAILS(20, mkdir("/mnt/h/", 0755), EEXIST);
+	CHECK(21, rename("/mnt/d", "/mnt/d2/") == 0 && rename("/mnt/d2/", "/mnt/d3") == 0 && stat("/mnt/d3/q", &st) == 0);
+	CHECK(22, rmdir("/mnt/d3/q/") == 0 && rmdir("/mnt/d3/") == 0 && rmdir("/mnt/e/") == 0);
+	return 0;
+}
+`
+
+func TestMemTrailingSlash(t *testing.T) { runCGuestIn(t, tmpfsConfig(), memSlashGuest) }
