@@ -1135,3 +1135,90 @@ int main(void) {
 `
 
 func TestMemTrailingSlash(t *testing.T) { runCGuestIn(t, tmpfsConfig(), memSlashGuest) }
+
+// A program that is in a tmpfs runs: an ELF file the guest made by copying itself there, and a script it wrote, each as the kernel would run a file of its own, with the name the guest gave it for argv[0], /proc/self/exe and a script's $0; a changed file is run as it is now; and what the file's mode says is what decides whether it runs.
+const memExecGuest = `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+
+// run runs the program at path with the arguments, and returns its status, or 100 plus the errno of a failed exec
+static int run(const char *path, const char *arg) {
+	pid_t pid = fork();
+	if (pid == 0) {
+		execl(path, path, arg, (char *)NULL);
+		_exit(100 + errno);
+	}
+	int status;
+	if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return -1;
+	return WEXITSTATUS(status);
+}
+
+static int write_file(const char *path, const char *text, int mode) {
+	int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, mode);
+	if (fd < 0) return -1;
+	int ok = write(fd, text, strlen(text)) == (ssize_t)strlen(text);
+	return close(fd) == 0 && ok ? 0 : -1;
+}
+
+int main(int argc, char **argv) {
+	if (argc > 1 && strcmp(argv[1], "child") == 0) {
+		char exe[256];
+		ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+		if (n < 0) return 61;
+		exe[n] = 0;
+		return strcmp(exe, "/mnt/copy") == 0 && strcmp(argv[0], "/mnt/copy") == 0 ? 7 : 62;
+	}
+
+	// an ELF program that the guest made by copying itself into the tree
+	int in = open("/proc/self/exe", O_RDONLY);
+	int out = open("/mnt/copy", O_CREAT | O_WRONLY | O_TRUNC, 0755);
+	CHECK(10, in >= 0 && out >= 0);
+	char buf[65536];
+	ssize_t n;
+	while ((n = read(in, buf, sizeof buf)) > 0) CHECK(11, write(out, buf, n) == n);
+	CHECK(12, close(out) == 0 && close(in) == 0);
+	CHECK(13, run("/mnt/copy", "child") == 7);
+
+	// it has to be one that may be run, by the mode the tree says
+	CHECK(14, chmod("/mnt/copy", 0644) == 0);
+	CHECK(15, run("/mnt/copy", "child") == 100 + EACCES);
+	CHECK(16, chmod("/mnt/copy", 0755) == 0 && run("/mnt/copy", "child") == 7);
+
+	// a script, run by its interpreter, which is given the script's name as the guest wrote it
+	CHECK(20, write_file("/mnt/script", "#!/bin/sh\n[ \"$0\" = /mnt/script ] || exit 3\nexit 4\n", 0755) == 0);
+	CHECK(21, run("/mnt/script", "x") == 4);
+	// the file changed is run as it is now
+	CHECK(22, write_file("/mnt/script", "#!/bin/sh\nexit 5\n", 0755) == 0 && run("/mnt/script", "x") == 5);
+	// a script whose interpreter is a program of the tree
+	CHECK(23, write_file("/mnt/outer", "#!/mnt/script\n", 0755) == 0 && run("/mnt/outer", "x") == 5);
+	// a program that is not there, and one that is a directory
+	CHECK(24, run("/mnt/nowhere", "x") == 100 + ENOENT);
+	CHECK(25, mkdir("/mnt/dir", 0755) == 0 && run("/mnt/dir", "x") == 100 + EACCES);
+	// and one that is not a program
+	CHECK(26, write_file("/mnt/text", "just text\n", 0755) == 0 && run("/mnt/text", "x") == 100 + ENOEXEC);
+	return 0;
+}
+`
+
+func TestMemProgramsRun(t *testing.T) {
+	store := t.TempDir()
+	t.Setenv("TMPDIR", store)
+	runCGuestIn(t, tmpfsConfig(), memExecGuest)
+	entries, err := os.ReadDir(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "simulacra-") {
+			t.Errorf("the supervisor left %s behind", e.Name())
+		}
+	}
+}

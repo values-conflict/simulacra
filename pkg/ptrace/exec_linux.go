@@ -36,6 +36,19 @@ type execPlan struct {
 	emulation *emulation // how to run the program in an emulator, if the kernel will not; nil where none applies
 }
 
+// materialize gives a regular file of an in-memory tree a host path to be run from, which is a copy of it that the supervisor keeps (backing_linux.go); any other file has its own.
+func (s *supervisor) materialize(r *vfs.Resolved) error {
+	if r.Mem == nil || r.HostPath != "" || r.Magic || r.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil
+	}
+	p, err := s.backings.program(r.Mem, r.Rel)
+	if err != nil {
+		return vfs.ErrnoOf(err)
+	}
+	r.HostPath = p
+	return nil
+}
+
 // planExec decides how to run target, which the guest named as named.  cwd anchors relative interpreter names.  held is a descriptor of the guest's own with no virtual path, whose permissions are the kernel's business.
 func (s *supervisor) planExec(target *vfs.Resolved, named, cwd string, argv0 execArg, opts vfs.ResolveOpts, held bool) (execPlan, error) {
 	var plan execPlan
@@ -46,7 +59,13 @@ func (s *supervisor) planExec(target *vfs.Resolved, named, cwd string, argv0 exe
 		if err != nil {
 			return nil, fmt.Errorf("interpreter %s: %w", interp, vfs.ErrnoOf(err))
 		}
+		if err := s.materialize(r); err != nil {
+			return nil, fmt.Errorf("interpreter %s: %w", interp, err)
+		}
 		return r, nil
+	}
+	if err := s.materialize(target); err != nil {
+		return plan, err
 	}
 	var img image
 	for depth := 0; ; depth++ {

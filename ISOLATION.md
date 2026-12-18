@@ -2,7 +2,7 @@
 
 Every place where the supervisor uses a resource of the host that guests share, or that a guest's choice could reach, carries an `// ISOLATION:` comment next to it, which says what it uses, which invariant of [DESIGN.md](DESIGN.md)'s "The Isolation Invariant" it was checked against, and why it is safe.  This file is generated from those comments by `go generate` (`gen_isolation.go`): do not edit it, change the comment.  A comment that is missing a part, or cites an invariant that DESIGN.md does not have, makes the generation fail.
 
-41 places.
+42 places.
 
 ## the isolation invariant
 
@@ -95,6 +95,10 @@ Every place where the supervisor uses a resource of the host that guests share, 
 - `pkg/ptrace/backing_linux.go`, `backingStore.path`: a directory of the supervisor's own, made in the host's temporary directory.
   - Checked: nothing of the guest's choosing is in the path.
   - Safe because: it is made with mode 0700 by the supervisor's user, which is the guest's too, and holds only what the supervisor made in it; it is removed when the supervisor ends.
+
+- `pkg/ptrace/backing_linux.go`, `backingStore.program`: a file of the supervisor's own private directory, made to hold what a program of an in-memory tree is, which the kernel can run and a memory file cannot be.
+  - Checked: the name is the store's own counter, and what is copied into it is a file of the tree that the guest was allowed to run.
+  - Safe because: it is made with mode 0700 in a directory of mode 0700 that holds only what the supervisor made, and it goes with the supervisor, which removes the directory.
 
 - `pkg/ptrace/changes_linux.go`, `supervisor.pinChangeable`: O_PATH open of what a guest descriptor or /proc magic link leads to.
   - Checked: host is what the VFS resolved, or names a descriptor of a supervised task.
