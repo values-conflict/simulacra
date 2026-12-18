@@ -712,3 +712,114 @@ func TestMemFileOutlivesItsName(t *testing.T) {
 	cfg := simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/mnt"), simulation.TmpfsMount("/small").WithSize(100)}}
 	runCGuestIn(t, cfg, memHeldGuest)
 }
+
+// A file with no name, made by O_TMPFILE in a directory of a tmpfs, is in the tmpfs and not in the host's: it is written, read and stat as any is, counts against the size limit while it is open, is given a name by linkat (by its link in /proc, or by its descriptor for root) unless it was made with O_EXCL, and what is not for it to be made in is refused as it would be.
+const memTmpfileGuest = `
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+#define FAILS(n, call, want) CHECK(n, (call) < 0 && errno == (want))
+
+static int entries(const char *dir) {
+	DIR *d = opendir(dir);
+	if (!d) return -1;
+	int n = 0;
+	for (struct dirent *e; (e = readdir(d)); ) n++;
+	closedir(d);
+	return n;
+}
+
+static int link_by_proc(int fd, const char *name) {
+	char proc[64];
+	snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+	return linkat(AT_FDCWD, proc, AT_FDCWD, name, AT_SYMLINK_FOLLOW);
+}
+
+int main(void) {
+	struct stat st;
+	char buf[16];
+	umask(022);
+
+	// no name, and yet a file
+	int fd = open("/mnt", O_TMPFILE | O_RDWR, 0666);
+	CHECK(10, fd >= 0);
+	CHECK(11, write(fd, "hello", 5) == 5 && lseek(fd, 0, SEEK_SET) == 0 && read(fd, buf, sizeof buf) == 5 && memcmp(buf, "hello", 5) == 0);
+	CHECK(12, fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 0 && st.st_size == 5 && (st.st_mode & 07777) == 0644);
+	CHECK(13, entries("/mnt") == 2); // . and .. : it is in no directory
+
+	// given a name, by its link in /proc, and by its descriptor
+	CHECK(20, link_by_proc(fd, "/mnt/named") == 0);
+	CHECK(21, stat("/mnt/named", &st) == 0 && st.st_size == 5 && st.st_nlink == 1 && fstat(fd, &st) == 0 && st.st_nlink == 1);
+	CHECK(22, linkat(fd, "", AT_FDCWD, "/mnt/named2", AT_EMPTY_PATH) == 0 && stat("/mnt/named2", &st) == 0 && st.st_nlink == 2);
+	FAILS(23, link_by_proc(fd, "/mnt/named"), EEXIST);
+	CHECK(24, close(fd) == 0);
+	int r = open("/mnt/named2", O_RDONLY);
+	CHECK(25, r >= 0 && read(r, buf, sizeof buf) == 5 && memcmp(buf, "hello", 5) == 0);
+
+	// one made with O_EXCL is never given a name
+	int x = open("/mnt", O_TMPFILE | O_RDWR | O_EXCL, 0600);
+	CHECK(30, x >= 0);
+	FAILS(31, link_by_proc(x, "/mnt/never"), ENOENT);
+	CHECK(32, stat("/mnt/never", &st) < 0 && errno == ENOENT);
+
+	// a file that has no name counts against the size limit while it is open
+	char block[100];
+	memset(block, 'x', sizeof block);
+	int a = open("/small", O_TMPFILE | O_RDWR, 0600);
+	CHECK(40, a >= 0 && write(a, block, 100) == 100);
+	int b = open("/small", O_TMPFILE | O_RDWR, 0600);
+	CHECK(41, b >= 0);
+	FAILS(42, write(b, block, 1), ENOSPC);
+	CHECK(43, close(a) == 0 && write(b, block, 100) == 100);
+
+	// what it cannot be
+	FAILS(50, open("/mnt", O_TMPFILE | O_RDONLY), EINVAL);
+	FAILS(51, open("/mnt", O_TMPFILE | O_RDWR | O_CREAT, 0600), EINVAL);
+	FAILS(52, open("/mnt/named", O_TMPFILE | O_RDWR, 0600), ENOTDIR);
+	FAILS(53, open("/usr", O_TMPFILE | O_RDWR, 0600), EROFS); // the host's own, which nothing is made on
+	return 0;
+}
+`
+
+func TestMemTmpfile(t *testing.T) {
+	cfg := simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/mnt"), simulation.TmpfsMount("/small").WithSize(100)}}
+	runCGuestIn(t, cfg, memTmpfileGuest)
+}
+
+// Over the host's own directory an in-memory tree takes the file with no name too, and the host has none of it.
+const memTmpfileOverlayGuest = `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+
+int main(void) {
+	struct stat st;
+	int fd = open("/usr", O_TMPFILE | O_RDWR, 0600);
+	CHECK(10, fd >= 0 && write(fd, "hello", 5) == 5 && fstat(fd, &st) == 0 && st.st_nlink == 0 && st.st_size == 5);
+	char proc[64];
+	snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+	CHECK(11, linkat(AT_FDCWD, proc, AT_FDCWD, "/usr/simulacra-tmpfile-test", AT_SYMLINK_FOLLOW) == 0);
+	CHECK(12, stat("/usr/simulacra-tmpfile-test", &st) == 0 && st.st_size == 5);
+	return 0;
+}
+`
+
+func TestMemTmpfileOverTheHost(t *testing.T) {
+	runCGuestIn(t, simulation.Config{InMemory: true}, memTmpfileOverlayGuest)
+	if _, err := os.Stat("/usr/simulacra-tmpfile-test"); err == nil {
+		t.Error("the host has the file")
+	}
+}

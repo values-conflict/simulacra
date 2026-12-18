@@ -97,6 +97,7 @@ type node struct {
 	file      File             // a regular file's data, made when first wanted
 	fileMtime time.Time        // the modification time the anonymous file had when it was last asked, so that a change of it, and no other, is a change by a guest
 	opens     int              // handles open on it, so that an unlinked file lives on while one is
+	linkable  bool             // a file with no name, made so (O_TMPFILE), may be given one
 	xattrs    map[string][]byte
 }
 
@@ -470,6 +471,31 @@ func (b *Backend) Link(oldpath, newpath string) error {
 		return syscall.EPERM
 	}
 	n.nlink++
+	b.addEntry(dir, name, n)
+	b.touch(n, false)
+	return nil
+}
+
+// LinkHandle makes newpath a name of the file the handle holds, which may be one with no name if it was made to be given one (CreateTemp), and is otherwise ENOENT for a file that has none left, as the kernel's link of a file by its descriptor is.
+func (b *Backend) LinkHandle(h *Handle, newpath string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := h.live(); err != nil {
+		return err
+	}
+	n := h.n
+	if n.nlink == 0 && !n.linkable {
+		return syscall.ENOENT
+	}
+	dir, name, err := b.lookupParent(newpath)
+	if err != nil {
+		return err
+	}
+	if _, taken := visible(dir, name); taken {
+		return syscall.EEXIST
+	}
+	n.nlink++
+	n.linkable = false
 	b.addEntry(dir, name, n)
 	b.touch(n, false)
 	return nil
@@ -851,6 +877,16 @@ func (b *Backend) Create(p string, perm, uid, gid uint32, excl bool) (h *Handle,
 	b.addEntry(dir, name, n)
 	h, err = b.open(n)
 	return h, true, err
+}
+
+// CreateTemp makes a regular file that has no name, owned as given, with the permissions in perm, and opens it: what O_TMPFILE asks for.  It lives until its handle (and any other) is closed, and counts against the size limit as long; with linkable it may be given a name by LinkHandle.
+func (b *Backend) CreateTemp(perm, uid, gid uint32, linkable bool) (*Handle, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := b.newNode(unix.S_IFREG|perm&0o7777, uid, gid)
+	n.nlink = 0
+	n.linkable = linkable
+	return b.open(n)
 }
 
 // Open opens the regular file at p.

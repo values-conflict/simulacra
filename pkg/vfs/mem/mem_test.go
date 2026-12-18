@@ -1042,3 +1042,67 @@ func TestHandleChangesTheFileItHolds(t *testing.T) {
 		t.Errorf("Chmod by a closed handle = %v, want EBADF", err)
 	}
 }
+
+// a file with no name is made to be given one or not to, and lives as long as it is open
+func TestCreateTempAndLinkHandle(t *testing.T) {
+	b := newBackend(t, Options{Limit: 100})
+	h, err := b.CreateTemp(0o600, 7, 8, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, h, 0, "0123456789")
+	info, err := h.Info()
+	if err != nil || info.Nlink != 0 || info.Mode != unix.S_IFREG|0o600 || info.UID != 7 || info.GID != 8 || info.Size != 10 {
+		t.Fatalf("the file with no name: %+v, %v", info, err)
+	}
+	if n := b.Inodes(); n != 1 {
+		t.Errorf("Inodes = %d, want only the root: it has no name", n)
+	}
+	if used, _ := b.Usage(); used != 10 {
+		t.Errorf("Usage = %d, want the 10 bytes it holds", used)
+	}
+	ok(t, b.Mkdir("/d", 0o755, 0, 0))
+	ok(t, b.LinkHandle(h, "/d/f"))
+	if err := b.LinkHandle(h, "/d/g"); err != nil {
+		t.Errorf("a second name for the file: %v", err) // it has one, so it is a file like any other
+	}
+	if err := b.LinkHandle(h, "/d/f"); err != syscall.EEXIST {
+		t.Errorf("LinkHandle to a name that is taken = %v, want EEXIST", err)
+	}
+	if i, err := b.Lstat("/d/f"); err != nil || i.Nlink != 2 || i.Size != 10 {
+		t.Errorf("the name given: %+v, %v", i, err)
+	}
+	h.Close()
+	if i, err := b.Lstat("/d/g"); err != nil || i.Size != 10 {
+		t.Errorf("the file after the handle was closed: %+v, %v", i, err)
+	}
+
+	// one made not to be given a name, and one that lost all of its
+	e, err := b.CreateTemp(0o600, 0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.LinkHandle(e, "/d/h"); err != syscall.ENOENT {
+		t.Errorf("LinkHandle of a file not made to be linked = %v, want ENOENT", err)
+	}
+	e.Close()
+	k := create(t, b, "/d/k")
+	ok(t, b.Unlink("/d/k"))
+	if err := b.LinkHandle(k, "/d/l"); err != syscall.ENOENT {
+		t.Errorf("LinkHandle of an unlinked file = %v, want ENOENT", err)
+	}
+	k.Close()
+	// closing the last handle of a file with no name gives its bytes back
+	f, err := b.CreateTemp(0o600, 0, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, f, 0, "abcde")
+	if used, _ := b.Usage(); used != 15 {
+		t.Errorf("Usage = %d, want 15 with the file open", used)
+	}
+	f.Close()
+	if used, _ := b.Usage(); used != 10 {
+		t.Errorf("Usage = %d, want 10 with it closed", used)
+	}
+}

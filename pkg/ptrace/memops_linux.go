@@ -34,6 +34,7 @@ const (
 	opTruncate
 	opSetxattr
 	opRemovexattr
+	opLinkHeld // a name for a file that a descriptor holds
 )
 
 // memOp is a change to the tree, as the syscall that asks for it says: the paths in the guest's view, and what is to be done.
@@ -53,6 +54,9 @@ type memOp struct {
 	omit     [2]bool
 	name     string // the extended attribute
 	value    []byte
+
+	held     *mem.Handle // the file that a link of opLinkHeld is a name for, and the tree it is in
+	heldTree *mem.Backend
 }
 
 const utimeNow, utimeOmit = (1 << 30) - 1, (1 << 30) - 2
@@ -66,6 +70,8 @@ func serveMemOp(v *vfs.VirtualFS, opts vfs.ResolveOpts, umask uint32, op memOp) 
 		return makeEntry(v, opts, umask, op)
 	case opLink:
 		return linkEntry(v, opts, op)
+	case opLinkHeld:
+		return linkHeld(v, opts, op)
 	case opUnlink, opRmdir:
 		return removeEntry(v, opts, op)
 	case opRename:
@@ -359,6 +365,27 @@ func linkEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscall.
 		return true, errnoOf(err)
 	}
 	return true, errnoOf(old.Mem.Link(old.Rel, target.Rel))
+}
+
+// linkHeld makes op.path2 a name of the file op.held, which has to be in the tree that the name would be in.  It is what linkat of a descriptor asks for: a file that was made with no name (O_TMPFILE) is given one, and any other has another.
+func linkHeld(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscall.Errno) {
+	creds := opts.Creds
+	opts.Follow = false
+	if _, err := v.Resolve(op.path2, opts); err == nil {
+		return true, syscall.EEXIST
+	}
+	target, err := v.CreateTarget(op.path2, opts)
+	switch {
+	case err == syscall.EROFS:
+		return false, 0
+	case err != nil:
+		return true, errnoOf(err)
+	case target.Mem != op.heldTree:
+		return true, syscall.EXDEV
+	case !mayChangeDirectory(creds, target.Parent):
+		return true, syscall.EACCES
+	}
+	return true, errnoOf(target.Mem.LinkHandle(op.held, target.Rel))
 }
 
 // removeEntry removes the entry at op.path: a directory by rmdir, anything else by unlink.  One that a layer below has too is not uncovered: it is hidden by a whiteout.

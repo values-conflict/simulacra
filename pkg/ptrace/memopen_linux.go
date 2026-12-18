@@ -89,6 +89,40 @@ func (s *supervisor) createInMemory(ctx *simulation.SyscallCtx, regs *ptraceRegs
 	return true
 }
 
+// openTemp makes the file with no name that an open of the directory r with O_TMPFILE asks for, in the tree that a file made in the directory would be in, and gives the guest the open of it; it is not left to the kernel, which would make it on the host.  handled is false for a directory that is no tree's to make a file in, which the open is refused for as a read-only one is (EROFS); otherwise the syscall is dealt with.
+func (s *supervisor) openTemp(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *vfs.Resolved, flags int32, mode uint32, opts vfs.ResolveOpts) (handled bool) {
+	fail := func(errno syscall.Errno) bool {
+		s.intercept(ctx.Thread, regs, negErrno(errno))
+		return true
+	}
+	switch {
+	case flags&unix.O_ACCMODE == unix.O_RDONLY || flags&unix.O_CREAT != 0: // the kernel asks for a way to write it, and for no name
+		return fail(syscall.EINVAL)
+	case r.Mode&unix.S_IFMT != unix.S_IFDIR:
+		return fail(syscall.ENOTDIR)
+	}
+	e, err := ctx.Sim.VFS.FindMemEntry(r.VPath, opts)
+	switch {
+	case err == syscall.EROFS:
+		return false
+	case err != nil:
+		return fail(vfs.ErrnoOf(err))
+	case !mayChangeDirectory(opts.Creds, e.Entry):
+		return fail(syscall.EACCES)
+	}
+	creds := opts.Creds
+	gid := creds.EGID
+	if e.Entry.Mode&unix.S_ISGID != 0 {
+		gid = e.Entry.GID
+	}
+	h, err := e.Mem.CreateTemp(mode&^guestUmask(ctx.Process.HostTGID())&0o7777, creds.EUID, gid, flags&unix.O_EXCL == 0)
+	if err != nil {
+		return fail(vfs.ErrnoOf(err))
+	}
+	s.handOver(ctx, regs, "", flags, h, e.Mem, e.Mount, e.Layer)
+	return true
+}
+
 // openMemFile opens the regular file r of an in-memory layer as the guest's open asks, and deals with the syscall.
 func (s *supervisor) openMemFile(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *vfs.Resolved, flags int32, exclusive bool, creds *vfs.Creds) {
 	fail := func(errno syscall.Errno) {

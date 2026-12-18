@@ -77,6 +77,9 @@ func (s *supervisor) memOpOf(ctx *simulation.SyscallCtx, regs *ptraceRegs, nr ui
 		}
 		return memOp{kind: opLink, path: old, path2: vpath}, argsRead
 	case unix.SYS_LINKAT:
+		if held, state := s.heldForLink(ctx, regs, vpath); state != argsUnserved {
+			return held, state
+		}
 		old, ok := second(a[0], a[1])
 		if !ok {
 			return memOp{}, argsFailed
@@ -169,6 +172,45 @@ func (s *supervisor) memOpOf(ctx *simulation.SyscallCtx, regs *ptraceRegs, nr ui
 		return memOp{kind: opRemovexattr, path: vpath, follow: nr == unix.SYS_REMOVEXATTR, name: name}, argsRead
 	}
 	return memOp{}, argsUnserved
+}
+
+// heldForLink reads a linkat that names the file by a descriptor of the guest's: by its link in /proc, with AT_SYMLINK_FOLLOW (the way a file made with O_TMPFILE is given a name), or with an empty path and AT_EMPTY_PATH, which the kernel lets only a caller that can read any file (root, here).  argsUnserved is any other: a name, or a descriptor that holds no file of a tree, which are linked, or refused, as before.
+func (s *supervisor) heldForLink(ctx *simulation.SyscallCtx, regs *ptraceRegs, newpath string) (memOp, int) {
+	a := ctx.Args
+	flags := a[4]
+	var fd simulation.VirtualFD
+	switch {
+	case flags&unix.AT_EMPTY_PATH != 0:
+		old, errno := readPath(ctx.ReadMem, a[1])
+		if errno != 0 || old != "" {
+			return memOp{}, argsUnserved // the read fails, or it is a name, for the usual path to say
+		}
+		if resolveOpts(ctx.Process, true).Creds.EUID != 0 {
+			s.intercept(ctx.Thread, regs, negErrno(syscall.ENOENT))
+			return memOp{}, argsFailed
+		}
+		fd = simulation.VirtualFD(int32(a[0]))
+	case flags&unix.AT_SYMLINK_FOLLOW != 0:
+		old, _, ok := s.virtualPath(ctx, regs, a[0], a[1], false)
+		if !ok {
+			return memOp{}, argsFailed
+		}
+		r, err := ctx.Sim.VFS.Resolve(old, resolveOpts(ctx.Process, true))
+		if err != nil || !r.Magic {
+			return memOp{}, argsUnserved
+		}
+		var own bool
+		if fd, own = ownDescriptor(ctx.Process, r.HostPath); !own {
+			return memOp{}, argsUnserved
+		}
+	default:
+		return memOp{}, argsUnserved
+	}
+	e, found := ctx.Process.GetFD(fd)
+	if !found || e.Hold == nil {
+		return memOp{}, argsUnserved
+	}
+	return memOp{kind: opLinkHeld, path2: newpath, held: e.Hold.Handle(), heldTree: e.Hold.Tree}, argsRead
 }
 
 // timesOp reads the times of utime, utimes, futimesat and utimensat, in the layout of the task's ABI.

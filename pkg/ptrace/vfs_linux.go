@@ -335,6 +335,9 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 		}
 		return fail(errno)
 	}
+	if flags&unix.O_TMPFILE == unix.O_TMPFILE && !pathOnly && !r.Magic && s.openTemp(ctx, regs, r, flags, mode, opts) {
+		return false // a file with no name, in a tree, or the refusal of one
+	}
 	if r.Mem == nil && !pathOnly && !r.Magic && !r.Synthetic && r.Mode&unix.S_IFMT == unix.S_IFREG && (flags&unix.O_ACCMODE != unix.O_RDONLY || flags&unix.O_TRUNC != 0) {
 		// a file of a layer below an in-memory tree is copied into the tree to be written
 		copied, errno := s.copyUpForWrite(ctx, r, vpath, flags, exclusive, opts)
