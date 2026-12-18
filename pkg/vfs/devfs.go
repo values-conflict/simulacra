@@ -85,6 +85,16 @@ var devDefaults = map[string]devDefault{
 	"mapper":  {kind: DevDir, mode: unix.S_IFDIR | 0o755},
 }
 
+// DeviceHostPath is the host file that a device node of the guest's with the numbers major and minor is opened as, if it is one of the devices the synthetic /dev has (null, zero, full, random, urandom, tty, ptmx, and the two that are null here): any other number is a device that nothing is behind.
+func DeviceHostPath(major, minor uint32) (string, bool) {
+	for _, d := range devDefaults {
+		if d.kind == DevChar && d.major == major && d.minor == minor {
+			return d.hostPath, true
+		}
+	}
+	return "", false
+}
+
 // lookup resolves name (relative to /dev/) against guest state first, then the static defaults.  ok is false when neither has the name.
 func (d *DevFS) lookup(name string) (DevEntry, bool) {
 	d.mu.RLock()

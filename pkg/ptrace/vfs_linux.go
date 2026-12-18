@@ -350,8 +350,8 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 		s.openMemFile(ctx, regs, r, flags, exclusive, opts.Creds)
 		return false
 	}
-	if r.Mem != nil && !pathOnly && !r.IsSymlink && r.Mode&unix.S_IFMT != unix.S_IFDIR && !(r.Mode&unix.S_IFMT == unix.S_IFIFO && r.HostPath != "") {
-		return fail(syscall.ENXIO) // a socket or device of the tree has nothing behind it to open (a FIFO has the real one, which the kernel opens)
+	if kind := r.Mode & unix.S_IFMT; r.Mem != nil && !pathOnly && !r.IsSymlink && kind != unix.S_IFDIR && !((kind == unix.S_IFIFO || kind == unix.S_IFCHR) && r.HostPath != "") {
+		return fail(syscall.ENXIO) // a socket, a block device, or a device the synthetic /dev has no kind of has nothing behind it to open (a FIFO has the real one, and a device of a kind it has the host's, which the kernel opens)
 	}
 	host := r.HostPath
 	if pathOnly && r.Mem != nil && r.Mode&unix.S_IFMT != unix.S_IFDIR {

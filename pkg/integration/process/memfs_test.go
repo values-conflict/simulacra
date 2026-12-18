@@ -191,7 +191,10 @@ int main(void) {
 	// a FIFO has the real one behind it (opened without waiting for a writer, which a blocking open would), and a device has nothing
 	int fifo = open("/mnt/fifo", O_RDONLY | O_NONBLOCK);
 	CHECK(91, fifo >= 0 && fstat(fifo, &st) == 0 && S_ISFIFO(st.st_mode));
-	FAILS(92, open("/mnt/null", O_RDONLY), ENXIO);
+	CHECK(92, mknod("/mnt/odd", S_IFCHR | 0666, makedev(250, 7)) == 0);
+	FAILS(93, open("/mnt/odd", O_RDONLY), ENXIO); // a device that nothing is behind
+	int nul = open("/mnt/null", O_RDWR); // one that the synthetic /dev has is the host's
+	CHECK(94, nul >= 0 && write(nul, "x", 1) == 1 && read(nul, buf, sizeof buf) == 0);
 	return 0;
 }
 `
@@ -662,6 +665,10 @@ int main(void) {
 	CHECK(81, a.st_dev != b.st_dev && b.st_dev != c.st_dev && a.st_dev != c.st_dev && a.st_dev != d.st_dev && major(a.st_dev) == 0 && major(b.st_dev) == 0);
 	int sf = open("/small/dev", O_CREAT | O_RDWR, 0600);
 	CHECK(82, sf >= 0 && stat("/small/dev", &e) == 0 && fstat(sf, &f) == 0 && e.st_dev == a.st_dev && f.st_dev == a.st_dev);
+
+	// a device node is not opened on a mount that is nodev, as it would not be for the host's
+	CHECK(90, mknod("/locked/null", S_IFCHR | 0666, makedev(1, 3)) == 0);
+	CHECK(91, open("/locked/null", O_RDONLY) < 0 && errno == EACCES);
 	return 0;
 }
 `

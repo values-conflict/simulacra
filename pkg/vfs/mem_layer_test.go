@@ -725,3 +725,30 @@ func TestCopyUpOfAFileThatCannotBeRead(t *testing.T) {
 		t.Error("a part of it was left")
 	}
 }
+
+// the host's device of a kind that the synthetic /dev has is what a device node of that kind is opened as, and any other has none
+func TestDeviceHostPath(t *testing.T) {
+	for _, tt := range []struct {
+		major, minor uint32
+		host         string
+		ok           bool
+	}{{1, 3, "/dev/null", true}, {1, 5, "/dev/zero", true}, {1, 9, "/dev/urandom", true}, {5, 0, "/dev/tty", true}, {1, 11, "/dev/null", true}, {250, 7, "", false}, {1, 99, "", false}} {
+		if host, ok := DeviceHostPath(tt.major, tt.minor); host != tt.host || ok != tt.ok {
+			t.Errorf("DeviceHostPath(%d, %d) = %q, %t, want %q, %t", tt.major, tt.minor, host, ok, tt.host, tt.ok)
+		}
+	}
+	mb, err := mem.New(mem.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mb.Close() //nolint:errcheck
+	l := Layer{Mem: mb}
+	null := memInfo{info: mem.Info{Mode: unix.S_IFCHR, Rdev: unix.Mkdev(1, 3)}}
+	odd := memInfo{info: mem.Info{Mode: unix.S_IFCHR, Rdev: unix.Mkdev(250, 7)}}
+	if got := l.hostPath("/n", null); got != "/dev/null" {
+		t.Errorf("hostPath of a null device node = %q", got)
+	}
+	if got := l.hostPath("/n", odd); got != "" {
+		t.Errorf("hostPath of a device node that nothing is behind = %q", got)
+	}
+}
