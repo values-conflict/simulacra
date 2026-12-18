@@ -1040,6 +1040,25 @@ func (b *Backend) SetOpaque(p string, opaque bool) error {
 	return nil
 }
 
+// Inodes is how many files the tree holds, a file of several names once, the root directory among them, and a name that says a file is deleted (a whiteout) not at all, as it is no file.  A file whose last name is gone but that a handle holds open is not counted either: it has no place in the tree to be found.
+func (b *Backend) Inodes() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	seen := map[*node]bool{}
+	var walk func(n *node)
+	walk = func(n *node) {
+		if n.whiteout || seen[n] {
+			return
+		}
+		seen[n] = true
+		for _, c := range n.children {
+			walk(c)
+		}
+	}
+	walk(b.root)
+	return int64(len(seen))
+}
+
 // Limited reports whether the tree has a size limit.
 func (b *Backend) Limited() bool { return b.limit > 0 }
 

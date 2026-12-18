@@ -192,9 +192,8 @@ func init() {
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) { s.handleDup(ctx) }, unix.SYS_DUP, sysDup2, unix.SYS_DUP3)
 	serve(allABIs, (*supervisor).handleFcntl, unix.SYS_FCNTL) // but not the lock queries, which report a task in a structure the ABI lays out
 
-	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
-		s.substituteHostPath(ctx, regs, atFDCWD, 0, true, false) // the kernel writes the structure
-	}, unix.SYS_STATFS)
+	serve(allABIs, (*supervisor).handleStatfs, unix.SYS_STATFS)   // the host's files are answered by the kernel, which writes the structure; those of a tmpfs by the supervisor, in the ABI's (statfs and statfs64 of a 32-bit task)
+	serve(allABIs, (*supervisor).handleFstatfs, unix.SYS_FSTATFS) // likewise
 
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		s.substituteHostPath(ctx, regs, atFDCWD, 1, ctx.Args[2]&unix.IN_DONT_FOLLOW == 0, false)

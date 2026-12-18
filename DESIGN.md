@@ -5262,7 +5262,7 @@ Standard BPF programs from libseccomp emit a compact form: one `BPF_JEQ` per sys
 
   - `/proc`, `/sys` (non-cgroup): return PROC_SUPER_MAGIC, SYSFS_MAGIC respectively
 
-  - Virtual tmpfs mounts (created by guest `mount(tmpfs, ...)`): return TMPFS_MAGIC
+  - Virtual tmpfs mounts (`--tmpfs`, `--in-memory`, and what a guest `mount(tmpfs, ...)` makes): return TMPFS_MAGIC, with the numbers of the kernel's `shmem_statfs`: blocks of one page (4096 bytes, also `f_frsize`), `size=` rounded up to pages as the count of them or, with no `size=`, half of the host's memory in pages, less the pages the files take (a file takes as many as it has bytes for, so a tree of `size=100` is one block, and full with one file); `f_files` the same half of the memory in pages (`nr_inodes=` is not yet honored) and `f_ffree` what is left after the files of the tree, its root among them; `f_namelen` 255; `f_fsid` 0; `f_flags` `ST_VALID | ST_RELATIME` and `ST_RDONLY`, `ST_NOSUID`, `ST_NODEV`, `ST_NOEXEC` as the mount has them.  A 32-bit task's old `statfs` cannot hold a count of 32 bits and more, and fails EOVERFLOW as the kernel's does (`statfs64`, which libc uses, can).  A name that the tree owns is answered so even when the tree is the top layer of an overlay (`df /` under `--in-memory` says the tmpfs's numbers); a name of a layer below it is answered by the real kernel, where an overlayfs would give the upper layer's numbers for everything
 
   - Overlay/passthrough paths: call real `statfs(realPath)` from supervisor (translate guest path → host path) and return the result; this gives the underlying filesystem magic (ext4, xfs, etc.) which is generally correct
 

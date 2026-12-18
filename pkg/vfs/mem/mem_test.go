@@ -957,3 +957,33 @@ func TestHeadroomAndSyncPath(t *testing.T) {
 		t.Errorf("Headroom %d over the limit, want 0", b.Headroom())
 	}
 }
+
+func TestInodes(t *testing.T) {
+	b := newBackend(t, Options{})
+	if n := b.Inodes(); n != 1 {
+		t.Errorf("Inodes = %d for an empty tree, want 1 (the root)", n)
+	}
+	ok(t, b.Mkdir("/d", 0o755, 0, 0))
+	mustFile(t, b, "/d/a", 0o644, 0, 0)
+	ok(t, b.Symlink("a", "/d/l", 0, 0))
+	if n := b.Inodes(); n != 4 {
+		t.Errorf("Inodes = %d, want 4: the root, a directory, a file and a link", n)
+	}
+	ok(t, b.Link("/d/a", "/d/b"))
+	if n := b.Inodes(); n != 4 {
+		t.Errorf("Inodes = %d with a second name for a file, want 4", n)
+	}
+	ok(t, b.Unlink("/d/a"))
+	if n := b.Inodes(); n != 4 {
+		t.Errorf("Inodes = %d with one name of the file left, want 4", n)
+	}
+	ok(t, b.Unlink("/d/b"))
+	if n := b.Inodes(); n != 3 {
+		t.Errorf("Inodes = %d with the file gone, want 3", n)
+	}
+	// a whiteout is a deleted name, and no file
+	ok(t, b.Whiteout("/d/gone", 0, 0))
+	if n := b.Inodes(); n != 3 {
+		t.Errorf("Inodes = %d with a whiteout, want 3", n)
+	}
+}

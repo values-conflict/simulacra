@@ -329,6 +329,16 @@ func main() {
 	check(48, err)
 	want(49, st.Size() == 5, fmt.Sprintf("size %d", st.Size()))
 
+	// statfs64 and fstatfs64, whose structure is the 32-bit ABI's packed one: a tmpfs's, with the size of the structure before the buffer
+	var fs syscall.Statfs_t
+	check(51, syscall.Statfs("/mnt/d/g", &fs))
+	want(52, uint32(fs.Type) == 0x01021994 && fs.Bsize == 4096 && fs.Namelen == 255 && fs.Blocks > 0 && fs.Bfree == fs.Blocks-1 && fs.Ffree == fs.Files-4, fmt.Sprintf("statfs %+v", fs)) // a page for the file of 5 bytes, and a file each for the root, the directory, the file and the link
+	g, err := os.Open("/mnt/d")
+	check(53, err)
+	check(54, syscall.Fstatfs(int(g.Fd()), &fs))
+	want(55, uint32(fs.Type) == 0x01021994, fmt.Sprintf("fstatfs %+v", fs))
+	g.Close()
+
 	entries, err := os.ReadDir("/mnt/d")
 	want(50, err == nil && len(entries) == 2 && entries[0].Name() == "g" && entries[1].Name() == "h", fmt.Sprintf("listing %v %v", entries, err))
 	check(60, os.Remove("/mnt/d/g"))
@@ -546,4 +556,79 @@ int main(void) {
 func TestMemSizeLimit(t *testing.T) {
 	cfg := simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/small").WithSize(100), simulation.TmpfsMount("/big")}}
 	runCGuestIn(t, cfg, memLimitGuest)
+}
+
+// A tmpfs says what a tmpfs says of itself to statfs and fstatfs, by path and by descriptor, whatever the descriptor is of: its pages (a `size=` of two pages is two, and a file of 4096 bytes takes one), its files, and the flags of its mount; and what is the host's is answered by the kernel as before.
+const memStatfsGuest = `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <unistd.h>
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+#define TMPFS_MAGIC 0x01021994
+#define ST_RDONLY 1
+#define ST_NOSUID 2
+#define ST_NODEV 4
+#define ST_NOEXEC 8
+
+int main(void) {
+	struct statfs s;
+	char block[4096];
+	memset(block, 'x', sizeof block);
+
+	// /small is two pages, and nothing is in it but its root
+	CHECK(10, statfs("/small", &s) == 0);
+	CHECK(11, s.f_type == TMPFS_MAGIC && s.f_bsize == 4096 && s.f_frsize == 4096 && s.f_namelen == 255);
+	CHECK(12, s.f_blocks == 2 && s.f_bfree == 2 && s.f_bavail == 2);
+	CHECK(13, s.f_files > 2 && s.f_ffree == s.f_files - 1);
+	CHECK(14, s.f_flags == 0x1020 /* ST_VALID and ST_RELATIME, which a tmpfs has */);
+
+	// a file of a page takes one, by path and by descriptor, and a directory is a file
+	int fd = open("/small/a", O_CREAT | O_RDWR, 0644);
+	CHECK(20, fd >= 0 && write(fd, block, sizeof block) == sizeof block);
+	CHECK(21, fstatfs(fd, &s) == 0 && s.f_type == TMPFS_MAGIC && s.f_blocks == 2 && s.f_bfree == 1 && s.f_bavail == 1);
+	CHECK(22, s.f_ffree == s.f_files - 2); // the root and the file
+	CHECK(23, mkdir("/small/d", 0755) == 0);
+	CHECK(24, statfs("/small/a", &s) == 0 && s.f_bfree == 1);
+	unsigned long files = s.f_files;
+	CHECK(25, s.f_ffree == files - 3); // the root, the file and the directory
+	CHECK(26, statfs("/small/d", &s) == 0 && s.f_type == TMPFS_MAGIC && s.f_bfree == 1);
+	int dir = open("/small", O_RDONLY | O_DIRECTORY);
+	CHECK(27, dir >= 0 && fstatfs(dir, &s) == 0 && s.f_type == TMPFS_MAGIC && s.f_blocks == 2);
+
+	// a file with no name is still of the tmpfs
+	CHECK(30, unlink("/small/a") == 0);
+	CHECK(31, fstatfs(fd, &s) == 0 && s.f_type == TMPFS_MAGIC);
+	close(fd);
+	CHECK(32, statfs("/small", &s) == 0 && s.f_bfree == 2 && s.f_ffree == files - 2);
+
+	// a tmpfs that has no size= is half of the memory, as the kernel's is, in its blocks and in its files
+	CHECK(40, statfs("/big", &s) == 0 && s.f_type == TMPFS_MAGIC && s.f_blocks > 0 && s.f_blocks == s.f_bfree && s.f_files == s.f_blocks);
+
+	// the flags of the mount
+	CHECK(50, statfs("/locked", &s) == 0 && (s.f_flags & (ST_RDONLY | ST_NOSUID | ST_NODEV | ST_NOEXEC)) == (ST_NOSUID | ST_NODEV | ST_NOEXEC));
+	CHECK(51, statfs("/small", &s) == 0 && (s.f_flags & (ST_RDONLY | ST_NOSUID | ST_NODEV | ST_NOEXEC)) == 0);
+
+	// a name that is not there, and a descriptor that is not open, fail as they do
+	CHECK(60, statfs("/small/missing", &s) < 0 && errno == ENOENT);
+	CHECK(61, fstatfs(99, &s) < 0 && errno == EBADF);
+
+	// what is the host's is the kernel's to say
+	CHECK(70, statfs("/usr", &s) == 0 && s.f_type != 0);
+	int h = open("/usr", O_RDONLY | O_DIRECTORY);
+	CHECK(71, h >= 0 && fstatfs(h, &s) == 0 && s.f_type != 0);
+	return 0;
+}
+`
+
+func TestMemStatfs(t *testing.T) {
+	locked := simulation.TmpfsMount("/locked")
+	locked.NoSUID, locked.NoDev, locked.NoExec = true, true, true
+	cfg := simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/small").WithSize(8192), simulation.TmpfsMount("/big"), locked}}
+	runCGuestIn(t, cfg, memStatfsGuest)
 }
