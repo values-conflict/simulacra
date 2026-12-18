@@ -1,0 +1,249 @@
+//go:build linux
+
+package vfs
+
+import (
+	"io/fs"
+	"syscall"
+	"testing"
+
+	"github.com/values-conflict/simulacra/pkg/vfs/mem"
+	"golang.org/x/sys/unix"
+)
+
+// memVFS is the test tree of buildTestVFS with an in-memory tree mounted at /mnt, over a directory of the host: the host's /mnt/shadowed (a file) is under the tree's, and the tree's own entries are what is made in it here.
+func memVFS(t *testing.T) (*VirtualFS, *mem.Backend) {
+	t.Helper()
+	lower := t.TempDir()
+	layerTree(t, lower)
+	tv := buildTestVFS(t, lower, "", nil, nil)
+	mb, err := mem.New(mem.Options{Mode: 0o1777})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { mb.Close() }) //nolint:errcheck
+	tv.V.AddMount(&Mount{FSType: FSTypeTmpfs, Target: "/mnt", Layers: []Layer{{Mem: mb, Writable: true}}, SupervisorOwned: true})
+	return tv.V, mb
+}
+
+func TestAnInMemoryLayerResolvesLikeAHostOne(t *testing.T) {
+	v, mb := memVFS(t)
+	if err := mb.Mkdir("/d", 0o750, 7, 8); err != nil {
+		t.Fatal(err)
+	}
+	h, _, err := mb.Create("/d/f", 0o640, 7, 8, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.WriteAt([]byte("12345"), 0) //nolint:errcheck
+	h.Close()                     //nolint:errcheck
+	if err := mb.Symlink("f", "/d/rel", 7, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := mb.Symlink("/mnt/d/f", "/abs", 7, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := mb.Mknod("/null", unix.S_IFCHR|0o666, unix.Mkdev(1, 3), 0, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := v.Resolve("/mnt", ResolveOpts{Follow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root.Mem == nil || root.Backend != nil || root.Mode != unix.S_IFDIR|0o1777 || root.HostPath != memHostPath || !v.DirNeedsMerge(root) {
+		t.Errorf("the tree's root = %+v: want a directory 01777 of the in-memory layer, with the host's root to open and a listing the supervisor serves", root)
+	}
+
+	f, err := v.Resolve("/mnt/d/f", ResolveOpts{Follow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Mem == nil || f.Rel != "/d/f" || f.Mode != unix.S_IFREG|0o640 || f.UID != 7 || f.GID != 8 || f.HostPath != "" {
+		t.Errorf("/mnt/d/f = %+v: want a regular file 0640 owned 7:8 with no host path", f)
+	}
+	st, err := f.StatT()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Size != 5 || st.Mode != unix.S_IFREG|0o640 || st.Uid != 7 || st.Gid != 8 || uint64(st.Nlink) != 1 || st.Ino == 0 || st.Blocks != 8 {
+		t.Errorf("stat = %+v", st)
+	}
+	if sx, err := f.Statx(); err != nil || sx.Size != 5 || sx.Nlink != 1 {
+		t.Errorf("statx = %+v, %v", sx, err)
+	}
+
+	// links are followed within the tree, and by an absolute target through the whole table
+	for _, link := range []string{"/mnt/d/rel", "/mnt/abs"} {
+		r, err := v.Resolve(link, ResolveOpts{Follow: true})
+		if err != nil || r.VPath != "/mnt/d/f" {
+			t.Errorf("%s resolves to %+v, %v, want /mnt/d/f", link, r, err)
+		}
+	}
+	l, err := v.Resolve("/mnt/d/rel", ResolveOpts{})
+	if err != nil || !l.IsSymlink || l.SymlinkTarget != "f" {
+		t.Errorf("an unfollowed link = %+v, %v", l, err)
+	}
+
+	n, err := v.Resolve("/mnt/null", ResolveOpts{})
+	if err != nil || n.Mode != unix.S_IFCHR|0o666 || n.RdevMajor() != 1 || n.RdevMinor() != 3 {
+		t.Errorf("/mnt/null = %+v, %v: want a character device 1:3", n, err)
+	}
+
+	if _, err := v.Resolve("/mnt/d/f/below", ResolveOpts{Follow: true}); err != syscall.ENOTDIR {
+		t.Errorf("below a file = %v, want ENOTDIR", err)
+	}
+	if _, err := v.Resolve("/mnt/nowhere", ResolveOpts{Follow: true}); err != syscall.ENOENT {
+		t.Errorf("a missing name = %v, want ENOENT", err)
+	}
+	// the tree's directories need the owner's search permission, as a host directory's do
+	if _, err := v.Resolve("/mnt/d/f", ResolveOpts{Follow: true, Creds: &Creds{EUID: 1, EGID: 1}}); err != syscall.EACCES {
+		t.Errorf("through a directory 0750 owned by another = %v, want EACCES", err)
+	}
+	if _, err := v.Resolve("/mnt/d/f", ResolveOpts{Follow: true, Creds: &Creds{EUID: 1, EGID: 8}}); err != nil {
+		t.Errorf("through it by its group = %v", err)
+	}
+}
+
+func TestAnInMemoryLayerIsListed(t *testing.T) {
+	v, mb := memVFS(t)
+	for _, name := range []string{"b", "a"} {
+		h, _, err := mb.Create("/"+name, 0o644, 1, 2, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Close() //nolint:errcheck
+	}
+	if err := mb.Symlink("a", "/c", 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := mb.Mkdir("/d", 0o755, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := v.ReadDirMerged("/mnt", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name)
+		switch e.Name {
+		case "c":
+			if e.Mode != unix.S_IFLNK|0o777 || e.SymlinkTarget != "a" {
+				t.Errorf("link entry = %+v", e)
+			}
+		case "d":
+			if e.Mode != unix.S_IFDIR|0o755 || e.UID != 1 || e.GID != 2 || e.Ino == 0 {
+				t.Errorf("directory entry = %+v", e)
+			}
+		}
+	}
+	if len(names) != 4 || names[0] != "a" || names[1] != "b" || names[2] != "c" || names[3] != "d" {
+		t.Errorf("listing = %v, want a b c d", names)
+	}
+	// a directory the tree has not got is an error as for a host one
+	if _, err := v.ReadDirMerged("/mnt/a", nil); err != syscall.ENOTDIR {
+		t.Errorf("listing a file = %v, want ENOTDIR", err)
+	}
+}
+
+// the tree on top of a host directory shadows what is under it, and the two merge in a directory both have
+func TestAnInMemoryLayerOverAHostOne(t *testing.T) {
+	lower := t.TempDir()
+	layerTree(t, lower)
+	tv := buildTestVFS(t, lower, "", nil, nil)
+	base := tv.V.MountForPath("/")
+	mb, err := mem.New(mem.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mb.Close() //nolint:errcheck
+	base.Layers = append([]Layer{{Mem: mb, Writable: true}}, base.Layers...)
+
+	if err := mb.Mkdir("/dir", 0o700, 0, 0); err != nil { // merges with the host's /dir
+		t.Fatal(err)
+	}
+	h, _, err := mb.Create("/dir/new", 0o644, 0, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Close()                                                       //nolint:errcheck
+	if err := mb.Symlink("elsewhere", "/file1", 0, 0); err != nil { // shadows the host's file1
+		t.Fatal(err)
+	}
+
+	r, err := tv.V.Resolve("/file1", ResolveOpts{})
+	if err != nil || !r.IsSymlink || r.Mem == nil {
+		t.Errorf("/file1 = %+v, %v: want the tree's link, which shadows the host's file", r, err)
+	}
+	r, err = tv.V.Resolve("/hidden", ResolveOpts{})
+	if err != nil || r.Mem != nil || r.HostPath == "" {
+		t.Errorf("/hidden = %+v, %v: want the host's file, which the tree does not have", r, err)
+	}
+	d, err := tv.V.Resolve("/dir", ResolveOpts{})
+	if err != nil || d.Mem == nil || d.Mode&0o777 != 0o700 || !tv.V.DirNeedsMerge(d) {
+		t.Errorf("/dir = %+v, %v: want the tree's directory, merged", d, err)
+	}
+	entries, err := tv.V.ReadDirMerged("/dir", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 || entries[0].Name != "inner" || entries[1].Name != "link" || entries[2].Name != "new" {
+		t.Errorf("/dir lists %+v, want inner, link (the host's) and new (the tree's)", entries)
+	}
+	// the host directory is still found below the tree's through its own name
+	if inner, err := tv.V.Resolve("/dir/inner", ResolveOpts{}); err != nil || inner.Mem != nil {
+		t.Errorf("/dir/inner = %+v, %v: want the host's", inner, err)
+	}
+}
+
+func TestMemInfoModes(t *testing.T) {
+	for _, tt := range []struct {
+		mode uint32
+		want fs.FileMode
+	}{
+		{unix.S_IFREG | 0o644, 0o644},
+		{unix.S_IFDIR | 0o1755, fs.ModeDir | fs.ModeSticky | 0o755},
+		{unix.S_IFLNK | 0o777, fs.ModeSymlink | 0o777},
+		{unix.S_IFIFO | 0o600, fs.ModeNamedPipe | 0o600},
+		{unix.S_IFSOCK | 0o600, fs.ModeSocket | 0o600},
+		{unix.S_IFCHR | 0o666, fs.ModeDevice | fs.ModeCharDevice | 0o666},
+		{unix.S_IFBLK | 0o660, fs.ModeDevice | 0o660},
+		{unix.S_IFREG | 0o6755, fs.ModeSetuid | fs.ModeSetgid | 0o755},
+	} {
+		if got := (memInfo{info: mem.Info{Mode: tt.mode}}).Mode(); got != tt.want {
+			t.Errorf("Mode of %#o = %v, want %v", tt.mode, got, tt.want)
+		}
+	}
+	i := memInfo{name: "x", info: mem.Info{Mode: unix.S_IFDIR | 0o755, Size: 40}}
+	if i.Name() != "x" || i.Size() != 40 || !i.IsDir() || !i.ModTime().IsZero() {
+		t.Errorf("accessors disagree with what they were given: %+v", i)
+	}
+}
+
+func TestLayerWithNoHostDirectory(t *testing.T) {
+	mb, err := mem.New(mem.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := Layer{Mem: mb}
+	if !l.IsMem() || l.hostDir() != "" || l.hostPath("/x", false) != "" || l.hostPath("/x", true) != memHostPath {
+		t.Errorf("an in-memory layer has a host path")
+	}
+	if err := l.close(); err != nil {
+		t.Errorf("close = %v", err)
+	}
+	if _, err := l.lstat("/"); err == nil {
+		// the tree answers after it is closed only as an empty one: Close frees the files, not the names
+		t.Log("the tree still answers lstat after close")
+	}
+	if _, err := l.readDir("/nowhere"); err != syscall.ENOENT {
+		t.Errorf("readDir of a missing directory = %v", err)
+	}
+	if _, err := l.readlink("/nowhere"); err != syscall.ENOENT {
+		t.Errorf("readlink of a missing name = %v", err)
+	}
+	if _, err := l.lstat("/nowhere"); err != syscall.ENOENT {
+		t.Errorf("lstat of a missing name = %v", err)
+	}
+}

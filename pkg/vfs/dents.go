@@ -5,7 +5,6 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/values-conflict/simulacra/pkg/vfs/upper"
 	"golang.org/x/sys/unix"
 )
 
@@ -96,7 +95,7 @@ func (v *VirtualFS) readDirLayers(r *Resolved) ([]DirEntry, error) {
 	}
 	for i := 0; i < limit; i++ {
 		l := m.Layers[i]
-		entries, err := l.Backend.ReadDir(r.Rel)
+		entries, err := l.readDir(r.Rel)
 		if err != nil {
 			if i == ownerLayer {
 				return nil, errnoOf(err)
@@ -118,7 +117,7 @@ func (v *VirtualFS) readDirLayers(r *Resolved) ([]DirEntry, error) {
 			}
 			if info.Mode()&fs.ModeSymlink != 0 {
 				de.Mode = unix.S_IFLNK | 0o777
-				de.SymlinkTarget = symlinkTargetFor(l.Backend, r.Rel, name)
+				de.SymlinkTarget = symlinkTargetFor(l, r.Rel, name)
 			}
 			add(name, de)
 		}
@@ -147,7 +146,7 @@ func (v *VirtualFS) readDirLayers(r *Resolved) ([]DirEntry, error) {
 // nameExistsInAnyLayer reports whether name exists in any layer of m at directory rel (mount-point injection dedup).
 func (v *VirtualFS) nameExistsInAnyLayer(m *Mount, rel, name string) bool {
 	for _, l := range m.Layers {
-		if _, err := l.Backend.Lstat(joinRel(rel, name)); err == nil {
+		if _, err := l.lstat(joinRel(rel, name)); err == nil {
 			return true
 		}
 	}
@@ -170,8 +169,8 @@ func (v *VirtualFS) isWhiteout(m *Mount, dirRel, name string, limit int) bool {
 }
 
 // symlinkTargetFor fetches the symlink target for dirRel/name ("" on failure).
-func symlinkTargetFor(b *upper.DirBackend, dirRel, name string) string {
-	t, err := b.Readlink(joinRel(dirRel, name))
+func symlinkTargetFor(l Layer, dirRel, name string) string {
+	t, err := l.readlink(joinRel(dirRel, name))
 	if err != nil {
 		return ""
 	}

@@ -127,7 +127,7 @@ func TestDirectories(t *testing.T) {
 	}
 	entries, err := b.ReadDir("/d")
 	ok(t, err)
-	if len(entries) != 2 || entries[0].Name != "a" || entries[1].Name != "z" || entries[0].Mode != unix.S_IFDIR || entries[0].Ino == 0 {
+	if len(entries) != 2 || entries[0].Name != "a" || entries[1].Name != "z" || entries[0].Info.Mode != unix.S_IFDIR|0o700 || entries[0].Info.Ino == 0 {
 		t.Errorf("ReadDir = %+v, want a and z, in order, as directories", entries)
 	}
 	_, err = b.ReadDir("/f")

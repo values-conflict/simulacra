@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/values-conflict/simulacra/pkg/vfs/inode"
+	"github.com/values-conflict/simulacra/pkg/vfs/mem"
 	"github.com/values-conflict/simulacra/pkg/vfs/upper"
 )
 
@@ -30,8 +31,9 @@ const SyntheticInoBase uint64 = 0xF000_0000_0000_0000
 
 // Layer is one directory layer of a mount's read stack, in priority order (index 0 = topmost).  Writable marks the topmost writable overlay (the layer guest writes land in, phase 4); at most one layer per mount is writable, and it is always index 0 when present.
 type Layer struct {
-	Backend  *upper.DirBackend
-	Residual *inode.Residual // nil = residual disabled for this layer (residual=off)
+	Backend  *upper.DirBackend // the layer's host directory; nil for an in-memory layer
+	Mem      *mem.Backend      // the layer's in-memory tree (phase 3); nil for a host directory
+	Residual *inode.Residual   // nil = residual disabled for this layer (residual=off)
 	Writable bool
 }
 
@@ -73,7 +75,7 @@ func (m *Mount) WritableIndex() int {
 
 // DirNeedsMerge reports whether a resolved directory needs a supervisor-served getdents64 view, because the host's own listing of it would differ from the guest's: synthetic mounts; directories present in more than one layer, holding whiteouts, or holding a mount point; and layer roots with a Residual file to hide.
 func (v *VirtualFS) DirNeedsMerge(r *Resolved) bool {
-	if r.Synthetic {
+	if r.Synthetic || r.Mem != nil { // a directory of an in-memory layer has no host directory to list
 		return true
 	}
 	for _, m := range v.Mounts() {
@@ -83,10 +85,10 @@ func (v *VirtualFS) DirNeedsMerge(r *Resolved) bool {
 	}
 	dirs := 0
 	for _, l := range r.Mount.Layers {
-		if info, err := l.Backend.Lstat(r.Rel); err == nil && info.IsDir() && !whitedOut(l, r.Rel) {
+		if info, err := l.lstat(r.Rel); err == nil && info.IsDir() && !whitedOut(l, r.Rel) {
 			dirs++
 		}
-		if _, err := l.Backend.Lstat("/" + ReservedFileName); r.Rel == "/" && err == nil {
+		if _, err := l.lstat("/" + ReservedFileName); r.Rel == "/" && err == nil {
 			return true
 		}
 		if l.Residual == nil {
@@ -265,7 +267,7 @@ func (v *VirtualFS) Close() error {
 	var first error
 	for _, m := range v.mounts {
 		for _, l := range m.Layers {
-			if err := l.Backend.Close(); err != nil && first == nil { // coverage exception: closing an os.Root never fails today
+			if err := l.close(); err != nil && first == nil { // coverage exception: closing an os.Root never fails today
 				first = err
 			}
 		}

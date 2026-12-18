@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/values-conflict/simulacra/pkg/vfs/inode"
+	"github.com/values-conflict/simulacra/pkg/vfs/mem"
 	"github.com/values-conflict/simulacra/pkg/vfs/upper"
 	"golang.org/x/sys/unix"
 )
@@ -43,9 +44,10 @@ type Resolved struct {
 	Entry     DevEntry
 	HostPath  string
 
-	Layer   int // index into Mount.Layers (top=0); -1 for synthetic
-	Backend *upper.DirBackend
-	Rel     string // backend-relative path ("/" = the layer root)
+	Layer   int               // index into Mount.Layers (top=0); -1 for synthetic
+	Backend *upper.DirBackend // the owning layer's host directory; nil when it is an in-memory tree
+	Mem     *mem.Backend      // the owning layer's in-memory tree, whose entry this is at Rel; nil when it is a host directory
+	Rel     string            // backend-relative path ("/" = the layer root)
 	Info    fs.FileInfo
 
 	// Metadata (Residual-overlaid; authoritative for the guest):
@@ -327,7 +329,10 @@ func (v *VirtualFS) resolveLayers(m *Mount, rel, p string, opts ResolveOpts) (*R
 			if !isFinal {
 				rem = "/" + strings.Join(parts[i+1:], "/")
 			}
-			host := joinHostPath(m.Layers[hit.Layer].Backend.Dir(), curRel)
+			host := ""
+			if dir := m.Layers[hit.Layer].hostDir(); dir != "" {
+				host = joinHostPath(dir, curRel)
+			}
 			own := opts.Self.link(host)
 			followed := !isFinal || opts.Follow
 			if followed && (own != "" || procMagicLink.MatchString(host)) {
@@ -436,7 +441,7 @@ func (v *VirtualFS) lookupComponent(m *Mount, rel string) (*layerHit, error) {
 				// opaque whiteout: the directory itself stays visible (served from whichever layer has it); only its lower-layer CONTENTS are suppressed (see readDirLayers)
 			}
 		}
-		info, err := l.Backend.Lstat(rel)
+		info, err := l.lstat(rel)
 		if err == nil {
 			hit := &layerHit{Layer: i, Info: info}
 			st, ok := info.Sys().(*syscall.Stat_t)
@@ -502,10 +507,12 @@ func (v *VirtualFS) finalize(hit *layerHit, m *Mount, rel, p string, opts Resolv
 		return nil, syscall.ENOENT
 	}
 
+	layer := m.Layers[hit.Layer]
 	r := &Resolved{
 		Mount: m, VPath: p,
 		Layer:   hit.Layer,
-		Backend: m.Layers[hit.Layer].Backend,
+		Backend: layer.Backend,
+		Mem:     layer.Mem,
 		Rel:     rel,
 		Info:    hit.Info,
 		Mode:    hit.Mode, UID: hit.UID, GID: hit.GID,
@@ -516,14 +523,14 @@ func (v *VirtualFS) finalize(hit *layerHit, m *Mount, rel, p string, opts Resolv
 
 	if hit.Info.Mode()&fs.ModeSymlink != 0 {
 		r.IsSymlink = true
-		tgt, err := r.Backend.Readlink(rel)
+		tgt, err := layer.readlink(rel)
 		if err != nil { // coverage exception: only an entry replaced since its lstat gets here
 			return nil, errnoOf(err)
 		}
 		r.SymlinkTarget = tgt
 	}
 
-	r.HostPath = joinHostPath(m.Layers[hit.Layer].Backend.Dir(), rel)
+	r.HostPath = layer.hostPath(rel, hit.Info.IsDir())
 	return r, nil
 }
 

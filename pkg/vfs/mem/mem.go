@@ -65,11 +65,10 @@ type Info struct {
 // IsDir reports whether the node is a directory.
 func (i Info) IsDir() bool { return i.Mode&unix.S_IFMT == unix.S_IFDIR }
 
-// Entry is one name of a directory.
+// Entry is one name of a directory, with what its node says of itself.
 type Entry struct {
 	Name string
-	Ino  uint64
-	Mode uint32 // the type bits of the node's mode, S_IFMT, and no more
+	Info Info
 }
 
 // node is an inode.  Everything in it is guarded by the backend's lock.
@@ -309,7 +308,7 @@ func (b *Backend) ReadDir(p string) ([]Entry, error) {
 	b.touchAtime(n)
 	out := make([]Entry, 0, len(n.children))
 	for name, c := range n.children {
-		out = append(out, Entry{Name: name, Ino: c.ino, Mode: c.mode & unix.S_IFMT})
+		out = append(out, Entry{Name: name, Info: b.info(c)})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil

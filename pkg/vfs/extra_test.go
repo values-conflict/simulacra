@@ -230,13 +230,13 @@ func TestSymlinkTargetFor(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if tgt := symlinkTargetFor(b, "/", "l"); tgt != "file1" {
+	if tgt := symlinkTargetFor(Layer{Backend: b}, "/", "l"); tgt != "file1" {
 		t.Errorf("symlink target = %q, want file1", tgt)
 	}
-	if tgt := symlinkTargetFor(b, "/", "file1"); tgt != "" {
+	if tgt := symlinkTargetFor(Layer{Backend: b}, "/", "file1"); tgt != "" {
 		t.Errorf("regular file target = %q, want empty", tgt)
 	}
-	if tgt := symlinkTargetFor(b, "/", "nope"); tgt != "" {
+	if tgt := symlinkTargetFor(Layer{Backend: b}, "/", "nope"); tgt != "" {
 		t.Errorf("missing name target = %q, want empty", tgt)
 	}
 }
