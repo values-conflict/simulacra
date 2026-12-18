@@ -1,0 +1,931 @@
+// Package mem is the in-memory filesystem backend (MemBackend): a tree of directories, regular files, symbolic links and special files whose metadata lives in the inode table and whose file data lives in anonymous kernel-backed files (a MemFile; on Linux a memfd), never in Go byte slices, so that mmap and ftruncate work on it, and so that a descriptor can one day be handed to a guest (the I/O bypass).  It is what `type=tmpfs` and `--in-memory` mount where the host has no tmpfs to give (tier 3), and so the one that is always there.
+//
+// The backend takes the paths of its own tree, absolute and cleaned, with no symbolic link to follow in them: following one is the virtual filesystem's, which walks a path a component at a time and asks the backend about each, as it does of a directory on the host.  It enforces no permission either, only the shape of the tree (the errors a POSIX filesystem gives for a name that is missing, taken, not a directory, not empty, and the like); who may do what is the caller's, by the owner and mode it reads back.  What a creator's identity was is given with the creation and recorded.
+//
+// The size limit (`size=`) is exact, counted by the apparent size of every regular file: a write or truncation that would take the total over it fails ENOSPC, a write that fits in part is a short one.
+package mem
+
+import (
+	"errors"
+	"io"
+	"path"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	nameMax      = 255     // the longest name of an entry (NAME_MAX)
+	pathMax      = 4096    // the longest symbolic link target (PATH_MAX)
+	xattrNameMax = 255     // the longest extended attribute name
+	xattrSizeMax = 1 << 16 // the largest extended attribute value
+	direntSize   = 20      // what each entry adds to the size of its directory, as tmpfs reports it (BOGO_DIRENT_SIZE)
+	pageSize     = 4096    // the unit a file's space is counted in for its block count
+)
+
+// File is an anonymous kernel-backed file: the MemFile of the design.  Its pages are the kernel's, so it can be mapped, truncated, and given to another process.
+type File interface {
+	io.ReaderAt
+	io.WriterAt
+	// Fd is the host descriptor, for mmap and for handing the file to a guest.
+	Fd() uintptr
+	Truncate(size int64) error
+	Close() error
+}
+
+// Options are how a backend is made.
+type Options struct {
+	// Limit is the most bytes the regular files may hold together (`size=`); zero is no limit.
+	Limit int64
+	// Mode, UID and GID are the root directory's: permissions only, with the sticky bit as a tmpfs has it, `01777` where zero.
+	Mode     uint32
+	UID, GID uint32
+	// NewFile makes the anonymous file behind a regular file; the platform's own where nil.
+	NewFile func() (File, error)
+	// Now is the clock the times are taken from; time.Now where nil.
+	Now func() time.Time
+}
+
+// Info is what a node says of itself: a struct stat, less the device.
+type Info struct {
+	Ino                 uint64
+	Mode                uint32 // the whole st_mode, the type in S_IFMT
+	Nlink               uint32
+	UID, GID            uint32
+	Rdev                uint64 // the device number of a character or block special file, as the creator gave it
+	Size                int64
+	Blocks              int64 // 512-byte units, as st_blocks
+	Atime, Mtime, Ctime time.Time
+}
+
+// IsDir reports whether the node is a directory.
+func (i Info) IsDir() bool { return i.Mode&unix.S_IFMT == unix.S_IFDIR }
+
+// Entry is one name of a directory.
+type Entry struct {
+	Name string
+	Ino  uint64
+	Mode uint32 // the type bits of the node's mode, S_IFMT, and no more
+}
+
+// node is an inode.  Everything in it is guarded by the backend's lock.
+type node struct {
+	ino      uint64
+	mode     uint32
+	nlink    uint32
+	uid, gid uint32
+	rdev     uint64
+	atime    time.Time
+	mtime    time.Time
+	ctime    time.Time
+
+	children map[string]*node // a directory's entries
+	parent   *node            // a directory's parent, itself for the root
+	target   string           // a symbolic link's target
+	size     int64            // a regular file's size
+	file     File             // a regular file's data, made when first wanted
+	opens    int              // handles open on it, so that an unlinked file lives on while one is
+	xattrs   map[string][]byte
+}
+
+func (n *node) isDir() bool  { return n.mode&unix.S_IFMT == unix.S_IFDIR }
+func (n *node) isReg() bool  { return n.mode&unix.S_IFMT == unix.S_IFREG }
+func (n *node) isLink() bool { return n.mode&unix.S_IFMT == unix.S_IFLNK }
+
+// Backend is one in-memory filesystem.
+type Backend struct {
+	mu      sync.Mutex
+	root    *node
+	nextIno uint64
+	used    int64
+	limit   int64
+	newFile func() (File, error)
+	now     func() time.Time
+	closed  bool
+}
+
+// New makes an empty filesystem, whose root directory is as opts say.
+func New(opts Options) (*Backend, error) {
+	if opts.Limit < 0 {
+		return nil, syscall.EINVAL
+	}
+	b := &Backend{limit: opts.Limit, newFile: opts.NewFile, now: opts.Now}
+	if b.newFile == nil {
+		b.newFile = newMemFile
+	}
+	if b.now == nil {
+		b.now = time.Now
+	}
+	mode := opts.Mode
+	if mode == 0 {
+		mode = 0o1777
+	}
+	b.root = b.newNode(unix.S_IFDIR|mode&0o7777, opts.UID, opts.GID)
+	b.root.parent = b.root
+	b.root.nlink = 2
+	return b, nil
+}
+
+func (b *Backend) newNode(mode, uid, gid uint32) *node {
+	b.nextIno++
+	t := b.now()
+	n := &node{ino: b.nextIno, mode: mode, nlink: 1, uid: uid, gid: gid, atime: t, mtime: t, ctime: t}
+	if n.isDir() {
+		n.children = map[string]*node{}
+	}
+	return n
+}
+
+// Close frees every file; the handles answer EBADF after it.
+func (b *Backend) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil
+	}
+	b.closed = true
+	var first error
+	var walk func(n *node)
+	walk = func(n *node) {
+		if n.file != nil {
+			if err := n.file.Close(); err != nil && first == nil {
+				first = err
+			}
+			n.file = nil
+		}
+		for _, c := range n.children {
+			walk(c)
+		}
+	}
+	walk(b.root)
+	b.used = 0
+	return first
+}
+
+// split cleans p into the names it is made of; p must be absolute.
+func split(p string) ([]string, error) {
+	if !strings.HasPrefix(p, "/") {
+		return nil, syscall.EINVAL
+	}
+	p = path.Clean(p)
+	if p == "/" {
+		return nil, nil
+	}
+	names := strings.Split(p[1:], "/")
+	for _, name := range names {
+		if len(name) > nameMax {
+			return nil, syscall.ENAMETOOLONG
+		}
+	}
+	return names, nil
+}
+
+// lookup finds the node at p.  A name below something that is not a directory is ENOTDIR, which includes a symbolic link: following one is the caller's.
+func (b *Backend) lookup(p string) (*node, error) {
+	names, err := split(p)
+	if err != nil {
+		return nil, err
+	}
+	n := b.root
+	for _, name := range names {
+		if !n.isDir() {
+			return nil, syscall.ENOTDIR
+		}
+		c, ok := n.children[name]
+		if !ok {
+			return nil, syscall.ENOENT
+		}
+		n = c
+	}
+	return n, nil
+}
+
+// lookupParent finds the directory that holds the name p would have, and the name; the root has none (EEXIST: it is there already, which is what most callers would say of it).
+func (b *Backend) lookupParent(p string) (*node, string, error) {
+	names, err := split(p)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(names) == 0 {
+		return nil, "", syscall.EEXIST
+	}
+	dir, err := b.lookup(path.Dir(path.Clean(p)))
+	if err != nil {
+		return nil, "", err
+	}
+	if !dir.isDir() {
+		return nil, "", syscall.ENOTDIR
+	}
+	return dir, names[len(names)-1], nil
+}
+
+// touch records a change to n's data (mtime and ctime), or to its attributes (ctime alone).
+func (b *Backend) touch(n *node, data bool) {
+	t := b.now()
+	n.ctime = t
+	if data {
+		n.mtime = t
+	}
+}
+
+// addEntry puts child in dir under name, as a new link to it.
+func (b *Backend) addEntry(dir *node, name string, child *node) {
+	dir.children[name] = child
+	if child.isDir() {
+		child.parent = dir
+		dir.nlink++
+	}
+	b.touch(dir, true)
+}
+
+// removeEntry takes name out of dir, and frees the node it led to if that was its last link and nothing holds it open.
+func (b *Backend) removeEntry(dir *node, name string) {
+	child := dir.children[name]
+	delete(dir.children, name)
+	if child.isDir() {
+		dir.nlink--
+		child.nlink = 0
+	} else {
+		child.nlink--
+		b.touch(child, false)
+	}
+	b.touch(dir, true)
+	b.release(child)
+}
+
+// release frees what a node holds if nothing can reach it any longer.
+func (b *Backend) release(n *node) {
+	if n.nlink > 0 || n.opens > 0 {
+		return
+	}
+	if n.file != nil {
+		n.file.Close() //nolint:errcheck // nothing to do about it
+		n.file = nil
+	}
+	b.used -= n.size
+	n.size = 0
+}
+
+func (b *Backend) info(n *node) Info {
+	i := Info{Ino: n.ino, Mode: n.mode, Nlink: n.nlink, UID: n.uid, GID: n.gid, Rdev: n.rdev, Atime: n.atime, Mtime: n.mtime, Ctime: n.ctime}
+	switch {
+	case n.isDir():
+		i.Size = int64(direntSize * (len(n.children) + 2))
+	case n.isLink():
+		i.Size = int64(len(n.target))
+	default:
+		i.Size = n.size
+		i.Blocks = (n.size + pageSize - 1) / pageSize * (pageSize / 512)
+	}
+	return i
+}
+
+// Lstat is what the node at p says of itself; a symbolic link is not followed.
+func (b *Backend) Lstat(p string) (Info, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n, err := b.lookup(p)
+	if err != nil {
+		return Info{}, err
+	}
+	return b.info(n), nil
+}
+
+// ReadDir lists the directory at p, in name order, without "." and "..".
+func (b *Backend) ReadDir(p string) ([]Entry, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n, err := b.lookup(p)
+	if err != nil {
+		return nil, err
+	}
+	if !n.isDir() {
+		return nil, syscall.ENOTDIR
+	}
+	b.touchAtime(n)
+	out := make([]Entry, 0, len(n.children))
+	for name, c := range n.children {
+		out = append(out, Entry{Name: name, Ino: c.ino, Mode: c.mode & unix.S_IFMT})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+func (b *Backend) touchAtime(n *node) { n.atime = b.now() }
+
+// Readlink is the target of the symbolic link at p.
+func (b *Backend) Readlink(p string) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n, err := b.lookup(p)
+	if err != nil {
+		return "", err
+	}
+	if !n.isLink() {
+		return "", syscall.EINVAL
+	}
+	b.touchAtime(n)
+	return n.target, nil
+}
+
+// create makes the node new at p, which must not be there.
+func (b *Backend) create(p string, mode, uid, gid uint32) (*node, error) {
+	dir, name, err := b.lookupParent(p)
+	if err != nil {
+		return nil, err
+	}
+	if _, taken := dir.children[name]; taken {
+		return nil, syscall.EEXIST
+	}
+	n := b.newNode(mode, uid, gid)
+	b.addEntry(dir, name, n)
+	if n.isDir() {
+		n.nlink = 2
+	}
+	return n, nil
+}
+
+// Mkdir makes a directory at p, owned as given, with the permissions in perm.
+func (b *Backend) Mkdir(p string, perm, uid, gid uint32) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, err := b.create(p, unix.S_IFDIR|perm&0o7777, uid, gid)
+	return err
+}
+
+// Symlink makes a symbolic link at p to target.
+func (b *Backend) Symlink(target, p string, uid, gid uint32) error {
+	if target == "" {
+		return syscall.ENOENT
+	}
+	if len(target) >= pathMax {
+		return syscall.ENAMETOOLONG
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n, err := b.create(p, unix.S_IFLNK|0o777, uid, gid)
+	if err != nil {
+		return err
+	}
+	n.target = target
+	return nil
+}
+
+// Mknod makes a special file at p: a FIFO, a socket, or a device (which has no behavior here, only a name and a number).  A regular file is made by Create and a directory by Mkdir.
+func (b *Backend) Mknod(p string, mode uint32, rdev uint64, uid, gid uint32) error {
+	switch mode & unix.S_IFMT {
+	case unix.S_IFIFO, unix.S_IFSOCK, unix.S_IFCHR, unix.S_IFBLK:
+	default:
+		return syscall.EINVAL
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n, err := b.create(p, mode&(unix.S_IFMT|0o7777), uid, gid)
+	if err != nil {
+		return err
+	}
+	n.rdev = rdev
+	return nil
+}
+
+// Link makes newpath another name of the file at oldpath, which may be anything but a directory.
+func (b *Backend) Link(oldpath, newpath string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n, err := b.lookup(oldpath)
+	if err != nil {
+		return err
+	}
+	dir, name, err := b.lookupParent(newpath)
+	if err != nil {
+		return err
+	}
+	if _, taken := dir.children[name]; taken {
+		return syscall.EEXIST
+	}
+	if n.isDir() {
+		return syscall.EPERM
+	}
+	n.nlink++
+	b.addEntry(dir, name, n)
+	b.touch(n, false)
+	return nil
+}
+
+// Unlink removes the name at p of anything but a directory.
+func (b *Backend) Unlink(p string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	dir, name, err := b.lookupParent(p)
+	if err != nil {
+		if errors.Is(err, syscall.EEXIST) { // the root
+			return syscall.EISDIR
+		}
+		return err
+	}
+	child, ok := dir.children[name]
+	if !ok {
+		return syscall.ENOENT
+	}
+	if child.isDir() {
+		return syscall.EISDIR
+	}
+	b.removeEntry(dir, name)
+	return nil
+}
+
+// Rmdir removes the empty directory at p.
+func (b *Backend) Rmdir(p string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	dir, name, err := b.lookupParent(p)
+	if err != nil {
+		if errors.Is(err, syscall.EEXIST) { // the root
+			return syscall.EBUSY
+		}
+		return err
+	}
+	child, ok := dir.children[name]
+	if !ok {
+		return syscall.ENOENT
+	}
+	if !child.isDir() {
+		return syscall.ENOTDIR
+	}
+	if len(child.children) > 0 {
+		return syscall.ENOTEMPTY
+	}
+	b.removeEntry(dir, name)
+	return nil
+}
+
+// Rename flags, as renameat2 has them.
+const (
+	RenameNoReplace = 1 << 0
+	RenameExchange  = 1 << 1
+)
+
+// Rename moves the node at oldpath to newpath, replacing what is there as rename(2) does; flags are RenameNoReplace and RenameExchange (alone).
+func (b *Backend) Rename(oldpath, newpath string, flags uint32) error {
+	if flags&^(RenameNoReplace|RenameExchange) != 0 || flags == RenameNoReplace|RenameExchange {
+		return syscall.EINVAL
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	oldDir, oldName, err := b.lookupParent(oldpath)
+	if err != nil {
+		if errors.Is(err, syscall.EEXIST) {
+			return syscall.EBUSY
+		}
+		return err
+	}
+	moved, ok := oldDir.children[oldName]
+	if !ok {
+		return syscall.ENOENT
+	}
+	newDir, newName, err := b.lookupParent(newpath)
+	if err != nil {
+		if errors.Is(err, syscall.EEXIST) {
+			return syscall.EBUSY
+		}
+		return err
+	}
+	// a directory cannot be moved into itself
+	if moved.isDir() {
+		for d := newDir; ; d = d.parent {
+			if d == moved {
+				return syscall.EINVAL
+			}
+			if d == b.root {
+				break
+			}
+		}
+	}
+	target, exists := newDir.children[newName]
+	switch {
+	case flags&RenameExchange != 0:
+		if !exists {
+			return syscall.ENOENT
+		}
+		if target == moved {
+			return nil
+		}
+		if target.isDir() {
+			for d := oldDir; ; d = d.parent {
+				if d == target {
+					return syscall.EINVAL
+				}
+				if d == b.root {
+					break
+				}
+			}
+		}
+		oldDir.children[oldName], newDir.children[newName] = target, moved
+		b.reparent(oldDir, newDir, moved, target)
+		b.touch(moved, false)
+		b.touch(target, false)
+		b.touch(oldDir, true)
+		b.touch(newDir, true)
+		return nil
+	case exists && flags&RenameNoReplace != 0:
+		return syscall.EEXIST
+	case exists && target == moved: // the same file under two names, or the same name
+		return nil
+	case exists && moved.isDir() && !target.isDir():
+		return syscall.ENOTDIR
+	case exists && !moved.isDir() && target.isDir():
+		return syscall.EISDIR
+	case exists && target.isDir() && len(target.children) > 0:
+		return syscall.ENOTEMPTY
+	}
+	if exists {
+		b.removeEntry(newDir, newName)
+	}
+	delete(oldDir.children, oldName)
+	newDir.children[newName] = moved
+	b.reparent(oldDir, newDir, moved, nil)
+	b.touch(moved, false)
+	b.touch(oldDir, true)
+	b.touch(newDir, true)
+	return nil
+}
+
+// reparent keeps the parent links and link counts of directories right after a rename moved a (and, for an exchange, b) between oldDir and newDir.
+func (b *Backend) reparent(oldDir, newDir, a, c *node) {
+	if oldDir == newDir {
+		return
+	}
+	if a.isDir() {
+		a.parent = newDir
+		oldDir.nlink--
+		newDir.nlink++
+	}
+	if c != nil && c.isDir() {
+		c.parent = oldDir
+		newDir.nlink--
+		oldDir.nlink++
+	}
+}
+
+// Chmod sets the permission bits (and the setuid, setgid and sticky bits) of the node at p.
+func (b *Backend) Chmod(p string, perm uint32) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n, err := b.lookup(p)
+	if err != nil {
+		return err
+	}
+	n.mode = n.mode&unix.S_IFMT | perm&0o7777
+	b.touch(n, false)
+	return nil
+}
+
+// Chown sets the owner and group of the node at p; ^uint32(0) leaves the one it is given for as it was.
+func (b *Backend) Chown(p string, uid, gid uint32) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n, err := b.lookup(p)
+	if err != nil {
+		return err
+	}
+	if uid != ^uint32(0) {
+		n.uid = uid
+	}
+	if gid != ^uint32(0) {
+		n.gid = gid
+	}
+	b.touch(n, false)
+	return nil
+}
+
+// Utimens sets the access and modification times of the node at p; a nil time is left as it was.
+func (b *Backend) Utimens(p string, atime, mtime *time.Time) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n, err := b.lookup(p)
+	if err != nil {
+		return err
+	}
+	if atime != nil {
+		n.atime = *atime
+	}
+	if mtime != nil {
+		n.mtime = *mtime
+	}
+	b.touch(n, false)
+	return nil
+}
+
+// Setxattr flags, as setxattr(2) has them.
+const (
+	XattrCreate  = 1
+	XattrReplace = 2
+)
+
+// Setxattr sets the extended attribute name of the node at p.
+func (b *Backend) Setxattr(p, name string, value []byte, flags int) error {
+	if name == "" || len(name) > xattrNameMax {
+		return syscall.ERANGE
+	}
+	if len(value) > xattrSizeMax {
+		return syscall.E2BIG
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n, err := b.lookup(p)
+	if err != nil {
+		return err
+	}
+	_, had := n.xattrs[name]
+	switch {
+	case flags&XattrCreate != 0 && had:
+		return syscall.EEXIST
+	case flags&XattrReplace != 0 && !had:
+		return syscall.ENODATA
+	}
+	if n.xattrs == nil {
+		n.xattrs = map[string][]byte{}
+	}
+	n.xattrs[name] = append([]byte(nil), value...)
+	b.touch(n, false)
+	return nil
+}
+
+// Getxattr is the value of the extended attribute name of the node at p.
+func (b *Backend) Getxattr(p, name string) ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n, err := b.lookup(p)
+	if err != nil {
+		return nil, err
+	}
+	v, ok := n.xattrs[name]
+	if !ok {
+		return nil, syscall.ENODATA
+	}
+	return append([]byte(nil), v...), nil
+}
+
+// Listxattr is the names of the extended attributes of the node at p, in order.
+func (b *Backend) Listxattr(p string) ([]string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n, err := b.lookup(p)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(n.xattrs))
+	for name := range n.xattrs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// Removexattr removes the extended attribute name from the node at p.
+func (b *Backend) Removexattr(p, name string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n, err := b.lookup(p)
+	if err != nil {
+		return err
+	}
+	if _, ok := n.xattrs[name]; !ok {
+		return syscall.ENODATA
+	}
+	delete(n.xattrs, name)
+	b.touch(n, false)
+	return nil
+}
+
+// Usage is the bytes the regular files hold, and the limit they may (zero for none).
+func (b *Backend) Usage() (used, limit int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.used, b.limit
+}
+
+// Handle is an open regular file.  It keeps the file alive after the last name of it is gone, as a descriptor does.
+type Handle struct {
+	b *Backend
+	n *node
+}
+
+// Create makes the regular file at p, owned as given, with the permissions in perm, and opens it.  If it is there, excl makes that EEXIST, and otherwise it is opened as it is (created reports which); a directory is EISDIR, and anything that is not a regular file is not served here (ENXIO, for what a FIFO, socket, or device would want of its owner).
+func (b *Backend) Create(p string, perm, uid, gid uint32, excl bool) (h *Handle, created bool, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	dir, name, err := b.lookupParent(p)
+	if err != nil {
+		if errors.Is(err, syscall.EEXIST) {
+			return nil, false, syscall.EISDIR
+		}
+		return nil, false, err
+	}
+	if n, ok := dir.children[name]; ok {
+		if excl {
+			return nil, false, syscall.EEXIST
+		}
+		h, err := b.open(n)
+		return h, false, err
+	}
+	n := b.newNode(unix.S_IFREG|perm&0o7777, uid, gid)
+	b.addEntry(dir, name, n)
+	h, err = b.open(n)
+	return h, true, err
+}
+
+// Open opens the regular file at p.
+func (b *Backend) Open(p string) (*Handle, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n, err := b.lookup(p)
+	if err != nil {
+		return nil, err
+	}
+	return b.open(n)
+}
+
+func (b *Backend) open(n *node) (*Handle, error) {
+	switch {
+	case n.isDir():
+		return nil, syscall.EISDIR
+	case !n.isReg():
+		return nil, syscall.ENXIO
+	}
+	n.opens++
+	return &Handle{b: b, n: n}, nil
+}
+
+// Truncate sets the size of the regular file at p.
+func (b *Backend) Truncate(p string, size int64) error {
+	h, err := b.Open(p)
+	if err != nil {
+		return err
+	}
+	defer h.Close() //nolint:errcheck // cannot fail
+	return h.Truncate(size)
+}
+
+// Close lets go of the file.  The data of one with no name left goes with its last handle.
+func (h *Handle) Close() error {
+	h.b.mu.Lock()
+	defer h.b.mu.Unlock()
+	if h.n == nil {
+		return syscall.EBADF
+	}
+	h.n.opens--
+	h.b.release(h.n)
+	h.n = nil
+	return nil
+}
+
+// Info is what the file says of itself.
+func (h *Handle) Info() (Info, error) {
+	h.b.mu.Lock()
+	defer h.b.mu.Unlock()
+	if err := h.live(); err != nil {
+		return Info{}, err
+	}
+	return h.b.info(h.n), nil
+}
+
+// live is why the handle cannot be used, if it cannot: it was closed, or the filesystem was.
+func (h *Handle) live() error {
+	if h.n == nil || h.b.closed {
+		return syscall.EBADF
+	}
+	return nil
+}
+
+// ensureFile makes the anonymous file behind a regular file, which it does not have until it holds something.
+func (b *Backend) ensureFile(n *node) error {
+	if n.file != nil {
+		return nil
+	}
+	f, err := b.newFile()
+	if err != nil {
+		return err
+	}
+	n.file = f
+	return nil
+}
+
+// ReadAt reads from the file at off, as pread(2): fewer than len(p) bytes at the end of it, none past it (io.EOF).
+func (h *Handle) ReadAt(p []byte, off int64) (int, error) {
+	h.b.mu.Lock()
+	defer h.b.mu.Unlock()
+	if err := h.live(); err != nil {
+		return 0, err
+	}
+	if off < 0 {
+		return 0, syscall.EINVAL
+	}
+	n := h.n
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if off >= n.size {
+		return 0, io.EOF
+	}
+	want := p
+	if int64(len(want)) > n.size-off {
+		want = want[:n.size-off]
+	}
+	got, err := n.file.ReadAt(want, off) // a file of any size has its anonymous file, made when it was first written or truncated up
+	h.b.touchAtime(n)
+	if err == nil && got < len(p) {
+		err = io.EOF
+	}
+	return got, err
+}
+
+// WriteAt writes to the file at off, as pwrite(2), growing it if it must.  What does not fit under the limit is not written: a write that fits in part is a short one, with ENOSPC, and one that fits not at all writes nothing.
+func (h *Handle) WriteAt(p []byte, off int64) (int, error) {
+	h.b.mu.Lock()
+	defer h.b.mu.Unlock()
+	if err := h.live(); err != nil {
+		return 0, err
+	}
+	if off < 0 {
+		return 0, syscall.EINVAL
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	n := h.n
+	var short error
+	if h.b.limit > 0 && off+int64(len(p)) > n.size {
+		// the file may end no later than where its growth has room for, and what is written is what lands before that
+		if maxEnd := n.size + h.b.limit - h.b.used; off+int64(len(p)) > maxEnd {
+			if maxEnd <= off {
+				return 0, syscall.ENOSPC
+			}
+			p, short = p[:maxEnd-off], syscall.ENOSPC
+		}
+	}
+	if err := h.b.ensureFile(n); err != nil {
+		return 0, err
+	}
+	written, err := n.file.WriteAt(p, off)
+	if end := off + int64(written); end > n.size {
+		h.b.used += end - n.size
+		n.size = end
+	}
+	if written > 0 {
+		h.b.touch(n, true)
+	}
+	if err == nil {
+		err = short
+	}
+	return written, err
+}
+
+// Truncate sets the size of the file, which fails ENOSPC if growing it would take the total over the limit.
+func (h *Handle) Truncate(size int64) error {
+	h.b.mu.Lock()
+	defer h.b.mu.Unlock()
+	if err := h.live(); err != nil {
+		return err
+	}
+	if size < 0 {
+		return syscall.EINVAL
+	}
+	n := h.n
+	if size == n.size {
+		h.b.touch(n, true)
+		return nil
+	}
+	if grow := size - n.size; grow > 0 && h.b.limit > 0 && h.b.used+grow > h.b.limit {
+		return syscall.ENOSPC
+	}
+	if n.file != nil || size > 0 {
+		if err := h.b.ensureFile(n); err != nil {
+			return err
+		}
+		if err := n.file.Truncate(size); err != nil {
+			return err
+		}
+	}
+	h.b.used += size - n.size
+	n.size = size
+	h.b.touch(n, true)
+	return nil
+}
+
+// Fd is the host descriptor of the file's anonymous file, for mmap and for handing to a guest; the file is made if it has none yet.  It is the backend's to close, never the caller's.
+func (h *Handle) Fd() (uintptr, error) {
+	h.b.mu.Lock()
+	defer h.b.mu.Unlock()
+	if err := h.live(); err != nil {
+		return 0, err
+	}
+	if err := h.b.ensureFile(h.n); err != nil {
+		return 0, err
+	}
+	return h.n.file.Fd(), nil
+}
