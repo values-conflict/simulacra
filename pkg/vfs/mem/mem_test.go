@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -1177,5 +1178,107 @@ func TestMaxInodes(t *testing.T) {
 	ok(t, b.Rename("/d/f", "/d/g", 0))
 	if n := b.Inodes(); n != 3 {
 		t.Errorf("Inodes = %d after a rename, want 3", n)
+	}
+}
+
+// a FIFO or a socket may have a real one of the host's behind it, which is told of when the node is gone: by its last name, or when the tree is closed
+func TestBacking(t *testing.T) {
+	var removed []string
+	b := newBackend(t, Options{RemoveBacking: func(host string) { removed = append(removed, host) }})
+	ok(t, b.Mknod("/f", unix.S_IFIFO|0o600, 0, 0, 0))
+	ok(t, b.Mknod("/s", unix.S_IFSOCK|0o600, 0, 0, 0))
+	ok(t, b.Mknod("/c", unix.S_IFCHR|0o600, 0, 0, 0))
+	mustFile(t, b, "/r", 0o644, 0, 0)
+	ok(t, b.SetBacking("/f", "/real/f"))
+	ok(t, b.SetBacking("/s", "/real/s"))
+	if err := b.SetBacking("/c", "/real/c"); err != syscall.EINVAL {
+		t.Errorf("SetBacking of a device = %v, want EINVAL", err)
+	}
+	if err := b.SetBacking("/r", "/real/r"); err != syscall.EINVAL {
+		t.Errorf("SetBacking of a regular file = %v, want EINVAL", err)
+	}
+	if err := b.SetBacking("/nowhere", "/real/n"); err != syscall.ENOENT {
+		t.Errorf("SetBacking of nothing = %v, want ENOENT", err)
+	}
+	if i, err := b.Lstat("/f"); err != nil || i.Backing != "/real/f" {
+		t.Errorf("Lstat of the FIFO: %+v, %v", i, err)
+	}
+	// a second name keeps it; the last takes it
+	ok(t, b.Link("/f", "/g"))
+	ok(t, b.Unlink("/f"))
+	if len(removed) != 0 {
+		t.Errorf("removed %v with a name left", removed)
+	}
+	ok(t, b.Unlink("/g"))
+	if len(removed) != 1 || removed[0] != "/real/f" {
+		t.Errorf("removed %v, want the FIFO's", removed)
+	}
+	// the tree that is closed takes what is left
+	ok(t, b.Close())
+	if len(removed) != 2 || removed[1] != "/real/s" {
+		t.Errorf("removed %v after Close, want the socket's too", removed)
+	}
+}
+
+// the limits of a tree can change, but not to less than it holds
+func TestSetLimits(t *testing.T) {
+	b := newBackend(t, Options{Limit: 100})
+	h := create(t, b, "/f")
+	defer h.Close()
+	write(t, h, 0, "0123456789")
+	if err := b.SetLimits(-1, 0); err != syscall.EINVAL {
+		t.Errorf("SetLimits(-1, 0) = %v, want EINVAL", err)
+	}
+	if err := b.SetLimits(0, -1); err != syscall.EINVAL {
+		t.Errorf("SetLimits(0, -1) = %v, want EINVAL", err)
+	}
+	if err := b.SetLimits(9, 0); err != syscall.EINVAL {
+		t.Errorf("SetLimits below the 10 bytes it holds = %v, want EINVAL", err)
+	}
+	if err := b.SetLimits(0, 1); err != syscall.EINVAL {
+		t.Errorf("SetLimits below the 2 files it holds = %v, want EINVAL", err)
+	}
+	ok(t, b.SetLimits(10, 2))
+	if !b.Limited() || b.Headroom() != 0 || b.MaxInodes() != 2 {
+		t.Errorf("Limited %t, Headroom %d, MaxInodes %d after SetLimits(10, 2)", b.Limited(), b.Headroom(), b.MaxInodes())
+	}
+	// a write through a descriptor is seen by it too
+	fd, _ := h.Fd()
+	if _, err := unix.Pwrite(int(fd), make([]byte, 5), 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetLimits(14, 2); err != syscall.EINVAL {
+		t.Errorf("SetLimits below what was written through a descriptor = %v, want EINVAL", err)
+	}
+	ok(t, b.SetLimits(0, 0))
+	if b.Limited() || b.MaxInodes() != 0 {
+		t.Error("SetLimits(0, 0) did not take the limits away")
+	}
+}
+
+// with no hook of its own, a tree removes the real file of a node that is gone, and a handle that is closed, or a name that has no place, is no way to give a file one
+func TestDefaultBackingAndLinkHandleErrors(t *testing.T) {
+	b := newBackend(t, Options{})
+	real := filepath.Join(t.TempDir(), "fifo")
+	if err := unix.Mkfifo(real, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ok(t, b.Mknod("/f", unix.S_IFIFO|0o600, 0, 0, 0))
+	ok(t, b.SetBacking("/f", real))
+	ok(t, b.Unlink("/f"))
+	if _, err := os.Stat(real); !os.IsNotExist(err) {
+		t.Errorf("the real FIFO is still there: %v", err)
+	}
+
+	h, err := b.CreateTemp(0o600, 0, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.LinkHandle(h, "/nowhere/x"); err != syscall.ENOENT {
+		t.Errorf("LinkHandle to a directory that is not there = %v, want ENOENT", err)
+	}
+	h.Close()
+	if err := b.LinkHandle(h, "/x"); err != syscall.EBADF {
+		t.Errorf("LinkHandle of a closed handle = %v, want EBADF", err)
 	}
 }

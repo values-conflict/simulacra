@@ -598,3 +598,82 @@ func TestRemovingTheHostsEntriesWithWhiteouts(t *testing.T) {
 		}
 	}
 }
+
+// a file that is held says what it is as a resolution would, whatever name it has
+func TestHeldResolved(t *testing.T) {
+	mb, err := mem.New(mem.Options{Dev: unix.Mkdev(0, 77)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mb.Close() //nolint:errcheck
+	h, err := mb.CreateTemp(0o640, 7, 8, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close() //nolint:errcheck
+	if _, err := h.WriteAt([]byte("hello"), 0); err != nil {
+		t.Fatal(err)
+	}
+	info, err := h.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := HeldResolved(info)
+	st, err := r.StatT()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Size != 5 || st.Uid != 7 || st.Gid != 8 || st.Mode != unix.S_IFREG|0o640 || st.Dev != unix.Mkdev(0, 77) || uint64(st.Nlink) != 0 {
+		t.Errorf("stat %+v", st)
+	}
+	if !r.HasAccessPerm(&Creds{EUID: 7, EGID: 8}, 0o444) || r.HasAccessPerm(&Creds{EUID: 9, EGID: 9}, 0o444) {
+		t.Error("the permissions are not the file's")
+	}
+	if x, err := r.Statx(); err != nil || x.Size != 5 || x.Dev_minor != 77 {
+		t.Errorf("statx %+v, %v", x, err)
+	}
+}
+
+// a tree's entry that has no real one behind it has no host path, whatever it is a name for, and one that is no tree's says none
+func TestHostPathOfAnEntryWithNoBacking(t *testing.T) {
+	mb, err := mem.New(mem.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mb.Close() //nolint:errcheck
+	l := Layer{Mem: mb}
+	if got := l.hostPath("/x", memInfo{info: mem.Info{Mode: unix.S_IFSOCK}}); got != "" {
+		t.Errorf("hostPath of a socket with no real one = %q", got)
+	}
+	if got := l.hostPath("/x", fakeInfo{}); got != "" {
+		t.Errorf("hostPath of what is not the tree's = %q", got)
+	}
+}
+
+type fakeInfo struct{ fs.FileInfo }
+
+func (fakeInfo) IsDir() bool { return false }
+
+// a remount puts a new mount where the old was, with its ID, and says so if the old is not there
+func TestReplaceMount(t *testing.T) {
+	v := New()
+	base := v.AddMount(&Mount{FSType: FSTypeBind, Target: "/"})
+	m := v.AddMount(&Mount{FSType: FSTypeTmpfs, Target: "/m", NoSUID: false})
+	next := &Mount{FSType: FSTypeTmpfs, Target: "/m", NoSUID: true}
+	if !v.ReplaceMount(m, next) {
+		t.Fatal("ReplaceMount of a mount that is there = false")
+	}
+	if next.ID != m.ID || next.ID == base.ID {
+		t.Errorf("ID %d, want the old one's %d", next.ID, m.ID)
+	}
+	got := v.Mounts()
+	if len(got) != 2 || got[0] != base || got[1] != next {
+		t.Errorf("table %v, want the base and the new mount", got)
+	}
+	if v.MountForPath("/m/x") != next {
+		t.Error("the resolver does not find the new mount")
+	}
+	if v.ReplaceMount(m, &Mount{}) {
+		t.Error("ReplaceMount of a mount that is gone = true")
+	}
+}
