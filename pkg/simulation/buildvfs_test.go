@@ -67,13 +67,13 @@ func TestInMemoryIsTheTopmostLayerOfTheRoot(t *testing.T) {
 }
 
 func TestReadOnlyTmpfs(t *testing.T) {
-	ro := Config{ReadOnly: true, Mounts: []MountSpec{TmpfsMount("/a"), TmpfsMount("/b").RW(), TmpfsMount("/c").RO()}}
+	ro := Config{ReadOnly: true, Mounts: []MountSpec{TmpfsMount("/a"), TmpfsMount("/b").RW(), TmpfsMount("/c").RO()}} // Config.ReadOnly is for the host's files
 	v, err := BuildVFS(ro)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer v.Close() //nolint:errcheck
-	for target, want := range map[string]bool{"/a": false, "/b": true, "/c": false} {
+	for target, want := range map[string]bool{"/a": true, "/b": true, "/c": false} {
 		if got := v.MountForPath(target).Layers[0].Writable; got != want {
 			t.Errorf("%s writable = %t, want %t", target, got, want)
 		}

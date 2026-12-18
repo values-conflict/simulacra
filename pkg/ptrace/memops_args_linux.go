@@ -258,7 +258,7 @@ func (s *supervisor) mutateMemByDescriptor(ctx *simulation.SyscallCtx, regs *ptr
 	case unix.SYS_FREMOVEXATTR:
 		nr = unix.SYS_REMOVEXATTR
 	case unix.SYS_FTRUNCATE:
-		return false
+		return s.limitTruncate(ctx, regs, e.MemTree, e.MemRel) // the kernel does it, if the file may be that long
 	}
 	op, state := s.memOpOf(ctx, regs, nr, e.VFSPath)
 	switch state {

@@ -178,8 +178,7 @@ type runFlags struct {
 	ulimits  []string
 	pid      string
 
-	root     []string
-	overlay  []string
+	mounts   []mountArg // --root, --overlay, --mount and --tmpfs, in the order the command line gave them
 	user     string
 	inMemory bool
 	readOnly bool
@@ -196,10 +195,14 @@ func (f *runFlags) register(flags *pflag.FlagSet) {
 	flags.BoolVar(&f.envClear, "env-clear", false, "start the guest from an empty environment instead of simulacra's")
 	flags.StringArrayVar(&f.ulimits, "ulimit", nil, "initial resource limit as name=soft[:hard], -1 for unlimited (repeatable)")
 	flags.StringVar(&f.pid, "pid", "", "PID namespace: host shows the guest real host PIDs (default: virtual)")
-	flags.StringArrayVar(&f.root, "root", nil,
+	flags.Var(mountFlag{&f.mounts, "--root", "DIR[:ro|:rw]"}, "root",
 		"rootfs base directory (supports :ro/:rw suffix).  Without --root the host / is the base layer")
-	flags.StringArrayVar(&f.overlay, "overlay", nil,
+	flags.Var(mountFlag{&f.mounts, "--overlay", "DIR[:ro|:rw]"}, "overlay",
 		"overlay directory layered above the base (repeatable, left-to-right; supports :ro/:rw suffix)")
+	flags.Var(mountFlag{&f.mounts, "--mount", "type=bind|tmpfs,..."}, "mount",
+		"mount, as type=bind,src=DIR,dst=PATH or type=tmpfs,dst=PATH[,size=N][,mode=OCTAL][,uid=N][,gid=N][,ro][,overlay][,nosuid][,noexec][,nodev] (repeatable, in the order of the layers)")
+	flags.Var(mountFlag{&f.mounts, "--tmpfs", "PATH[:OPTIONS]"}, "tmpfs",
+		"tmpfs at PATH, with the --mount options of type=tmpfs after a colon, comma-separated, as --tmpfs /tmp:size=64MiB,mode=1777 (repeatable)")
 	flags.StringVar(&f.user, "user", "", "virtual identity for the guest as UID:GID (default: 0:0, virtual root)")
 	flags.BoolVar(&f.inMemory, "in-memory", false, "make the guest's tree writable in memory: a tmpfs over every other layer of /, which what the guest makes goes to, and which nothing of leaves the process")
 	flags.BoolVar(&f.readOnly, "read-only", false, "mount the guest VFS read-only (the phase 2 default for mutations is EROFS regardless)")
@@ -294,22 +297,34 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 
 	// --root / --overlay: the rootfs stack.  --overlay flags stack on top, left-to-right, last = topmost.  The "exactly one non-overlay dst=/ mount" rule (DESIGN.md, §CLI and library UX conventions) is enforced by simulation.BuildVFS with the canonical startup error, for any destination and any combination of mount flags -- the CLI does not pre-check it (a flag-count check would only see --root x --root, not e.g. --root + a future --mount colliding at the same dst)
 	var mounts []simulation.MountSpec
-	for _, r := range f.root {
-		ms, err := rootMount("--root", r)
+	lastOverlay := -1
+	for i, m := range f.mounts {
+		if m.flag == "--overlay" {
+			lastOverlay = i
+		}
+	}
+	for i, m := range f.mounts {
+		var ms simulation.MountSpec
+		var err error
+		switch m.flag {
+		case "--root":
+			ms, err = rootMount("--root", m.value)
+		case "--overlay":
+			if ms, err = rootMount("--overlay", m.value); err == nil {
+				if i < lastOverlay && ms.ReadOnly != nil && !*ms.ReadOnly {
+					slog.Info(fmt.Sprintf("overlay %s: :rw has no effect -- writes go to the upper layer, not to this layer", ms.Source))
+				}
+				ms = ms.AsOverlay()
+			}
+		case "--mount":
+			ms, err = parseMountFlag(m.value)
+		case "--tmpfs":
+			ms, err = parseTmpfsFlag(m.value)
+		}
 		if err != nil {
 			return err
 		}
 		mounts = append(mounts, ms)
-	}
-	for i, o := range f.overlay {
-		ms, err := rootMount("--overlay", o)
-		if err != nil {
-			return err
-		}
-		if i < len(f.overlay)-1 && ms.ReadOnly != nil && !*ms.ReadOnly {
-			slog.Info(fmt.Sprintf("overlay %s: :rw has no effect -- writes go to the upper layer, not to this layer", ms.Source))
-		}
-		mounts = append(mounts, ms.AsOverlay())
 	}
 	cfg.Mounts = mounts
 	cfg.ReadOnly = f.readOnly

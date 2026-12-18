@@ -171,7 +171,8 @@ func init() {
 	serve(allABIs, (*supervisor).handleReadlink, sysReadlink, unix.SYS_READLINKAT)
 	serve(allABIs, (*supervisor).handleOpen, sysOpen)
 	serve(allABIs, (*supervisor).handleOpenat, unix.SYS_OPENAT)
-	serve(allABIs, (*supervisor).handleOpenat2, unix.SYS_OPENAT2) // open_how has one layout, and its flags are checked to fit the registers they go in
+	serve(allABIs, (*supervisor).handleOpenat2, unix.SYS_OPENAT2)                                                                                             // open_how has one layout, and its flags are checked to fit the registers they go in
+	serve(allABIs, (*supervisor).handleMemWrite, unix.SYS_WRITE, unix.SYS_PWRITE64, unix.SYS_WRITEV, unix.SYS_PWRITEV, unix.SYS_PWRITEV2, unix.SYS_FALLOCATE) // the size limit of an in-memory tree
 	serve(allABIs, (*supervisor).handleGetdents, unix.SYS_GETDENTS64)
 	serve(nativeOnly, (*supervisor).handleGetdents, sysGetdents) // its entries hold the C library's long, which a 32-bit program's is half the width of
 	serve(allABIs, (*supervisor).handleLseek, unix.SYS_LSEEK)

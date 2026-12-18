@@ -911,3 +911,49 @@ func mustFile(t *testing.T, b *Backend, path string, perm, uid, gid uint32) {
 	ok(t, err)
 	h.Close()
 }
+
+func TestHeadroomAndSyncPath(t *testing.T) {
+	b := newBackend(t, Options{})
+	if b.Limited() || b.Headroom() != 0 {
+		t.Errorf("a tree with no limit: Limited %t, Headroom %d", b.Limited(), b.Headroom())
+	}
+	b = newBackend(t, Options{Limit: 100})
+	if !b.Limited() || b.Headroom() != 100 {
+		t.Errorf("Limited %t, Headroom %d, want a limit of 100 with all of it free", b.Limited(), b.Headroom())
+	}
+	h := create(t, b, "/f")
+	defer h.Close()
+	write(t, h, 0, "0123456789")
+	if b.Headroom() != 90 {
+		t.Errorf("Headroom %d after 10 bytes, want 90", b.Headroom())
+	}
+	// a write through the descriptor is only known once the file is asked
+	fd, _ := h.Fd()
+	if _, err := unix.Pwrite(int(fd), make([]byte, 50), 10); err != nil {
+		t.Fatal(err)
+	}
+	if b.Headroom() != 90 {
+		t.Errorf("Headroom %d before the file is asked, want the old 90", b.Headroom())
+	}
+	if size, ok := b.SyncPath("/f"); !ok || size != 60 {
+		t.Errorf("SyncPath = %d, %t, want 60", size, ok)
+	}
+	if b.Headroom() != 40 {
+		t.Errorf("Headroom %d after the file was asked, want 40", b.Headroom())
+	}
+	ok(t, b.Mkdir("/d", 0o755, 0, 0))
+	if _, found := b.SyncPath("/d"); found {
+		t.Error("SyncPath found a directory")
+	}
+	if _, found := b.SyncPath("/nowhere"); found {
+		t.Error("SyncPath found a missing name")
+	}
+	// a file over the limit leaves no room, and not less than none
+	if _, err := unix.Pwrite(int(fd), make([]byte, 100), 60); err != nil {
+		t.Fatal(err)
+	}
+	b.SyncPath("/f")
+	if b.Headroom() != 0 {
+		t.Errorf("Headroom %d over the limit, want 0", b.Headroom())
+	}
+}

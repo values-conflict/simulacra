@@ -145,6 +145,11 @@ func (s *supervisor) injectionExit(hostPID int) bool {
 			next.rearm()
 			s.injections.Delete(hostPID)
 			in.thread.ReplayEntry = in.replay
+			if in.replay {
+				if saved, ok := next.numberForReplay(); ok { // the guest's own number is put back when the call is done
+					in.thread.SavedNumberReg, in.thread.HasSavedNumberReg = saved, true
+				}
+			}
 		}
 		next.setPC(next.pc() - next.syscallLen())
 		if err := s.ptraceSetRegs(hostPID, &next); err != nil {

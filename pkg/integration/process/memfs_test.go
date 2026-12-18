@@ -477,3 +477,73 @@ func TestInMemoryOverlayOverTheHost(t *testing.T) {
 		t.Errorf("the host's f4 has mode %v, %v: the guest's chmod reached it", got, err)
 	}
 }
+
+// A tmpfs with a size limit is full when its files hold that many bytes: a write that fits in part is a short one, one that has no room is ENOSPC, growing a file by truncating or preallocating it is refused, and removing a file makes room.
+const memLimitGuest = `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+#define FAILS(n, call, want) CHECK(n, (call) < 0 && errno == (want))
+
+int main(void) {
+	// /small holds 100 bytes
+	char block[200];
+	memset(block, 'x', sizeof block);
+	int fd = open("/small/a", O_CREAT | O_RDWR, 0644);
+	CHECK(10, fd >= 0);
+	CHECK(11, write(fd, block, 60) == 60);
+	// 40 are left: a write of 60 is short, and writes 40
+	CHECK(12, write(fd, block, 60) == 40);
+	FAILS(13, write(fd, block, 1), ENOSPC);
+	struct stat st;
+	CHECK(14, fstat(fd, &st) == 0 && st.st_size == 100);
+	// in place, a write needs no room
+	CHECK(15, pwrite(fd, block, 10, 0) == 10);
+	CHECK(16, pwrite(fd, block, 20, 90) == 10); // across the end: what fits is written
+	FAILS(17, pwrite(fd, block, 1, 100), ENOSPC);
+	FAILS(18, ftruncate(fd, 101), ENOSPC);
+	CHECK(19, ftruncate(fd, 100) == 0);
+	CHECK(20, posix_fallocate(fd, 0, 101) == ENOSPC); // which returns the error and sets no errno
+
+	// a second file has no room, until the first gives some back
+	int g = open("/small/b", O_CREAT | O_RDWR, 0644);
+	CHECK(30, g >= 0);
+	FAILS(31, write(g, block, 1), ENOSPC);
+	struct iovec v[2] = {{block, 5}, {block, 5}};
+	FAILS(32, writev(g, v, 2), ENOSPC);
+	CHECK(33, ftruncate(fd, 70) == 0);
+	CHECK(34, write(g, block, 100) == 30);
+	CHECK(35, fstat(g, &st) == 0 && st.st_size == 30);
+	close(fd);
+	CHECK(36, unlink("/small/a") == 0);
+	CHECK(37, write(g, block, 70) == 70);
+	FAILS(38, write(g, block, 1), ENOSPC);
+
+	// a file made to be long by truncating it, and by the path
+	CHECK(40, truncate("/small/b", 10) == 0 && stat("/small/b", &st) == 0 && st.st_size == 10);
+	FAILS(41, truncate("/small/b", 101), ENOSPC);
+	close(g);
+
+	// appending is judged by the end of the file
+	int app = open("/small/b", O_WRONLY | O_APPEND);
+	CHECK(50, app >= 0 && write(app, block, 200) == 90);
+	FAILS(51, write(app, block, 1), ENOSPC);
+
+	// a tree with no limit is not counted
+	int big = open("/big/f", O_CREAT | O_WRONLY, 0644);
+	CHECK(60, big >= 0 && write(big, block, 200) == 200);
+	return 0;
+}
+`
+
+func TestMemSizeLimit(t *testing.T) {
+	cfg := simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/small").WithSize(100), simulation.TmpfsMount("/big")}}
+	runCGuestIn(t, cfg, memLimitGuest)
+}

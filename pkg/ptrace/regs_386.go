@@ -127,6 +127,12 @@ func (r *ptraceRegs) setInjected(call uint64) { r.setSyscall(call) }
 // rearm makes the registers what a rewound task needs to run the syscall that nr names again: the instruction that enters the kernel reads its number from eax.
 func (r *ptraceRegs) rearm() { r.w[regEAX] = r.w[regOrigEAX] }
 
+// numberForReplay makes the register that the syscall instruction takes the number from hold the number the kernel is to run, for a call that was redirected at an entry stop (only the kernel's own copy of the number was changed, so that the guest's register stays as it is for after) and is now to be run by rewinding the task onto its instruction, which reads the register afresh.  It gives what the register held, for restoreNumberRegister to put back at the exit stop, and false where there is nothing to do because the rewind takes the number from the kernel's copy.
+func (r *ptraceRegs) numberForReplay() (uint64, bool) { return 0, false }
+
+// restoreNumberRegister puts back what numberForReplay saved.
+func (r *ptraceRegs) restoreNumberRegister(uint64) {}
+
 // argSurvivesExit reports whether argument i still holds the guest's own value at an exit stop, and so can be put back there.  Every argument register does.
 func (r *ptraceRegs) argSurvivesExit(i int) bool { return true }
 

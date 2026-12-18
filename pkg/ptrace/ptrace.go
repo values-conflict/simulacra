@@ -905,11 +905,19 @@ func (s *supervisor) finishVFSExit(hostPID int, proc *simulation.Process, thread
 			if old, replaced := proc.GetFD(fd); replaced {
 				s.sim.ReleaseDirCursor(old.DirCursorKey) // closed without the supervisor seeing
 			}
-			proc.SetFD(fd, simulation.NewPassthroughFDEntry(fd, thread.PendingOpenVFSPath, thread.PendingOpenDirCursor))
+			entry := simulation.NewPassthroughFDEntry(fd, thread.PendingOpenVFSPath, thread.PendingOpenDirCursor)
+			entry.MemTree, entry.MemRel = thread.PendingOpenMem, thread.PendingOpenMemRel
+			proc.SetFD(fd, entry)
 		} else {
 			s.sim.ReleaseDirCursor(thread.PendingOpenDirCursor)
 		}
 		thread.ClearPendingOpenState()
+	}
+
+	// the size of a file of an in-memory tree that the guest wrote through its descriptor is the tree's to know
+	if tree := thread.MemSync; tree != nil {
+		tree.SyncPath(thread.MemSyncRel)
+		thread.MemSync, thread.MemSyncRel = nil, ""
 	}
 
 	// every duplication returns the new descriptor

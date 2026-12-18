@@ -98,7 +98,7 @@ func BuildVFS(cfg Config) (*vfs.VirtualFS, error) {
 			var layer vfs.Layer
 			var err error
 			if ms.Type == "tmpfs" {
-				layer, err = buildTmpfsLayer(ms, cfg.ReadOnly)
+				layer, err = buildTmpfsLayer(ms)
 			} else {
 				layer, err = buildBindLayer(ms, cfg.ReadOnly)
 			}
@@ -142,9 +142,9 @@ func checkMountOptions(ms *MountSpec) error {
 	return nil
 }
 
-// buildTmpfsLayer makes one tmpfs layer: an in-memory tree, with the limit and root directory the spec gives.  It is writable unless the mount is read-only, and has no Residual, since what a Residual records is in its inodes.
-func buildTmpfsLayer(ms *MountSpec, cfgReadOnly bool) (vfs.Layer, error) {
-	ro := cfgReadOnly
+// buildTmpfsLayer makes one tmpfs layer: an in-memory tree, with the limit and root directory the spec gives.  It is writable unless it is asked to be read-only (Config.ReadOnly, which is about the host's files, does not ask), and has no Residual, since what a Residual records is in its inodes.
+func buildTmpfsLayer(ms *MountSpec) (vfs.Layer, error) {
+	ro := false // --read-only is for mounts of the host's files: a tmpfs is writable unless it says otherwise
 	if ms.ReadOnly != nil {
 		ro = *ms.ReadOnly
 	}

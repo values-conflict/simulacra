@@ -64,6 +64,11 @@ func (s *supervisor) restoreRewrites(hostPID int, thread *simulation.TracedThrea
 		}
 	}
 	thread.SavedArgs = nil
+	if thread.HasSavedNumberReg {
+		regs.restoreNumberRegister(thread.SavedNumberReg)
+		thread.HasSavedNumberReg = false
+		changed = true
+	}
 	if thread.SavedNr != 0 {
 		regs.setNr(thread.SavedNr)
 		thread.SavedNr = 0
@@ -77,6 +82,8 @@ func clearPending(thread *simulation.TracedThread) {
 	thread.HasPendingRaxRewrite = false
 	thread.PendingWrites = nil
 	thread.ClearPendingOpenState()
+	thread.MemSync, thread.MemSyncRel = nil, ""
+	thread.HasSavedNumberReg = false
 	releaseScratch(thread)
 	thread.PendingDupIsNew = false
 	thread.PendingWait = nil

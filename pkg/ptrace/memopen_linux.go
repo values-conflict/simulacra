@@ -85,7 +85,7 @@ func (s *supervisor) createInMemory(ctx *simulation.SyscallCtx, regs *ptraceRegs
 	if err != nil {
 		return fail(vfs.ErrnoOf(err))
 	}
-	s.handOver(ctx, regs, path.Join(target.Parent.VPath, path.Base(vpath)), flags, h)
+	s.handOver(ctx, regs, path.Join(target.Parent.VPath, path.Base(vpath)), flags, h, target.Mem, target.Rel)
 	return true
 }
 
@@ -115,11 +115,11 @@ func (s *supervisor) openMemFile(ctx *simulation.SyscallCtx, regs *ptraceRegs, r
 		fail(vfs.ErrnoOf(err))
 		return
 	}
-	s.handOver(ctx, regs, r.VPath, flags, h)
+	s.handOver(ctx, regs, r.VPath, flags, h, r.Mem, r.Rel)
 }
 
 // handOver arranges for the guest to be given the file h in answer to its open of vpath: the open is not run, but answered with the number of the descriptor that the calls queued to run before it deliver.  It takes the handle.
-func (s *supervisor) handOver(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string, flags int32, h *mem.Handle) {
+func (s *supervisor) handOver(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string, flags int32, h *mem.Handle, tree *mem.Backend, rel string) {
 	fd, err := h.Fd() // the file is made if it has none yet
 	if err == nil && flags&unix.O_TRUNC != 0 {
 		err = h.Truncate(0)
@@ -133,6 +133,7 @@ func (s *supervisor) handOver(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 	s.intercept(ctx.Thread, regs, 0)
 	ctx.Thread.PendingOpenRecord = true
 	ctx.Thread.PendingOpenVFSPath = vpath
+	ctx.Thread.PendingOpenMem, ctx.Thread.PendingOpenMemRel = tree, rel
 
 	tgid, l := ctx.Process.HostTGID(), msgLayoutOf(abi(ctx.Thread.ABI))
 	s.queueInjection(ctx.HostPID, func(in *injection) []injectedCall {

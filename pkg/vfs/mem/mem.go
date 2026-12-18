@@ -1039,3 +1039,28 @@ func (b *Backend) SetOpaque(p string, opaque bool) error {
 	b.touch(n, false)
 	return nil
 }
+
+// Limited reports whether the tree has a size limit.
+func (b *Backend) Limited() bool { return b.limit > 0 }
+
+// Headroom is how many more bytes the regular files may hold: the limit less what they are known to hold, which SyncPath brings up to date for a file a guest writes through its descriptor.  It is meaningless, and zero, for a tree with no limit.
+func (b *Backend) Headroom() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit <= 0 {
+		return 0
+	}
+	return max(b.limit-b.used, 0)
+}
+
+// SyncPath brings what the tree knows of the file at p up to date with what its anonymous file holds now, and says its size.  It reports false for a name that is not a regular file of the tree.
+func (b *Backend) SyncPath(p string) (size int64, ok bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n, err := b.lookup(p)
+	if err != nil || !n.isReg() {
+		return 0, false
+	}
+	b.sync(n)
+	return n.size, true
+}
