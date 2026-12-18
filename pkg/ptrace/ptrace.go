@@ -255,7 +255,6 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 	}
 	hostPID := cmd.Process.Pid
 	cmd = nil //nolint:ineffassign
-	s.recordHandedFiles(hostPID)
 
 	vpid, err := s.sim.RootPIDNS.Assign(hostPID)
 	if err != nil {
@@ -624,6 +623,10 @@ func (s *supervisor) handleBootstrap(hostPID int, proc *simulation.Process, thre
 	sig := wstatus.StopSignal()
 	switch {
 	case sig == syscall.SIGTRAP && int(wstatus)>>16 == 0:
+		if proc.IsInit() {
+			// not before this stop: the process has been started when its parent hears of it, but not yet made readable through /proc (a new image is not dumpable until its exec is done), and a listing that fails would count nothing as handed over
+			s.recordHandedFiles(hostPID)
+		}
 		regs, err := s.ptraceGetRegs(hostPID)
 		if err == nil {
 			s.zeroAuxvSysinfoEhdr(hostPID, regs)
