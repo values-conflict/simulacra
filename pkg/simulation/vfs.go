@@ -6,11 +6,13 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/values-conflict/simulacra/pkg/vfs"
 	"github.com/values-conflict/simulacra/pkg/vfs/inode"
 	"github.com/values-conflict/simulacra/pkg/vfs/mem"
 	"github.com/values-conflict/simulacra/pkg/vfs/upper"
+	"golang.org/x/sys/unix"
 )
 
 // BuildVFS constructs the per-Simulation virtual filesystem from cfg.Mounts:
@@ -131,24 +133,37 @@ func checkMountOptions(ms *MountSpec) error {
 		if ms.Size < 0 {
 			return fmt.Errorf("mount at %s: size= is negative", ms.Destination)
 		}
+		if ms.Inodes < 0 {
+			return fmt.Errorf("mount at %s: nr_inodes= is negative", ms.Destination)
+		}
 		return nil
 	}
 	if ms.NoAtime || ms.NoDirAtime || ms.Relatime {
 		return fmt.Errorf("mount %s -> %s: access time options are for tmpfs mounts; a bind mount keeps the host's", ms.Source, ms.Destination)
 	}
-	if ms.Size != 0 || ms.Mode != nil || ms.UID != nil || ms.GID != nil {
-		return fmt.Errorf("mount %s -> %s: size=, mode=, uid=, and gid= are for tmpfs mounts", ms.Source, ms.Destination)
+	if ms.Size != 0 || ms.Inodes != 0 || ms.Mode != nil || ms.UID != nil || ms.GID != nil {
+		return fmt.Errorf("mount %s -> %s: size=, nr_inodes=, mode=, uid=, and gid= are for tmpfs mounts", ms.Source, ms.Destination)
 	}
 	return nil
 }
 
 // buildTmpfsLayer makes one tmpfs layer: an in-memory tree, with the limit and root directory the spec gives.  It is writable unless it is asked to be read-only (Config.ReadOnly, which is about the host's files, does not ask), and has no Residual, since what a Residual records is in its inodes.
+// anonymousDevices numbers the filesystems that have no device of the host's, as the kernel's anonymous devices (major 0) are.  The minors start high, since a host has some of its own in the low ones, which a file of the host and a file of a tmpfs must not share.
+var anonymousDevices atomic.Uint32
+
+const firstAnonymousMinor = 0xF0000
+
+// nextAnonymousDevice is a device number no other filesystem of this process has.
+func nextAnonymousDevice() uint64 {
+	return unix.Mkdev(0, firstAnonymousMinor+anonymousDevices.Add(1)-1)
+}
+
 func buildTmpfsLayer(ms *MountSpec) (vfs.Layer, error) {
 	ro := false // --read-only is for mounts of the host's files: a tmpfs is writable unless it says otherwise
 	if ms.ReadOnly != nil {
 		ro = *ms.ReadOnly
 	}
-	opts := mem.Options{Limit: ms.Size}
+	opts := mem.Options{Limit: ms.Size, MaxInodes: ms.Inodes, Dev: nextAnonymousDevice()}
 	if ms.Mode != nil {
 		opts.Mode = *ms.Mode & 0o7777
 	}

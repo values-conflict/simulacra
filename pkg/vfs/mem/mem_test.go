@@ -1055,8 +1055,8 @@ func TestCreateTempAndLinkHandle(t *testing.T) {
 	if err != nil || info.Nlink != 0 || info.Mode != unix.S_IFREG|0o600 || info.UID != 7 || info.GID != 8 || info.Size != 10 {
 		t.Fatalf("the file with no name: %+v, %v", info, err)
 	}
-	if n := b.Inodes(); n != 1 {
-		t.Errorf("Inodes = %d, want only the root: it has no name", n)
+	if n := b.Inodes(); n != 2 {
+		t.Errorf("Inodes = %d, want the root and the file with no name, which a tmpfs counts", n)
 	}
 	if used, _ := b.Usage(); used != 10 {
 		t.Errorf("Usage = %d, want the 10 bytes it holds", used)
@@ -1104,5 +1104,78 @@ func TestCreateTempAndLinkHandle(t *testing.T) {
 	f.Close()
 	if used, _ := b.Usage(); used != 10 {
 		t.Errorf("Usage = %d, want 10 with it closed", used)
+	}
+}
+
+// a tree with a limit of files is full when it has that many, which every way of making one says, and a name for what is there, or a deleted one, makes none
+func TestMaxInodes(t *testing.T) {
+	if _, err := New(Options{MaxInodes: -1}); err != syscall.EINVAL {
+		t.Errorf("a negative limit of files: %v, want EINVAL", err)
+	}
+	b := newBackend(t, Options{MaxInodes: 3})
+	if b.MaxInodes() != 3 {
+		t.Errorf("MaxInodes = %d, want 3", b.MaxInodes())
+	}
+	ok(t, b.Mkdir("/d", 0o755, 0, 0)) // the root and this
+	mustFile(t, b, "/d/a", 0o644, 0, 0)
+	full := func(what string) {
+		t.Helper()
+		if err := b.Mkdir("/e", 0o755, 0, 0); err != syscall.ENOSPC {
+			t.Errorf("%s: Mkdir = %v, want ENOSPC", what, err)
+		}
+		if err := b.Symlink("x", "/e", 0, 0); err != syscall.ENOSPC {
+			t.Errorf("%s: Symlink = %v, want ENOSPC", what, err)
+		}
+		if err := b.Mknod("/e", unix.S_IFIFO|0o600, 0, 0, 0); err != syscall.ENOSPC {
+			t.Errorf("%s: Mknod = %v, want ENOSPC", what, err)
+		}
+		if h, _, err := b.Create("/e", 0o644, 0, 0, false); err != syscall.ENOSPC {
+			t.Errorf("%s: Create = %v, want ENOSPC", what, err)
+			if h != nil {
+				h.Close()
+			}
+		}
+		if h, err := b.CreateTemp(0o600, 0, 0, false); err != syscall.ENOSPC {
+			t.Errorf("%s: CreateTemp = %v, want ENOSPC", what, err)
+			if h != nil {
+				h.Close()
+			}
+		}
+	}
+	full("full")
+	// a name for what is there is no file, nor is a deleted name, and a file that is open again is the one that was
+	ok(t, b.Link("/d/a", "/d/b"))
+	ok(t, b.Whiteout("/w", 0, 0))
+	if h, created, err := b.Create("/d/a", 0o644, 0, 0, false); err != nil || created {
+		t.Errorf("Create of a file that is there = created %t, %v", created, err)
+	} else {
+		h.Close()
+	}
+	full("with a second name, and a whiteout")
+	// one name gone is not the file gone; the last is
+	ok(t, b.Unlink("/d/b"))
+	full("with one name left")
+	ok(t, b.Unlink("/d/a"))
+	if n := b.Inodes(); n != 2 {
+		t.Errorf("Inodes = %d after the file was removed, want 2", n)
+	}
+	// a file that is open keeps its place after it has no name, until it is closed
+	h := create(t, b, "/d/c")
+	ok(t, b.Unlink("/d/c"))
+	full("with a file that has no name and is open")
+	h.Close()
+	if n := b.Inodes(); n != 2 {
+		t.Errorf("Inodes = %d after the last handle was closed, want 2", n)
+	}
+	// the directory goes with its last name too, and a rename over a file frees that
+	ok(t, b.Mkdir("/e", 0o755, 0, 0))
+	ok(t, b.Rmdir("/e"))
+	mustFile(t, b, "/d/f", 0o644, 0, 0)
+	if err := b.Mkdir("/e", 0o755, 0, 0); err != syscall.ENOSPC {
+		t.Errorf("Mkdir when full = %v, want ENOSPC", err)
+	}
+	ok(t, b.Rename("/d/f", "/d/g", 0))
+	if n := b.Inodes(); n != 3 {
+		t.Errorf("Inodes = %d after a rename, want 3", n)
 	}
 }

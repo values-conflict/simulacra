@@ -53,6 +53,10 @@ type Options struct {
 	NewFile func() (File, error)
 	// Now is the clock the times are taken from; time.Now where nil.
 	Now func() time.Time
+	// MaxInodes is the most files the tree may have (`nr_inodes=`), the root directory among them; zero is no limit.
+	MaxInodes int64
+	// Dev is the device number the files of the tree say they are on (st_dev), so that this filesystem is not another's; zero is none.
+	Dev uint64
 	// RemoveBacking is told the host path of the real FIFO or socket that stood behind a node when the node is gone (SetBacking); os.Remove where nil.
 	RemoveBacking func(host string)
 }
@@ -66,6 +70,7 @@ type Info struct {
 	Rdev                uint64 // the device number of a character or block special file, as the creator gave it
 	Whiteout, Opaque    bool   // the node is a deleted name, or a directory that hides what is below it
 	Backing             string // the host path of the real FIFO or socket that stands behind the node, if one does
+	Dev                 uint64 // the device the file is on: the tree's, which is the same for all of it
 	Size                int64
 	Blocks              int64 // 512-byte units, as st_blocks
 	Atime, Mtime, Ctime time.Time
@@ -102,6 +107,7 @@ type node struct {
 	opens     int              // handles open on it, so that an unlinked file lives on while one is
 	backing   string           // a FIFO's or socket's real one, of the host, which the guest's kernel is to open or bind
 	linkable  bool             // a file with no name, made so (O_TMPFILE), may be given one
+	freed     bool             // release has let go of it, and its file has been counted out
 	xattrs    map[string][]byte
 }
 
@@ -120,14 +126,17 @@ type Backend struct {
 	now           func() time.Time
 	closed        bool
 	removeBacking func(host string)
+	dev           uint64
+	inodes        int64 // the files there are: the root's, and every node that is not a whiteout, until it is freed
+	maxInodes     int64
 }
 
 // New makes an empty filesystem, whose root directory is as opts say.
 func New(opts Options) (*Backend, error) {
-	if opts.Limit < 0 {
+	if opts.Limit < 0 || opts.MaxInodes < 0 {
 		return nil, syscall.EINVAL
 	}
-	b := &Backend{limit: opts.Limit, newFile: opts.NewFile, now: opts.Now, removeBacking: opts.RemoveBacking}
+	b := &Backend{limit: opts.Limit, newFile: opts.NewFile, now: opts.Now, removeBacking: opts.RemoveBacking, dev: opts.Dev, maxInodes: opts.MaxInodes}
 	if b.removeBacking == nil {
 		b.removeBacking = func(host string) { os.Remove(host) } //nolint:errcheck // it may be gone already
 	}
@@ -142,6 +151,7 @@ func New(opts Options) (*Backend, error) {
 		mode = 0o1777
 	}
 	b.root = b.newNode(unix.S_IFDIR|mode&0o7777, opts.UID, opts.GID)
+	b.inodes = 1
 	b.root.parent = b.root
 	b.root.nlink = 2
 	return b, nil
@@ -309,8 +319,12 @@ func (b *Backend) removeEntry(dir *node, name string) {
 
 // release frees what a node holds if nothing can reach it any longer.
 func (b *Backend) release(n *node) {
-	if n.nlink > 0 || n.opens > 0 {
+	if n.nlink > 0 || n.opens > 0 || n.freed {
 		return
+	}
+	n.freed = true
+	if !n.whiteout {
+		b.inodes--
 	}
 	if n.backing != "" {
 		b.removeBacking(n.backing)
@@ -347,7 +361,7 @@ func (b *Backend) sync(n *node) {
 
 func (b *Backend) info(n *node) Info {
 	b.sync(n)
-	i := Info{Ino: n.ino, Mode: n.mode, Nlink: n.nlink, UID: n.uid, GID: n.gid, Rdev: n.rdev, Atime: n.atime, Mtime: n.mtime, Ctime: n.ctime, Whiteout: n.whiteout, Opaque: n.opaque, Backing: n.backing}
+	i := Info{Ino: n.ino, Mode: n.mode, Nlink: n.nlink, UID: n.uid, GID: n.gid, Rdev: n.rdev, Atime: n.atime, Mtime: n.mtime, Ctime: n.ctime, Whiteout: n.whiteout, Opaque: n.opaque, Backing: n.backing, Dev: b.dev}
 	switch {
 	case n.isDir():
 		i.Size = int64(direntSize * (n.entries() + 2))
@@ -416,6 +430,9 @@ func (b *Backend) create(p string, mode, uid, gid uint32) (*node, error) {
 	}
 	if _, taken := visible(dir, name); taken {
 		return nil, syscall.EEXIST
+	}
+	if err := b.allocInode(); err != nil {
+		return nil, err
 	}
 	n := b.newNode(mode, uid, gid)
 	b.addEntry(dir, name, n)
@@ -900,6 +917,9 @@ func (b *Backend) Create(p string, perm, uid, gid uint32, excl bool) (h *Handle,
 		h, err := b.open(n)
 		return h, false, err
 	}
+	if err := b.allocInode(); err != nil {
+		return nil, false, err
+	}
 	n := b.newNode(unix.S_IFREG|perm&0o7777, uid, gid)
 	b.addEntry(dir, name, n)
 	h, err = b.open(n)
@@ -910,6 +930,9 @@ func (b *Backend) Create(p string, perm, uid, gid uint32, excl bool) (h *Handle,
 func (b *Backend) CreateTemp(perm, uid, gid uint32, linkable bool) (*Handle, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if err := b.allocInode(); err != nil {
+		return nil, err
+	}
 	n := b.newNode(unix.S_IFREG|perm&0o7777, uid, gid)
 	n.nlink = 0
 	n.linkable = linkable
@@ -1149,24 +1172,24 @@ func (b *Backend) SetOpaque(p string, opaque bool) error {
 	return nil
 }
 
-// Inodes is how many files the tree holds, a file of several names once, the root directory among them, and a name that says a file is deleted (a whiteout) not at all, as it is no file.  A file whose last name is gone but that a handle holds open is not counted either: it has no place in the tree to be found.
+// Inodes is how many files the tree holds, a file of several names once, the root directory among them, and a name that says a file is deleted (a whiteout) not at all, as it is no file.  A file whose last name is gone but that a handle holds open is still one, as a tmpfs's is, until it is closed.
 func (b *Backend) Inodes() int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	seen := map[*node]bool{}
-	var walk func(n *node)
-	walk = func(n *node) {
-		if n.whiteout || seen[n] {
-			return
-		}
-		seen[n] = true
-		for _, c := range n.children {
-			walk(c)
-		}
-	}
-	walk(b.root)
-	return int64(len(seen))
+	return b.inodes
 }
+
+// allocInode counts a file that is about to be made, or says there is no room for it (ENOSPC, as a tmpfs with `nr_inodes=` says).  Whiteouts are no files, and are made without it.
+func (b *Backend) allocInode() error {
+	if b.maxInodes > 0 && b.inodes >= b.maxInodes {
+		return syscall.ENOSPC
+	}
+	b.inodes++
+	return nil
+}
+
+// MaxInodes is the most files the tree may have, or zero for no limit.
+func (b *Backend) MaxInodes() int64 { return b.maxInodes }
 
 // Limited reports whether the tree has a size limit.
 func (b *Backend) Limited() bool { return b.limit > 0 }

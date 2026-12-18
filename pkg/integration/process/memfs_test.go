@@ -570,6 +570,7 @@ const memStatfsGuest = `
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 #define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
@@ -613,9 +614,18 @@ int main(void) {
 	// a tmpfs that has no size= is half of the memory, as the kernel's is, in its blocks and in its files
 	CHECK(40, statfs("/big", &s) == 0 && s.f_type == TMPFS_MAGIC && s.f_blocks > 0 && s.f_blocks == s.f_bfree && s.f_files == s.f_blocks);
 
+	// nr_inodes= is the files the tree may have, and df -i counts them
+	CHECK(45, statfs("/few", &s) == 0 && s.f_files == 3 && s.f_ffree == 2);
+	CHECK(46, mkdir("/few/a", 0755) == 0 && mkdir("/few/b", 0755) == 0);
+	CHECK(47, statfs("/few", &s) == 0 && s.f_ffree == 0);
+	CHECK(48, mkdir("/few/c", 0755) < 0 && errno == ENOSPC);
+	int ff = open("/few/f", O_CREAT | O_WRONLY, 0600);
+	CHECK(49, ff < 0 && errno == ENOSPC);
+	CHECK(50, rmdir("/few/b") == 0 && mkdir("/few/c", 0755) == 0);
+
 	// the flags of the mount
-	CHECK(50, statfs("/locked", &s) == 0 && (s.f_flags & (ST_RDONLY | ST_NOSUID | ST_NODEV | ST_NOEXEC)) == (ST_NOSUID | ST_NODEV | ST_NOEXEC));
-	CHECK(51, statfs("/small", &s) == 0 && (s.f_flags & (ST_RDONLY | ST_NOSUID | ST_NODEV | ST_NOEXEC)) == 0);
+	CHECK(55, statfs("/locked", &s) == 0 && (s.f_flags & (ST_RDONLY | ST_NOSUID | ST_NODEV | ST_NOEXEC)) == (ST_NOSUID | ST_NODEV | ST_NOEXEC));
+	CHECK(56, statfs("/small", &s) == 0 && (s.f_flags & (ST_RDONLY | ST_NOSUID | ST_NODEV | ST_NOEXEC)) == 0);
 
 	// a name that is not there, and a descriptor that is not open, fail as they do
 	CHECK(60, statfs("/small/missing", &s) < 0 && errno == ENOENT);
@@ -625,6 +635,13 @@ int main(void) {
 	CHECK(70, statfs("/usr", &s) == 0 && s.f_type != 0);
 	int h = open("/usr", O_RDONLY | O_DIRECTORY);
 	CHECK(71, h >= 0 && fstatfs(h, &s) == 0 && s.f_type != 0);
+
+	// each tmpfs is a device of its own, an anonymous one, that its files are on too: so that mountpoint, df and find -xdev can tell them from each other and from the host's
+	struct stat a, b, c, d, e, f;
+	CHECK(80, stat("/small", &a) == 0 && stat("/big", &b) == 0 && stat("/locked", &c) == 0 && stat("/usr", &d) == 0);
+	CHECK(81, a.st_dev != b.st_dev && b.st_dev != c.st_dev && a.st_dev != c.st_dev && a.st_dev != d.st_dev && major(a.st_dev) == 0 && major(b.st_dev) == 0);
+	int sf = open("/small/dev", O_CREAT | O_RDWR, 0600);
+	CHECK(82, sf >= 0 && stat("/small/dev", &e) == 0 && fstat(sf, &f) == 0 && e.st_dev == a.st_dev && f.st_dev == a.st_dev);
 	return 0;
 }
 `
@@ -632,7 +649,7 @@ int main(void) {
 func TestMemStatfs(t *testing.T) {
 	locked := simulation.TmpfsMount("/locked")
 	locked.NoSUID, locked.NoDev, locked.NoExec = true, true, true
-	cfg := simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/small").WithSize(8192), simulation.TmpfsMount("/big"), locked}}
+	cfg := simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/small").WithSize(8192), simulation.TmpfsMount("/big"), simulation.TmpfsMount("/few").WithInodes(3), locked}}
 	runCGuestIn(t, cfg, memStatfsGuest)
 }
 

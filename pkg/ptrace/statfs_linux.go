@@ -50,6 +50,9 @@ func tmpfsStatfs(tree *mem.Backend, m *vfs.Mount, layer int) kstatfs {
 		blocks = uint64(limit+tmpfsPage-1) / tmpfsPage
 	}
 	files := ramPages() / 2
+	if max := tree.MaxInodes(); max > 0 {
+		files = uint64(max)
+	}
 	k := kstatfs{
 		typ:     unix.TMPFS_MAGIC,
 		bsize:   tmpfsPage,

@@ -110,6 +110,8 @@ func TestMountOptionsAreForTheirTypes(t *testing.T) {
 		{"a source for tmpfs", withSrc, "src= is not valid for type=tmpfs"},
 		{"a Residual for tmpfs", withResidual, "may only be off"},
 		{"a negative size", TmpfsMount("/t").WithSize(-1), "size= is negative"},
+		{"a negative number of files", TmpfsMount("/t").WithInodes(-1), "nr_inodes= is negative"},
+		{"a number of files for a bind mount", BindMount(host, "/b").WithInodes(5), "are for tmpfs mounts"},
 		{"a size for a bind mount", BindMount(host, "/b").WithSize(5), "are for tmpfs mounts"},
 		{"a mode for a bind mount", BindMount(host, "/b").WithMode(0o700), "are for tmpfs mounts"},
 		{"an owner for a bind mount", BindMount(host, "/b").WithOwner(1, 2), "are for tmpfs mounts"},

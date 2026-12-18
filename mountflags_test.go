@@ -31,6 +31,11 @@ func TestParseMountFlag(t *testing.T) {
 				t.Errorf("%+v", ms)
 			}
 		}},
+		{value: "type=tmpfs,dst=/t,nr_inodes=2k", check: func(t *testing.T, ms simulation.MountSpec) {
+			if ms.Inodes != 2048 {
+				t.Errorf("%+v", ms)
+			}
+		}},
 		{value: "type=tmpfs,dst=/t,uid=5", check: func(t *testing.T, ms simulation.MountSpec) {
 			if *ms.UID != 5 || *ms.GID != 0 {
 				t.Errorf("uid alone: %d:%d", *ms.UID, *ms.GID)
@@ -80,7 +85,8 @@ func TestParseMountFlag(t *testing.T) {
 		{value: "type=tmpfs,dst=/x,uid=-1", fail: "invalid uid="},
 		{value: "type=tmpfs,dst=/x,gid=x", fail: "invalid gid="},
 		{value: "type=tmpfs,dst=/x,gid", fail: "needs a value"},
-		{value: "type=tmpfs,dst=/x,nr_inodes=5", fail: "nr_inodes= is not supported yet"},
+		{value: "type=tmpfs,dst=/x,nr_inodes=x", fail: "invalid nr_inodes="},
+		{value: "type=tmpfs,dst=/x,nr_inodes", fail: "needs a value"},
 		{value: "type=tmpfs,dst=/x,mpol=bind", fail: "requires a real tmpfs mount"},
 		{value: "type=tmpfs,dst=/x,huge=never", fail: "requires a real tmpfs mount"},
 		{value: "type=tmpfs,dst=/x,foo", fail: "unknown option 'foo' for type=tmpfs"},

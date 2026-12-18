@@ -103,7 +103,9 @@ type MountSpec struct {
 	Relatime   bool
 
 	// Size, Mode, UID, and GID are the options of a tmpfs mount.  Size is the most bytes its regular files may hold together (`size=`; zero for no limit).  Mode is the permissions of its root directory (`mode=`; nil for 01777, as the kernel's tmpfs has it), and UID and GID its owner (`uid=` and `gid=`; nil for root).  They are for type=tmpfs and refused on any other type.
-	Size     int64
+	Size int64
+	// Inodes is the most files it may have (`nr_inodes=`; zero for no limit, which is half the host's memory in pages in what it reports).
+	Inodes   int64
 	Mode     *uint32
 	UID, GID *uint32
 
@@ -123,6 +125,9 @@ func TmpfsMount(dst string) MountSpec {
 
 // WithSize returns a copy of m with the tmpfs size limit set to n bytes.
 func (m MountSpec) WithSize(n int64) MountSpec { m.Size = n; return m }
+
+// WithInodes returns a copy of m with the tmpfs limit of files set to n.
+func (m MountSpec) WithInodes(n int64) MountSpec { m.Inodes = n; return m }
 
 // WithMode returns a copy of m with the tmpfs root directory's permissions set to mode.
 func (m MountSpec) WithMode(mode uint32) MountSpec { m.Mode = &mode; return m }

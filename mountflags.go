@@ -214,7 +214,14 @@ func applyOption(ms *simulation.MountSpec, key, val string, hasValue bool) error
 	case "strictatime":
 		// the kernel's choice of strict updates is what the guest sees when nothing is enforced
 	case "nr_inodes":
-		return fmt.Errorf("nr_inodes= is not supported yet")
+		if err := needValue(); err != nil {
+			return err
+		}
+		n, err := parseSize(val)
+		if err != nil {
+			return fmt.Errorf("invalid nr_inodes= value '%s': %w", val, err)
+		}
+		ms.Inodes = n
 	case "mpol", "huge":
 		return fmt.Errorf("%s= on type=tmpfs requires a real tmpfs mount (CAP_SYS_ADMIN); not available in the current environment", key)
 	default:

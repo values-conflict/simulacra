@@ -129,9 +129,10 @@ func (m memInfo) Mode() fs.FileMode {
 	return mode
 }
 
-// memStat is what a node says of itself as a `struct stat`.  Its device is zero, since a number of the host's would be none of the guest's to see.
+// memStat is what a node says of itself as a `struct stat`.  Its device is its tree's own (zero if it was given none), since a number of the host's would be none of the guest's to see.
 func memStat(i mem.Info) *syscall.Stat_t {
 	st := &syscall.Stat_t{
+		Dev:     i.Dev,
 		Ino:     i.Ino,
 		Mode:    i.Mode,
 		Uid:     i.UID,
