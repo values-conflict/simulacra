@@ -31,6 +31,9 @@
 
 - (Phase 3) best-effort size quotas for `type=bind` mounts (tmpfs already has `size=`)? is the complexity worth it?
 
+- (Phase 1) the `pkg/integration/process` package hangs about once in fifty full runs (`TestBroadcastKill`, once; a 600-second hang before that; run alone, it did not in 150 runs), with every supervisor goroutine idle and one `runBPid` for host PID 0, which only `handleForkClone` can make, from a fork event whose message was 0.  A guard now refuses to trace a child with no ID and logs `fork event with no child`; 60 full runs with it did not hang and did not log, which is not enough to say that it is the cause.  What would find it: a CI run that hangs and shows that line (or does not), or a loop of full runs under load with the guard's log kept.  Why would `PTRACE_GETEVENTMSG` say 0 for a fork the kernel reported?  A child killed by `kill(-1, SIGKILL)` before the event is read is the guess.
+  - see PHASES.md, Phase 1
+
 - (Phase 3) a program of a tmpfs is run from a copy of it that the supervisor keeps in a private directory of `$TMPDIR` (0700, removed with the supervisor), since the guest's kernel has no path to a memory file, so for as long as the simulation lives its bytes are in a file on the host, which a process of the same user can read, and which is on disk wherever `$TMPDIR` is.  `/dev/shm` is no better where it is mounted `noexec` (Docker's is).  Could it run from memory, by handing the guest a descriptor and turning its `execve` into `execveat(fd, "", ..., AT_EMPTY_PATH)`?  A script would then be told `/dev/fd/N` for its name (and the descriptor would stay open for the interpreter), which the copy does not do: keep the copy, and say so in SECURITY.md, or do the descriptor for ELF files only?
   - see PHASES.md, Phase 3: "A program that is in the tree runs"
 

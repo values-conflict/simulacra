@@ -42,6 +42,12 @@ func (s *supervisor) handleForkClone(ctx context.Context, parentHostPID int, pro
 		return
 	}
 	childHostPID := int(childHostPIDRaw)
+	if childHostPID <= 0 {
+		// a task that no process is to be made for: it has no ID to be traced or waited for by, and the goroutine that would be made for it would never end, which would keep the simulation from ever being done
+		slog.Error("fork event with no child", "pid", parentHostPID, "child", childHostPID)
+		s.ptraceSyscall(parentHostPID, 0) //nolint:errcheck
+		return
+	}
 
 	// the event type does not carry the flags (a raw clone with SIGCHLD as its exit signal reports PTRACE_EVENT_FORK), so read them from the parent's registers
 	var flags uint64
