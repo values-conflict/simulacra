@@ -158,27 +158,37 @@ func writeMemProcfs(pid int, addr uintptr, buf []byte) error {
 	return nil
 }
 
-// zeroAuxvSysinfoEhdr walks the guest stack to zero AT_SYSINFO_EHDR (33), disabling the vDSO so glibc/musl fall back to the syscall path for clock_gettime -- which the supervisor can then intercept for time virtualization
+// zeroAuxvSysinfoEhdr walks the stack of a new image to zero AT_SYSINFO_EHDR (33), disabling the vDSO so glibc/musl fall back to the syscall path for clock_gettime -- which the supervisor can then intercept for time virtualization.  The stack is laid out in words of the image's own width: 8 bytes for a 64-bit program, 4 for a 32-bit one.
 func (s *supervisor) zeroAuxvSysinfoEhdr(pid int, regs *ptraceRegs) {
-	rsp := regs.sp()
+	width := uint64(8)
+	if regs.imageABI() == abiNarrow {
+		width = 4
+	}
+	word := func(buf []byte) uint64 {
+		if width == 4 {
+			return uint64(binary.LittleEndian.Uint32(buf))
+		}
+		return binary.LittleEndian.Uint64(buf)
+	}
+	sp := regs.sp()
 
 	var argcBuf [8]byte
-	if err := s.readMem(pid, uintptr(rsp), argcBuf[:]); err != nil {
+	if err := s.readMem(pid, uintptr(sp), argcBuf[:width]); err != nil {
 		return
 	}
-	argc := binary.LittleEndian.Uint64(argcBuf[:])
+	argc := word(argcBuf[:])
 
-	// stack: argc(8) | argv[0..argc-1] | NULL(8) | envp... | NULL | auxv...
-	auxvAddr := rsp + 8 + (argc+1)*8
+	// stack: argc | argv[0..argc-1] | NULL | envp... | NULL | auxv...
+	auxvAddr := sp + width + (argc+1)*width
 
 	// scan past envp NULLs to reach auxv
 	for {
-		var word [8]byte
-		if err := s.readMem(pid, uintptr(auxvAddr), word[:]); err != nil {
+		var buf [8]byte
+		if err := s.readMem(pid, uintptr(auxvAddr), buf[:width]); err != nil {
 			return
 		}
-		auxvAddr += 8
-		if binary.LittleEndian.Uint64(word[:]) == 0 {
+		auxvAddr += width
+		if word(buf[:]) == 0 {
 			break
 		}
 	}
@@ -186,18 +196,18 @@ func (s *supervisor) zeroAuxvSysinfoEhdr(pid int, regs *ptraceRegs) {
 	const atSysinfoEhdr = 33
 	for {
 		var entry [16]byte
-		if err := s.readMem(pid, uintptr(auxvAddr), entry[:]); err != nil {
+		if err := s.readMem(pid, uintptr(auxvAddr), entry[:2*width]); err != nil {
 			return
 		}
-		typ := binary.LittleEndian.Uint64(entry[0:8])
+		typ := word(entry[:width])
 		if typ == 0 {
 			return
 		}
 		if typ == atSysinfoEhdr {
 			zero := [8]byte{}
-			s.writeMem(pid, uintptr(auxvAddr+8), zero[:]) //nolint:errcheck
+			s.writeMem(pid, uintptr(auxvAddr+width), zero[:width]) //nolint:errcheck
 			return
 		}
-		auxvAddr += 16
+		auxvAddr += 2 * width
 	}
 }

@@ -10,10 +10,10 @@ import (
 )
 
 var abiRows = []abiRow{
-	{"native", unix.AUDIT_ARCH_AARCH64, unix.SYS_OPENAT, unix.SYS_OPENAT, true},
-	{"high bits are not part of the number", unix.AUDIT_ARCH_AARCH64, 1<<32 | unix.SYS_OPENAT, unix.SYS_OPENAT, true},
-	{"AArch32 entry", unix.AUDIT_ARCH_ARM, 5, 5, false},
-	{"an x86 arch is not ours", unix.AUDIT_ARCH_X86_64, unix.SYS_OPENAT, unix.SYS_OPENAT, false},
+	{"native", unix.AUDIT_ARCH_AARCH64, unix.SYS_OPENAT, unix.SYS_OPENAT, true, abiNative},
+	{"high bits are not part of the number", unix.AUDIT_ARCH_AARCH64, 1<<32 | unix.SYS_OPENAT, unix.SYS_OPENAT, true, abiNative},
+	{"AArch32 entry", unix.AUDIT_ARCH_ARM, 5, 5, false, abiNative},
+	{"an x86 arch is not ours", unix.AUDIT_ARCH_X86_64, unix.SYS_OPENAT, unix.SYS_OPENAT, false, abiNative},
 }
 
 // foreignMachine is a machine that is not this build's, whose programs binfmt_misc gives to an emulator.

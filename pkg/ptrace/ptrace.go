@@ -656,7 +656,7 @@ func (s *supervisor) handleBootstrap(hostPID int, proc *simulation.Process, thre
 func (s *supervisor) handlePtraceEvent(ctx context.Context, hostPID int, proc *simulation.Process, thread *simulation.TracedThread, wstatus syscall.WaitStatus, event int) {
 	switch event {
 	case unix.PTRACE_EVENT_FORK, unix.PTRACE_EVENT_CLONE, unix.PTRACE_EVENT_VFORK:
-		s.handleForkClone(ctx, hostPID, proc)
+		s.handleForkClone(ctx, hostPID, proc, thread)
 
 	case unix.PTRACE_EVENT_EXEC:
 		// the message is the caller's previous thread ID, which differs when a non-leader thread execs
@@ -721,6 +721,8 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 		return
 	}
 
+	known := entryABI(regs, info.arch)
+	thread.ABI = uint8(regs.abi)
 	if thread.HasRestartArg {
 		// the call is running again after an interrupt that no signal stop came of (the signal was taken by another thread): the kernel loaded its first argument from its own copy, which holds what the supervisor rewrote it to
 		*regs.arg(thread.RestartArg.Index) = thread.RestartArg.Value
@@ -729,14 +731,20 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 	if s.injectionEntry(hostPID, thread) {
 		return
 	}
-	if s.refuseForeignABI(hostPID, proc, thread, regs, info.arch) {
+	if !known {
+		s.refuseForeignABI(hostPID, proc, thread, regs, info.arch)
 		return
 	}
-	nr := syscallNumber(regs.nr())
-	regs.setNr(uint64(nr)) // everything downstream sees the number the kernel will
+	regs.setNr(uint64(syscallNumber(regs.nr()))) // everything downstream sees the number the kernel will
 
 	// a new image is set up in place of its first syscall, which then runs again
 	if s.startSetup(hostPID, proc, thread, regs) {
+		return
+	}
+	nr, ok := regs.call()
+	if !ok {
+		slog.Warn("refused a call of a 32-bit program that the supervisor has no table row for", "pid", proc.VirtualPID(), "nr", syscallNumber(regs.nr()), "comm", taskName(hostPID))
+		s.refuseEntry(hostPID, thread, regs)
 		return
 	}
 
@@ -788,6 +796,7 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 		return
 	}
+	regs.abi = abi(thread.ABI)
 	dirty := s.restoreRewrites(hostPID, thread, regs)
 	s.finishVFSExit(hostPID, proc, thread, regs)
 
@@ -903,7 +912,7 @@ func (s *supervisor) handleSignalDelivery(hostPID int, proc *simulation.Process,
 func (s *supervisor) logUnknownSyscall(sctx *simulation.SyscallCtx) {
 	switch s.sim.UnknownSyscall {
 	case simulation.UnknownSyscallPassthroughLog, simulation.UnknownSyscallEnosysLog:
-		slog.WarnContext(sctx.Ctx, "unknown syscall", "nr", sctx.Nr, "pid", sctx.VirtualPID, "comm", taskName(sctx.HostPID), "args", sctx.Args)
+		slog.WarnContext(sctx.Ctx, "unknown syscall", "nr", sctx.Nr, "abi", abi(sctx.Thread.ABI), "pid", sctx.VirtualPID, "comm", taskName(sctx.HostPID), "args", sctx.Args)
 	}
 }
 
@@ -930,17 +939,13 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *ptraceReg
 	if s.guardScratch(ctx, regs) {
 		return
 	}
+	if regs.abi != abiNative {
+		s.dispatchNarrow(ctx, regs)
+		return
+	}
 	switch ctx.Nr {
-	case unix.SYS_GETPID:
-		s.intercept(ctx.Thread, regs, uint64(ctx.Process.VirtualPID()))
-
-	case unix.SYS_GETPPID:
-		if !ctx.Sim.RootPIDNS.Identity() { // under --pid=host the kernel's answer is the right one
-			s.intercept(ctx.Thread, regs, uint64(ctx.Process.VirtualPPID()))
-		}
-
-	case unix.SYS_GETTID:
-		s.intercept(ctx.Thread, regs, uint64(ctx.Process.VirtualTID()))
+	case unix.SYS_GETPID, unix.SYS_GETPPID, unix.SYS_GETTID:
+		s.handleOwnIDs(ctx, regs)
 
 	case unix.SYS_SET_TID_ADDRESS:
 		// Passthrough (let kernel register clear_child_tid), then rewrite RAX to virtualTID at exit -- we reuse HasPendingRaxRewrite for this
@@ -1151,13 +1156,50 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *ptraceReg
 		if seccomp.Allowed(ctx.Nr, ctx.Args) {
 			break // explicitly classified as passthrough: not subject to the unknown-syscall policy
 		}
-		ctx.Unknown = true
-		switch s.sim.UnknownSyscall {
-		case simulation.UnknownSyscallEnosys, simulation.UnknownSyscallEnosysLog:
-			s.redirectHarmless(regs)
-			ctx.Thread.HasPendingRaxRewrite = true
-			ctx.Thread.PendingRax = negErrno(syscall.ENOSYS)
+		s.unclassified(ctx, regs)
+	}
+}
+
+// unclassified applies the unknown-syscall policy to a call that nothing classifies: passed through, or failed ENOSYS, and logged by the caller.
+func (s *supervisor) unclassified(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	ctx.Unknown = true
+	switch s.sim.UnknownSyscall {
+	case simulation.UnknownSyscallEnosys, simulation.UnknownSyscallEnosysLog:
+		s.redirectHarmless(regs)
+		ctx.Thread.HasPendingRaxRewrite = true
+		ctx.Thread.PendingRax = negErrno(syscall.ENOSYS)
+	}
+}
+
+// handleOwnIDs answers what a task knows of itself: its process, parent, and thread IDs are the virtual ones.  It reads nothing of the guest's memory, so it serves every ABI.
+func (s *supervisor) handleOwnIDs(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	switch ctx.Nr {
+	case unix.SYS_GETPID:
+		s.intercept(ctx.Thread, regs, uint64(ctx.Process.VirtualPID()))
+	case unix.SYS_GETPPID:
+		if !ctx.Sim.RootPIDNS.Identity() { // under --pid=host the kernel's answer is the right one
+			s.intercept(ctx.Thread, regs, uint64(ctx.Process.VirtualPPID()))
 		}
+	case unix.SYS_GETTID:
+		s.intercept(ctx.Thread, regs, uint64(ctx.Process.VirtualTID()))
+	}
+}
+
+// dispatchNarrow serves a call of the 32-bit ABI.  The handlers of dispatchSyscall read the guest's memory as the native ABI lays it out (its pointer width, its structures), so none serves a 32-bit call until it has been made to read through the ABI (Phase 2.75): until then the call is refused, and what is served is what needs no such handler.  What the native dispatcher leaves alone passes through here too, under the same policy.
+func (s *supervisor) dispatchNarrow(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	switch ctx.Nr {
+	case unix.SYS_GETPID, unix.SYS_GETPPID, unix.SYS_GETTID:
+		s.handleOwnIDs(ctx, regs)
+	case unix.SYS_READ, unix.SYS_WRITE:
+		s.unclassified(ctx, regs) // no ABI classifies them yet
+	default:
+		if seccomp.Allowed(ctx.Nr, ctx.Args) {
+			return
+		}
+		slog.Warn("refused a call of a 32-bit program that no handler of the supervisor reads the guest for yet", "pid", ctx.VirtualPID, "call", ctx.Nr, "comm", taskName(ctx.HostPID))
+		s.redirectHarmless(regs)
+		ctx.Thread.HasPendingRaxRewrite = true
+		ctx.Thread.PendingRax = negErrno(syscall.ENOSYS)
 	}
 }
 

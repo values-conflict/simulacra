@@ -21,11 +21,12 @@ const (
 	ntArmSystemCall = 0x404 // NT_ARM_SYSTEM_CALL: the number of the syscall in flight
 )
 
-// ptraceRegs is a task's registers.
+// ptraceRegs is a task's registers.  abi is the ABI of the syscall they are of, which the code that reads them from a stop sets; on arm64 there is only the native one so far.
 type ptraceRegs struct {
 	u     syscall.PtraceRegs // x0 to x30, sp, pc, pstate
 	sysno int32              // the syscall in flight, -1 for none
 	nrSet bool               // setNr changed it, so it has to be written back
+	abi   abi
 }
 
 // syscallInstructionLen is the length of the instruction that enters the kernel, which a task stopped after it is rewound by to run the call again.
@@ -53,12 +54,21 @@ func (r *ptraceRegs) sp() uint64 { return r.u.Sp }
 func (r *ptraceRegs) arg(i int) *uint64 { return &r.u.Regs[i] }
 
 // setSyscall has the kernel run syscall nr when the task resumes from a syscall-entry stop: only the number the kernel dispatches on changes, and x0 stays the first argument.
-func (r *ptraceRegs) setSyscall(nr uint64) { r.setNr(nr) }
+func (r *ptraceRegs) setSyscall(call uint64) { r.setNr(call) }
+
+// call is the call of the native ABI that the syscall in flight is, which is how the supervisor's handlers name every call: with one ABI, its number.
+func (r *ptraceRegs) call() (uintptr, bool) { return syscallNumber(r.nr()), true }
+
+// numberOf is the number the task's ABI gives the call of the native ABI that call names.
+func (r *ptraceRegs) numberOf(call uint64) uint64 { return call }
+
+// imageABI is the ABI of the program the task is running.
+func (r *ptraceRegs) imageABI() abi { return abiNative }
 
 // setInjected is setSyscall for a call the supervisor runs by rewinding the task onto its syscall instruction.  That instruction takes the number from x8, whatever the tracer wrote to the kernel's own copy at an earlier stop, so x8 is set too; it is not for a call redirected at an entry stop, where the guest's x8 is still its own after the call and must stay so (a C library may reuse it).
-func (r *ptraceRegs) setInjected(nr uint64) {
-	r.setSyscall(nr)
-	r.u.Regs[8] = nr
+func (r *ptraceRegs) setInjected(call uint64) {
+	r.setSyscall(call)
+	r.u.Regs[8] = call
 }
 
 // rearm makes the registers what a rewound task needs to run its syscall again: nothing, since the copy of the registers it was displaced with still holds the guest's own x8.
@@ -68,7 +78,7 @@ func (r *ptraceRegs) rearm() {}
 func (r *ptraceRegs) argSurvivesExit(i int) bool { return i != 0 }
 
 // cloneChildTIDArg is which argument of clone(2) is the child's thread ID word: arm64 takes the TLS before it.
-const cloneChildTIDArg = 4
+func (r *ptraceRegs) cloneChildTIDArg() int { return 4 }
 
 func (r *ptraceRegs) regsIovec() *unix.Iovec {
 	return &unix.Iovec{Base: (*byte)(unsafe.Pointer(&r.u)), Len: uint64(unsafe.Sizeof(r.u))}

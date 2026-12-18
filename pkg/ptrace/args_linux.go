@@ -24,10 +24,10 @@ func setArg(thread *simulation.TracedThread, regs *ptraceRegs, i int, v uint64) 
 	*reg = v
 }
 
-// setNumber has the kernel run syscall nr in place of the guest's, which setArg may then give other arguments.
+// setNumber has the kernel run the call of the native ABI that nr names (in the number of the task's own ABI) in place of the guest's, which setArg may then give other arguments.
 func setNumber(thread *simulation.TracedThread, regs *ptraceRegs, nr uint64) {
 	thread.SavedNr = regs.nr()
-	regs.setNr(nr)
+	regs.setNr(regs.numberOf(nr))
 }
 
 // rewriteMem replaces len(data) bytes of guest memory at addr for the duration of the syscall.
@@ -109,6 +109,7 @@ func (s *supervisor) restoreRestartArg(hostPID int, thread *simulation.TracedThr
 	if err != nil {
 		return // gone
 	}
+	regs.abi = abi(thread.ABI)
 	*argReg(regs, saved.Index) = saved.Value
 	if err := s.ptraceSetRegs(hostPID, regs); err != nil && !errors.Is(err, syscall.ESRCH) {
 		slog.Error("PTRACE_SETREGS restoring an argument for a restarted call", "pid", hostPID, "err", err)

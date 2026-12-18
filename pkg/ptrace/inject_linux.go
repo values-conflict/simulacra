@@ -35,7 +35,7 @@ func (in *injection) loadCall(regs *ptraceRegs) bool {
 			continue
 		}
 		in.want = nr
-		regs.setInjected(uint64(nr))
+		regs.setInjected(uint64(nr)) // nr names the call of the native ABI: the task's own gives it its number
 		for i, v := range args {
 			*argReg(regs, i) = v
 		}
@@ -91,7 +91,8 @@ func (s *supervisor) injectionExit(hostPID int) bool {
 	}
 	in := v.(*injection)
 	if regs, info, err := s.ptraceEntry(hostPID); err == nil {
-		if info.op != unix.PTRACE_SYSCALL_INFO_EXIT || syscallNumber(regs.nr()) != in.want {
+		entryABI(regs, info.arch)
+		if call, _ := regs.call(); info.op != unix.PTRACE_SYSCALL_INFO_EXIT || call != in.want {
 			// the result below is meant to be this call's: a stop that is not its exit has the wrong one, and the rewind that follows would send the task to the wrong instruction
 			slog.Error("the stop taken for an injected call's exit is not it", "pid", hostPID, "op", info.op, "want", in.want, "orig_rax", int64(regs.nr()), "rax", int64(regs.result()), "rip", regs.pc())
 		}

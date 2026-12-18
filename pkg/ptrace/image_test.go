@@ -19,8 +19,13 @@ func elfWithLoader(machine elf.Machine, phentsize int, interp string) []byte {
 	le := binary.LittleEndian
 	le.PutUint16(b[18:], uint16(machine))
 	if phentsize == phdr32Size {
+		le.PutUint32(b[28:], 64) // e_phoff
 		le.PutUint16(b[42:], phdr32Size)
-		return b
+		le.PutUint16(b[44:], 1)
+		le.PutUint32(b[64:], uint32(elf.PT_INTERP))
+		le.PutUint32(b[64+4:], 128)
+		le.PutUint32(b[64+16:], uint32(len(interp)))
+		return append(b, interp...)
 	}
 	le.PutUint64(b[32:], 64) // e_phoff
 	le.PutUint16(b[54:], uint16(phentsize))

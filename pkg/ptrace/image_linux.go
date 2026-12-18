@@ -71,27 +71,37 @@ func parseELF(r io.ReaderAt, head []byte) (image, syscall.Errno) {
 	le := binary.LittleEndian
 	machine := elf.Machine(le.Uint16(head[18:]))
 	// the kernel's native handler goes by the machine and the program header size, not the class byte
+	var phdrSize, table int
+	var offset int64
 	switch {
 	case machine == nativeMachine && le.Uint16(head[54:]) == phdr64Size:
+		phdrSize, table, offset = phdr64Size, int(le.Uint16(head[56:])), int64(le.Uint64(head[32:]))
 	case isNarrowMachine(machine) && le.Uint16(head[42:]) == phdr32Size:
-		return image{}, syscall.ENOEXEC // 32-bit: its syscalls would all be refused
+		phdrSize, table, offset = phdr32Size, int(le.Uint16(head[44:])), int64(le.Uint32(head[28:]))
+	case isRefusedNarrowMachine(machine) && le.Uint16(head[42:]) == phdr32Size:
+		return image{}, syscall.ENOEXEC // an ABI with no table: its syscalls would all be refused
 	default:
 		return image{}, 0
 	}
-	table := int(le.Uint16(head[56:])) * phdr64Size
+	table *= phdrSize
 	if table == 0 || table > maxPhdrBytes {
 		return image{}, 0
 	}
 	phdrs := make([]byte, table)
-	if _, err := r.ReadAt(phdrs, int64(le.Uint64(head[32:]))); err != nil {
+	if _, err := r.ReadAt(phdrs, offset); err != nil {
 		return image{}, 0
 	}
 	img := image{native: true}
-	for p := phdrs; len(p) >= phdr64Size; p = p[phdr64Size:] {
+	for p := phdrs; len(p) >= phdrSize; p = p[phdrSize:] {
 		if elf.ProgType(le.Uint32(p)) != elf.PT_INTERP {
 			continue
 		}
-		offset, size := le.Uint64(p[8:]), le.Uint64(p[32:])
+		var offset, size uint64
+		if phdrSize == phdr32Size {
+			offset, size = uint64(le.Uint32(p[4:])), uint64(le.Uint32(p[16:]))
+		} else {
+			offset, size = le.Uint64(p[8:]), le.Uint64(p[32:])
+		}
 		if size < 2 || size > pathMax {
 			return image{}, syscall.ENOEXEC
 		}

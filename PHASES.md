@@ -142,7 +142,7 @@ Implementation -- see DESIGN.md §Architectures and ABIs for the specification:
 
 ### Phase 2.75: 32-bit and foreign-architecture guests
 
-**Status:** not started.
+**Status:** in progress: i386 programs run on x86-64 through the i386 table for the calls that need no handler to read the guest's memory (what the allow list passes, the process IDs, `read` and `write`), and every other call is refused ENOSYS, so each handler joins as it is made to read through the ABI.  Not started: arm32 on arm64, the guest-memory access through the ABI, the handlers that need it, and the emulator route.
 
 Numbered 2.75 for the same reason as 2.5.
 
@@ -174,9 +174,10 @@ Implementation -- see DESIGN.md §Architectures and ABIs:
 
 **Notes:**
 
-- Whether the hosted arm64 runners' CPUs run AArch32 at all is to be checked: if not, the arm32 proof needs another route (the emulator, or a host that does).
-- Whether the Docker legs can run an emulator the host registered is to be checked (a registration with the `F` flag is what reaches into containers).
-- Packaging is checked (DESIGN.md §Foreign architecture binaries): CI installs `qemu-user-binfmt`, which every release the CI uses has.  Which flags its registration carries, and so whether the Docker legs' containers reach it, is the check above.
+- The hosted arm64 runners run no AArch32: arm32 on them has only ever been emulated, so arm32 on arm64 is proved natively only on the emulated arm64 development machine (qemu with the `max` CPU, which does run it), and in CI only through the emulator, where the supervisor sees the host's own ABI.  The emulated machine's kernel being a real arm64 kernel, what it shows of the AArch32 registers and `PTRACE_GET_SYSCALL_INFO` is the kernel's own.
+- A registration with the `F` flag reaches into containers, as checked: a development container with no emulator of its own, and no registrations visible in it, runs a static arm32 program through the host's.  The registrations of Debian 13's `qemu-user-binfmt` (qemu-user 10.0) carry `OPF`, and Ubuntu's package registers the same way, so the Docker legs reach an emulator the runner registered.
+- Packaging is checked (DESIGN.md §Foreign architecture binaries): CI installs `qemu-user-binfmt`, which every release the CI uses has.
+- What already works, measured before any change of this phase: a static arm32 program runs under the supervisor on x86-64 through the host's emulator, by a host path and from a `--root`, as the design says it should (the emulator is a native process); a static i386 program, which the host runs natively, is refused at the exec path as ENOEXEC.
 
 ### Phase 3: MemBackend + tmpfs mounts
 

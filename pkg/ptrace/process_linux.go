@@ -23,10 +23,10 @@ import (
 
 // cloneArgs returns the clone(2) arguments of the fork-family syscall the registers describe; fork and vfork take none.
 func cloneArgs(regs *ptraceRegs) (flags uint64, parentTID, childTID uintptr) {
-	if regs.nr() != unix.SYS_CLONE {
+	if call, _ := regs.call(); call != unix.SYS_CLONE {
 		return 0, 0, 0
 	}
-	return *regs.arg(0), uintptr(*regs.arg(2)), uintptr(*regs.arg(cloneChildTIDArg))
+	return *regs.arg(0), uintptr(*regs.arg(2)), uintptr(*regs.arg(regs.cloneChildTIDArg()))
 }
 
 func tidBytes(tid simulation.VirtualPID) []byte {
@@ -34,7 +34,7 @@ func tidBytes(tid simulation.VirtualPID) []byte {
 }
 
 // handleForkClone registers a new task at the forking task's PTRACE_EVENT_{FORK,VFORK,CLONE} stop, while the new task has yet to run.
-func (s *supervisor) handleForkClone(ctx context.Context, parentHostPID int, proc *simulation.Process) {
+func (s *supervisor) handleForkClone(ctx context.Context, parentHostPID int, proc *simulation.Process, parent *simulation.TracedThread) {
 	childHostPIDRaw, err := s.ptraceGetEventMsg(parentHostPID)
 	if err != nil {
 		slog.Error("PTRACE_GETEVENTMSG", "pid", parentHostPID, "err", err)
@@ -47,6 +47,7 @@ func (s *supervisor) handleForkClone(ctx context.Context, parentHostPID int, pro
 	var flags uint64
 	var parentTID, childTID uintptr
 	if regs, err := s.ptraceGetRegs(parentHostPID); err == nil {
+		regs.abi = abi(parent.ABI)
 		flags, parentTID, childTID = cloneArgs(regs)
 	} else {
 		slog.Error("PTRACE_GETREGS at fork", "pid", parentHostPID, "err", err)

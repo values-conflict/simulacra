@@ -316,6 +316,8 @@ type TracedThread struct {
 	// RestartArg is the guest's own value of an argument the kernel will run an interrupted call again with, when the supervisor rewrote one that shares its register with the result (arm64's x0): the exit stop cannot put it back, but the signal stop the restart goes through can.  HasRestartArg is false when there is none.
 	RestartArg    SavedArg
 	HasRestartArg bool
+	// ABI is the ABI the thread's syscall in flight entered by: a value only the ptrace backend knows the meaning of, kept for the registers it reads at the stops between that entry and its exit, which say nothing of it themselves.
+	ABI uint8
 	// SavedNr is the guest's syscall number, where the supervisor has the kernel run another for the duration of one (zero otherwise).
 	SavedNr uint64
 
