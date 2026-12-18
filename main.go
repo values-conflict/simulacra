@@ -32,6 +32,7 @@ import (
 const shimFlag = "--there-is-no-spoon"
 
 //go:generate sh -c "go -C .go-tools tool go-licenses report ../... > licenses.csv"
+//go:generate go run gen_isolation.go
 
 // init pins the main goroutine to the main thread, so that no other goroutine runs there: the supervisor's tracer goroutine locks its OS thread and exits to end the simulation, and a locked goroutine that exits on the main thread cannot take the thread with it, which leaves the guests still traced.
 func init() { runtime.LockOSThread() }

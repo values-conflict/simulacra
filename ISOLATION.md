@@ -1,0 +1,173 @@
+# Isolation
+
+Every place where the supervisor uses a resource of the host that guests share, or that a guest's choice could reach, carries an `// ISOLATION:` comment next to it, which says what it uses, which invariant of [DESIGN.md](DESIGN.md)'s "The Isolation Invariant" it was checked against, and why it is safe.  This file is generated from those comments by `go generate` (`gen_isolation.go`): do not edit it, change the comment.  A comment that is missing a part, or cites an invariant that DESIGN.md does not have, makes the generation fail.
+
+41 places.
+
+## the isolation invariant
+
+- `pkg/ptrace/inject_linux.go`, `supervisor.commCall`: native prctl in the guest process.
+  - Checked: it changes only the calling task's own name.
+  - Safe because: the effect is confined to the supervised task.
+
+- `pkg/ptrace/inject_linux.go`, `supervisor.subreaperCall`: native prctl in the initial guest process.
+  - Checked: it changes only which supervised process adopts supervised orphans.
+  - Safe because: the effect is confined to the initial process's own descendants.
+
+- `pkg/ptrace/memopen_linux.go`, `supervisor.handOverCalls`: native mmap in the guest process.
+  - Checked: it maps anonymous memory of the guest's own, which is unmapped again before the guest's syscall is answered.
+  - Safe because: it maps nothing of the host, and what is read from it is read with care for what a thread of the guest could have written there.
+
+- `pkg/ptrace/memopen_linux.go`, `supervisor.handOverCalls`: native socket in the guest process.
+  - Checked: it makes one descriptor of the guest's own, which is closed again before the guest's syscall is answered.
+  - Safe because: nothing is bound, and it is connected only to the supervisor's own listening socket.
+
+- `pkg/ptrace/memopen_linux.go`, `supervisor.handOverCalls`: native connect in the guest process.
+  - Checked: the address is the supervisor's own abstract listening socket, which the supervisor wrote and which no path of the guest's view leads to.
+  - Safe because: the supervisor accepts the one connection it is expecting, from this process, and closes any other.
+
+- `pkg/ptrace/memopen_linux.go`, `supervisor.handOverCalls`: native recvmsg in the guest process.
+  - Checked: it receives, on the guest's own socket, the one description the supervisor sent.
+  - Safe because: the data is waiting already, so it cannot block, and what arrives is a description of the file the guest asked to open.
+
+- `pkg/ptrace/pidfields_linux.go`, `supervisor.handleTimerCreate`: native syscall naming a thread by host ID.
+  - Checked: a timer signals only a thread of the caller's own process.
+  - Safe because: only IDs of supervised tasks resolve, and the kernel requires the thread to be in the caller's thread group.
+
+- `pkg/ptrace/pids_linux.go`, `supervisor.translatePIDs`: native syscall naming a task by host ID.
+  - Checked: no resource shared outside the supervised process tree is modified.
+  - Safe because: only IDs of supervised tasks resolve (outside --pid=host, which asks for host IDs by design).
+
+- `pkg/ptrace/process_linux.go`, `detachKilled`: native PTRACE_DETACH of a supervised task, by the supervisor that traces it.
+  - Checked: only tasks of the simulation are touched.
+  - Safe because: the IDs come from the simulation's own tables, the task has been sent SIGKILL, and the call fails for a task this thread does not trace.
+
+- `pkg/ptrace/process_linux.go`, `startWithUmask`: native umask of the supervisor process.
+  - Checked: a umask is per-process and reaches nothing outside the process.
+  - Safe because: it is put back to 0 before the lock is released, and the value set is the one simulacra itself was started with.
+
+- `pkg/ptrace/process_linux.go`, `supervisor.killGuest`: native SIGKILL from the supervisor.
+  - Checked: only supervised processes are signalled.
+  - Safe because: hostPID comes from the simulation's own process table.
+
+- `pkg/ptrace/proxy_linux.go`, `supervisor.proxySignal`: native kill from the supervisor.
+  - Checked: only supervised processes are signalled.
+  - Safe because: the target is the simulation's own initial process, never a guest-supplied ID.
+
+- `pkg/ptrace/ptrace.go`, `supervisor.applyInitialRlimits`: native prlimit on the initial guest process.
+  - Checked: per-process limits reach nothing outside that process (per-user ones are virtual only).
+  - Safe because: hostPID is the guest process just started.
+
+- `pkg/ptrace/rlimit_linux.go`, `applyRlimit`: native prlimit on a guest process.
+  - Checked: per-process limits reach nothing outside that process (per-user ones are virtual only).
+  - Safe because: target is a supervised process.
+
+- `pkg/ptrace/robust_linux.go`, `nativeHead`: native get_robust_list on a guest thread.
+  - Checked: it only reads, and only a supervised thread.
+  - Safe because: hostTID is the guest thread whose stop is being handled.
+
+- `pkg/ptrace/signals_linux.go`, `supervisor.killMany`: native kill from the supervisor.
+  - Checked: only supervised processes are signalled.
+  - Safe because: targets come from the simulation's own process table, never from a host process group.
+
+- `pkg/ptrace/wait_linux.go`, `forgetIfReaped`: native kill(pid, 0) existence probe.
+  - Checked: signal 0 delivers nothing and modifies nothing.
+  - Safe because: child is a PID the kernel just reported to the guest's own wait.
+
+- `pkg/ptrace/wait_linux.go`, `supervisor.handleWait`: native wait4/waitid on the guest's behalf.
+  - Checked: no resource shared outside the supervised process tree is modified.
+  - Safe because: the kernel only lets a process wait for its own children, all of them supervised, and single PIDs are translated in both directions.
+
+- `pkg/supervisor/run_linux.go`, `protectSupervisor`: native prctl on the supervisor process itself.
+  - Checked: it only removes the ability of other processes to read or write this one.
+  - Safe because: it is per-process, and guests regain the default at execve.
+
+## the supervisor file access rule
+
+- `pkg/ptrace/backing_linux.go`, `backingStore.close`: removal of the supervisor's own directory, by the name it made it with.
+  - Checked: the path is the one the store made, not a guest's.
+  - Safe because: it is a directory this supervisor made, and holds only what it made.
+
+- `pkg/ptrace/backing_linux.go`, `backingStore.fifo`: mkfifo of a name the supervisor chose, in its own directory.
+  - Checked: the name is the store's own counter, not the guest's.
+  - Safe because: a FIFO holds no data, and it is only opened by a guest that the tree's permissions let open it.
+
+- `pkg/ptrace/backing_linux.go`, `backingStore.path`: a directory of the supervisor's own, made in the host's temporary directory.
+  - Checked: nothing of the guest's choosing is in the path.
+  - Safe because: it is made with mode 0700 by the supervisor's user, which is the guest's too, and holds only what the supervisor made in it; it is removed when the supervisor ends.
+
+- `pkg/ptrace/changes_linux.go`, `supervisor.pinChangeable`: O_PATH open of what a guest descriptor or /proc magic link leads to.
+  - Checked: host is what the VFS resolved, or names a descriptor of a supervised task.
+  - Safe because: O_PATH gives no access to the file, which is only examined until it is known to be one the guest may change.
+
+- `pkg/ptrace/changes_linux.go`, `supervisor.recordHandedFiles`: listing of the initial guest process's descriptors through the host's /proc.
+  - Checked: the path is built from the PID of the process just started.
+  - Safe because: only the descriptors' modes and metadata are read.
+
+- `pkg/ptrace/exec_linux.go`, `heldProgram`: stat of a guest descriptor through the host's /proc.
+  - Checked: the path is built from a supervised task ID and a number.
+  - Safe because: it leads only to what the guest already holds open.
+
+- `pkg/ptrace/exec_linux.go`, `openProgram`: open of a program file.
+  - Checked: host is what the VFS resolved, or one of the calling task's own descriptors.
+  - Safe because: opened read-only, without blocking, and only a regular file is read.
+
+- `pkg/ptrace/exec_linux.go`, `sameHostFile`: stat of a host path that a guest program names as its ELF loader.
+  - Checked: nothing is read; the answer only decides whether the kernel's own lookup of the name would reach the file the guest's view holds.
+  - Safe because: when it would not, the kernel is never given that name to look up.
+
+- `pkg/ptrace/exec_linux.go`, `sameHostFile`: stat of the resolved loader.
+  - Checked: resolved is what the VFS resolved.
+  - Safe because: only metadata is read.
+
+- `pkg/ptrace/fds_linux.go`, `supervisor.execFDs`: existence check in the host's /proc for a guest descriptor.
+  - Checked: the path is built from a supervised PID and a tracked descriptor number.
+  - Safe because: nothing is opened or modified.
+
+- `pkg/ptrace/memopen_linux.go`, `guestUmask`: read of the host's /proc for one process.
+  - Checked: the path is built from the ID of a supervised process, not from guest input.
+  - Safe because: nothing is modified, and what is read, a number, decides only the mode a file is made with.
+
+- `pkg/ptrace/memopen_linux.go`, `supervisor.sendDescription`: open of the supervisor's own descriptor through its own /proc, and the descriptors of a socket the supervisor listens on.
+  - Checked: the file is the anonymous memfd the supervisor itself holds for the file the guest asked to open, and the connection is the supervisor's own.
+  - Safe because: what is sent is a file the guest was entitled to open, with the access it asked for and was checked for, to the process that asked, and every descriptor made here is closed in this function.
+
+- `pkg/ptrace/memquota_linux.go`, `guestOffset`: read of the host's /proc for one descriptor of one supervised process.
+  - Checked: the path is built from the ID of a supervised process and one of its descriptors.
+  - Safe because: nothing is modified, and what is read, an offset and the open flags, decides only how much of a write the size limit lets through.
+
+- `pkg/ptrace/pids_linux.go`, `supervisor.isGuestZombie`: read of the host's /proc for one PID.
+  - Checked: the path is built from the supervisor's own PID table, not from guest input.
+  - Safe because: nothing is modified, and nothing read reaches the guest.
+
+- `pkg/ptrace/process_linux.go`, `taskGone`: read of the host's /proc for one task.
+  - Checked: the path is built from the supervisor's own task table, not from guest input.
+  - Safe because: nothing is modified, and nothing read reaches the guest.
+
+- `pkg/ptrace/proxy_linux.go`, `terminalSent`: ioctl on the supervisor's own controlling terminal.
+  - Checked: the path is a constant, not guest input.
+  - Safe because: only the foreground process group is read.
+
+- `pkg/ptrace/ptrace.go`, `taskName`: read of the host's /proc for one task.
+  - Checked: the path is built from the ID of a stopped tracee, not from guest input.
+  - Safe because: nothing is modified, and what is read, a name the guest may choose, goes only to the log.
+
+- `pkg/ptrace/scratch_linux.go`, `newScratchArena`: open of a guest descriptor through the host's /proc.
+  - Checked: the path is built from a supervised PID and the descriptor an injected memfd_create just returned, not from guest input.
+  - Safe because: the file is the anonymous memfd the supervisor itself created.
+
+- `pkg/ptrace/sockets_linux.go`, `supervisor.hostAddress`: O_PATH open of a resolved socket.
+  - Checked: the path is what the VFS resolved.
+  - Safe because: O_PATH gives no access to the file, and the guest is only pointed at this descriptor for one syscall.
+
+- `pkg/ptrace/xattr_linux.go`, `hostXattrNames`: listing the attributes of a resolved file.
+  - Checked: the path is what the VFS resolved.
+  - Safe because: only attribute names are read.
+
+- `pkg/vfs/mem_target.go`, `copyFileUp`: read of the host file a lower layer holds, to copy it into the tree.
+  - Checked: the path is what the VFS resolved.
+  - Safe because: it is opened read-only, and only a regular file is copied.
+
+- `pkg/vfs/resolve.go`, `followByKernel`: stat of a host /proc path that traverses a magic link.
+  - Checked: reached only through a mount that exposes the host's /proc, which is passed through until it is synthesized (phase 6).
+  - Safe because: only metadata is read.
