@@ -153,8 +153,9 @@ func robustLockReleased(mem []byte) bool {
 		syscall.RawSyscall(syscall.SYS_SET_ROBUST_LIST, base, 12, 0)
 		tid <- id
 	}()
-	id := <-tid
-	for i := 0; i < 300 && binary.LittleEndian.Uint32(mem[20:]) == id; i++ {
+	<-tid
+	// until the bit is set, and not until the word is no longer the guest's ID: the supervisor puts the host's in at the thread's exit stop, and the kernel sets the bit after, which on a slow machine is long enough to be seen between
+	for i := 0; i < 300 && binary.LittleEndian.Uint32(mem[20:])&0x40000000 == 0; i++ {
 		time.Sleep(10 * time.Millisecond)
 	}
 	return binary.LittleEndian.Uint32(mem[20:])&0x40000000 != 0 // FUTEX_OWNER_DIED
