@@ -31,6 +31,9 @@
 
 - (Phase 3) best-effort size quotas for `type=bind` mounts (tmpfs already has `size=`)? is the complexity worth it?
 
+- (Phase 3) a program of a tmpfs is run from a copy of it that the supervisor keeps in a private directory of `$TMPDIR` (0700, removed with the supervisor), since the guest's kernel has no path to a memory file, so for as long as the simulation lives its bytes are in a file on the host, which a process of the same user can read, and which is on disk wherever `$TMPDIR` is.  `/dev/shm` is no better where it is mounted `noexec` (Docker's is).  Could it run from memory, by handing the guest a descriptor and turning its `execve` into `execveat(fd, "", ..., AT_EMPTY_PATH)`?  A script would then be told `/dev/fd/N` for its name (and the descriptor would stay open for the interpreter), which the copy does not do: keep the copy, and say so in SECURITY.md, or do the descriptor for ELF files only?
+  - see PHASES.md, Phase 3: "A program that is in the tree runs"
+
 - (Phase 4) the Residual is JSON, so it cannot record a path or attribute name that is not UTF-8, and such writes fail EILSEQ -- keep refusing them, or define an encoding for them (a format version bump)?
 
 - (Phase 5) `SECCOMP_IOCTL_NOTIF_ADDFD` cannot substitute the path of an `open` under `FLAG_CONTINUE` -- keep a `ptrace` stop on syscalls whose paths are substituted?  (The Phase 3 half of this, how a guest gets a descriptor the supervisor holds, is settled: see PHASES.md, Phase 3.)
