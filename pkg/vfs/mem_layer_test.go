@@ -4,6 +4,8 @@ package vfs
 
 import (
 	"io/fs"
+	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 
@@ -675,5 +677,51 @@ func TestReplaceMount(t *testing.T) {
 	}
 	if v.ReplaceMount(m, &Mount{}) {
 		t.Error("ReplaceMount of a mount that is gone = true")
+	}
+}
+
+// a file that the supervisor may not read is copied up if it is empty (a lock file that root made, which a program opens for writing to lock), and refused if it has data, which the guest could not have read
+func TestCopyUpOfAFileThatCannotBeRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads whatever its mode")
+	}
+	lower := t.TempDir()
+	layerTree(t, lower)
+	for name, data := range map[string]string{"empty": "", "secret": "data"} {
+		if err := os.WriteFile(filepath.Join(lower, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(lower, name), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tv := buildTestVFS(t, lower, "", nil, nil)
+	base := tv.V.MountForPath("/")
+	mb, err := mem.New(mem.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { mb.Close() }) //nolint:errcheck
+	base.Layers = append([]Layer{{Mem: mb, Writable: true}}, base.Layers...)
+
+	e, err := tv.V.FindMemEntry("/empty", ResolveOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tv.V.CopyUpToTree(e); err != nil || !e.InTree {
+		t.Fatalf("CopyUpToTree of an empty file that cannot be read = %v, InTree %t", err, e.InTree)
+	}
+	if info, err := mb.Lstat("/empty"); err != nil || info.Size != 0 || info.Mode&0o7777 != 0 {
+		t.Errorf("the copy: %+v, %v", info, err)
+	}
+	e, err = tv.V.FindMemEntry("/secret", ResolveOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tv.V.CopyUpToTree(e); err != syscall.EACCES {
+		t.Errorf("CopyUpToTree of a file with data that cannot be read = %v, want EACCES", err)
+	}
+	if _, err := mb.Lstat("/secret"); err == nil {
+		t.Error("a part of it was left")
 	}
 }

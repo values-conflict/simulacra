@@ -173,9 +173,15 @@ func copyFileUp(tree *mem.Backend, rel string, r *Resolved) (err error) {
 	// Safe because: it is opened read-only, and only a regular file is copied.
 	src, err := os.Open(r.HostPath)
 	if err != nil {
-		return errnoOf(err)
+		// a file that is empty has nothing to read, which is all that its mode can keep from the supervisor (a lock file that root made, `/etc/.pwd.lock`, is one); one that has data the supervisor may not read is not copied, as the guest could not have read it either
+		if !(r.Info.Size() == 0 && (errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM))) {
+			return errnoOf(err)
+		}
+		src = nil
 	}
-	defer src.Close() //nolint:errcheck // read only
+	if src != nil {
+		defer src.Close() //nolint:errcheck // read only
+	}
 	h, _, err := tree.Create(rel, r.Mode&0o7777, r.UID, r.GID, true)
 	if err != nil {
 		return err
@@ -186,6 +192,9 @@ func copyFileUp(tree *mem.Backend, rel string, r *Resolved) (err error) {
 			tree.Unlink(rel) //nolint:errcheck // the part of it that was copied
 		}
 	}()
+	if src == nil {
+		return nil // empty, and made empty
+	}
 	buf := make([]byte, copyBuffer)
 	for off := int64(0); ; {
 		n, rerr := src.ReadAt(buf, off)
