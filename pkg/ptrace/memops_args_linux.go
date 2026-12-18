@@ -61,9 +61,9 @@ func (s *supervisor) memOpOf(ctx *simulation.SyscallCtx, regs *ptraceRegs, nr ui
 	case unix.SYS_MKDIRAT:
 		return memOp{kind: opMkdir, path: vpath, mode: uint32(a[2])}, argsRead
 	case sysMknod:
-		return memOp{kind: opMknod, path: vpath, mode: uint32(a[1]), dev: uint64(a[2])}, argsRead
+		return memOp{kind: opMknod, path: vpath, mode: uint32(a[1]), dev: uint64(a[2]), newFIFO: s.backings.fifo}, argsRead
 	case unix.SYS_MKNODAT:
-		return memOp{kind: opMknod, path: vpath, mode: uint32(a[2]), dev: uint64(a[3])}, argsRead
+		return memOp{kind: opMknod, path: vpath, mode: uint32(a[2]), dev: uint64(a[3]), newFIFO: s.backings.fifo}, argsRead
 	case sysSymlink, unix.SYS_SYMLINKAT:
 		target, errno := readPath(ctx.ReadMem, a[0])
 		if errno != 0 {

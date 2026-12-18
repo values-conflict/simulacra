@@ -351,6 +351,9 @@ type TracedThread struct {
 	// SavedNr is the guest's syscall number, where the supervisor has the kernel run another for the duration of one (zero otherwise).
 	SavedNr uint64
 
+	// OnExit is run with the result of the syscall in flight when it is done, once: what the supervisor has to take back if the kernel does not do what it was set up for (nil if there is none).
+	OnExit func(result int64)
+
 	// PendingSentOne is the guest's sendmmsg vector, while a sendmsg of its first entry stands in for it (zero otherwise).
 	PendingSentOne uintptr
 

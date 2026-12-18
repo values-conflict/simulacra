@@ -53,6 +53,8 @@ type Options struct {
 	NewFile func() (File, error)
 	// Now is the clock the times are taken from; time.Now where nil.
 	Now func() time.Time
+	// RemoveBacking is told the host path of the real FIFO or socket that stood behind a node when the node is gone (SetBacking); os.Remove where nil.
+	RemoveBacking func(host string)
 }
 
 // Info is what a node says of itself: a struct stat, less the device.
@@ -63,6 +65,7 @@ type Info struct {
 	UID, GID            uint32
 	Rdev                uint64 // the device number of a character or block special file, as the creator gave it
 	Whiteout, Opaque    bool   // the node is a deleted name, or a directory that hides what is below it
+	Backing             string // the host path of the real FIFO or socket that stands behind the node, if one does
 	Size                int64
 	Blocks              int64 // 512-byte units, as st_blocks
 	Atime, Mtime, Ctime time.Time
@@ -97,6 +100,7 @@ type node struct {
 	file      File             // a regular file's data, made when first wanted
 	fileMtime time.Time        // the modification time the anonymous file had when it was last asked, so that a change of it, and no other, is a change by a guest
 	opens     int              // handles open on it, so that an unlinked file lives on while one is
+	backing   string           // a FIFO's or socket's real one, of the host, which the guest's kernel is to open or bind
 	linkable  bool             // a file with no name, made so (O_TMPFILE), may be given one
 	xattrs    map[string][]byte
 }
@@ -107,14 +111,15 @@ func (n *node) isLink() bool { return n.mode&unix.S_IFMT == unix.S_IFLNK }
 
 // Backend is one in-memory filesystem.
 type Backend struct {
-	mu      sync.Mutex
-	root    *node
-	nextIno uint64
-	used    int64
-	limit   int64
-	newFile func() (File, error)
-	now     func() time.Time
-	closed  bool
+	mu            sync.Mutex
+	root          *node
+	nextIno       uint64
+	used          int64
+	limit         int64
+	newFile       func() (File, error)
+	now           func() time.Time
+	closed        bool
+	removeBacking func(host string)
 }
 
 // New makes an empty filesystem, whose root directory is as opts say.
@@ -122,7 +127,10 @@ func New(opts Options) (*Backend, error) {
 	if opts.Limit < 0 {
 		return nil, syscall.EINVAL
 	}
-	b := &Backend{limit: opts.Limit, newFile: opts.NewFile, now: opts.Now}
+	b := &Backend{limit: opts.Limit, newFile: opts.NewFile, now: opts.Now, removeBacking: opts.RemoveBacking}
+	if b.removeBacking == nil {
+		b.removeBacking = func(host string) { os.Remove(host) } //nolint:errcheck // it may be gone already
+	}
 	if b.newFile == nil {
 		b.newFile = newMemFile
 	}
@@ -165,6 +173,10 @@ func (b *Backend) Close() error {
 				first = err
 			}
 			n.file = nil
+		}
+		if n.backing != "" {
+			b.removeBacking(n.backing)
+			n.backing = ""
 		}
 		for _, c := range n.children {
 			walk(c)
@@ -300,6 +312,10 @@ func (b *Backend) release(n *node) {
 	if n.nlink > 0 || n.opens > 0 {
 		return
 	}
+	if n.backing != "" {
+		b.removeBacking(n.backing)
+		n.backing = ""
+	}
 	if n.file != nil {
 		n.file.Close() //nolint:errcheck // nothing to do about it
 		n.file = nil
@@ -331,7 +347,7 @@ func (b *Backend) sync(n *node) {
 
 func (b *Backend) info(n *node) Info {
 	b.sync(n)
-	i := Info{Ino: n.ino, Mode: n.mode, Nlink: n.nlink, UID: n.uid, GID: n.gid, Rdev: n.rdev, Atime: n.atime, Mtime: n.mtime, Ctime: n.ctime, Whiteout: n.whiteout, Opaque: n.opaque}
+	i := Info{Ino: n.ino, Mode: n.mode, Nlink: n.nlink, UID: n.uid, GID: n.gid, Rdev: n.rdev, Atime: n.atime, Mtime: n.mtime, Ctime: n.ctime, Whiteout: n.whiteout, Opaque: n.opaque, Backing: n.backing}
 	switch {
 	case n.isDir():
 		i.Size = int64(direntSize * (n.entries() + 2))
@@ -433,6 +449,17 @@ func (b *Backend) Symlink(target, p string, uid, gid uint32) error {
 	}
 	n.target = target
 	return nil
+}
+
+// SetBacking says that the real FIFO or socket at the host path stands behind the node at p, which has to be one, and that it is to be removed with the node.
+func (b *Backend) SetBacking(p, host string) error {
+	return b.onPath(p, func(n *node) error {
+		if t := n.mode & unix.S_IFMT; t != unix.S_IFIFO && t != unix.S_IFSOCK {
+			return syscall.EINVAL
+		}
+		n.backing = host
+		return nil
+	})
 }
 
 // Mknod makes a special file at p: a FIFO, a socket, or a device (which has no behavior here, only a name and a number).  A regular file is made by Create and a directory by Mkdir.

@@ -61,11 +61,13 @@ func (s *supervisor) hostAddress(ctx *simulation.SyscallCtx, regs *ptraceRegs, a
 	case binding && err == nil:
 		return fail(syscall.EADDRINUSE)
 	case binding:
-		return fail(syscall.EROFS) // phase 2: read-only VFS
+		return s.bindInTree(ctx, regs, joinVPath(ctx.Process.CWD(), name), opts)
 	case err != nil:
 		return fail(vfs.ErrnoOf(err))
 	case !r.HasAccessPerm(opts.Creds, 0o222):
 		return fail(syscall.EACCES)
+	case r.HostPath == "" && r.Mem != nil:
+		return fail(syscall.ECONNREFUSED) // a file of a tree that is no socket, or a socket that nothing is bound to
 	case r.HostPath == "":
 		return fail(syscall.ENOENT)
 	case len(r.HostPath) <= sunPathMax:
@@ -81,6 +83,47 @@ func (s *supervisor) hostAddress(ctx *simulation.SyscallCtx, regs *ptraceRegs, a
 	}
 	keepScratch(ctx.Thread, func() { f.Close() }) //nolint:errcheck // nothing was written
 	return unixAddress(fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), f.Fd())), true
+}
+
+// bindInTree makes the socket that a bind to a name in a tree is to make, and returns the address the kernel is to bind: the node of the tree is made now, with the host path of a real socket behind it (see backing_linux.go), which the kernel makes of the bind; and if the bind does not succeed the node is taken back.  A name where no tree can make one is refused as a read-only tree is.
+func (s *supervisor) bindInTree(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string, opts vfs.ResolveOpts) ([]byte, bool) {
+	fail := func(errno syscall.Errno) ([]byte, bool) {
+		s.intercept(ctx.Thread, regs, negErrno(errno))
+		return nil, false
+	}
+	if ctx.Sim.VFS.Reserved(vpath, opts) {
+		return fail(syscall.EACCES)
+	}
+	target, err := ctx.Sim.VFS.CreateTarget(vpath, opts)
+	switch {
+	case err != nil:
+		return fail(vfs.ErrnoOf(err)) // EROFS where no tree takes it
+	case !mayChangeDirectory(opts.Creds, target.Parent):
+		return fail(syscall.EACCES)
+	}
+	host, err := s.backings.path()
+	if err != nil || len(host) > sunPathMax-1 {
+		return fail(syscall.ENAMETOOLONG)
+	}
+	gid := opts.Creds.EGID
+	if target.Parent.Mode&unix.S_ISGID != 0 {
+		gid = target.Parent.GID
+	}
+	mode := 0o777 &^ guestUmask(ctx.Process.HostTGID())
+	if err := target.Mem.Mknod(target.Rel, unix.S_IFSOCK|mode, 0, opts.Creds.EUID, gid); err != nil {
+		return fail(vfs.ErrnoOf(err))
+	}
+	if err := target.Mem.SetBacking(target.Rel, host); err != nil { // coverage exception: it was made a moment ago
+		target.Mem.Unlink(target.Rel) //nolint:errcheck // and so is it taken back
+		return fail(vfs.ErrnoOf(err))
+	}
+	tree, rel := target.Mem, target.Rel
+	ctx.Thread.OnExit = func(result int64) {
+		if result != 0 {
+			tree.Unlink(rel) //nolint:errcheck // the bind failed: there is no socket, and the name is free again
+		}
+	}
+	return unixAddress(host), true
 }
 
 // handleAddress serves the calls that take a socket address in argument i and its length in the next: connect(2), bind(2), and sendto(2).

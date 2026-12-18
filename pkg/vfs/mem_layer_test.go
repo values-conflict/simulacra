@@ -227,7 +227,7 @@ func TestLayerWithNoHostDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := Layer{Mem: mb}
-	if !l.IsMem() || l.hostDir() != "" || l.hostPath("/x", false) != "" || l.hostPath("/x", true) != MemHostPath {
+	if !l.IsMem() || l.hostDir() != "" || l.hostPath("/x", memInfo{info: mem.Info{Mode: unix.S_IFREG}}) != "" || l.hostPath("/x", memInfo{info: mem.Info{Mode: unix.S_IFDIR}}) != MemHostPath || l.hostPath("/x", memInfo{info: mem.Info{Mode: unix.S_IFIFO, Backing: "/real/fifo"}}) != "/real/fifo" {
 		t.Errorf("an in-memory layer has a host path")
 	}
 	if err := l.close(); err != nil {

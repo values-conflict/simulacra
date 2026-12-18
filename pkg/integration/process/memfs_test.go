@@ -188,7 +188,10 @@ int main(void) {
 	FAILS(89, getxattr("/mnt/h", "user.k", buf, sizeof buf), ENODATA);
 	CHECK(90, access("/mnt/h", W_OK) == 0 && access("/mnt/h", R_OK | W_OK) == 0 && access("/mnt/nowhere", F_OK) < 0);
 	close(f);
-	FAILS(91, open("/mnt/fifo", O_RDONLY), ENXIO);
+	// a FIFO has the real one behind it (opened without waiting for a writer, which a blocking open would), and a device has nothing
+	int fifo = open("/mnt/fifo", O_RDONLY | O_NONBLOCK);
+	CHECK(91, fifo >= 0 && fstat(fifo, &st) == 0 && S_ISFIFO(st.st_mode));
+	FAILS(92, open("/mnt/null", O_RDONLY), ENXIO);
 	return 0;
 }
 `
@@ -821,5 +824,127 @@ func TestMemTmpfileOverTheHost(t *testing.T) {
 	runCGuestIn(t, simulation.Config{InMemory: true}, memTmpfileOverlayGuest)
 	if _, err := os.Stat("/usr/simulacra-tmpfile-test"); err == nil {
 		t.Error("the host has the file")
+	}
+}
+
+// A FIFO or a unix socket in a tmpfs is a file of it (stat, listed, removed by unlink, moved by rename) with a real one behind it, for the guest's kernel to open, bind and connect to: a FIFO opens as any does (a blocking open waits for the other end), a socket bound to a name makes a socket there that others connect to, a name that is taken is EADDRINUSE and one that is gone is ENOENT, and a bind that fails leaves no file.
+const memSpecialGuest = `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+#define FAILS(n, call, want) CHECK(n, (call) < 0 && errno == (want))
+
+static struct sockaddr_un addr(const char *path) {
+	struct sockaddr_un a = {.sun_family = AF_UNIX};
+	strcpy(a.sun_path, path);
+	return a;
+}
+
+int main(void) {
+	struct stat st;
+	char buf[16];
+	int status;
+	umask(022);
+
+	// a FIFO: a blocking open waits for the other end, which the kernel does
+	CHECK(10, mkfifo("/mnt/f", 0640) == 0);
+	CHECK(11, stat("/mnt/f", &st) == 0 && S_ISFIFO(st.st_mode) && (st.st_mode & 07777) == 0640);
+	pid_t pid = fork();
+	CHECK(12, pid >= 0);
+	if (pid == 0) {
+		int w = open("/mnt/f", O_WRONLY);
+		if (w < 0 || write(w, "ping", 4) != 4) _exit(60);
+		_exit(0);
+	}
+	int r = open("/mnt/f", O_RDONLY);
+	CHECK(13, r >= 0 && read(r, buf, sizeof buf) == 4 && memcmp(buf, "ping", 4) == 0);
+	CHECK(14, waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	CHECK(150, close(r) == 0);
+	FAILS(15, open("/mnt/f", O_WRONLY | O_NONBLOCK), ENXIO); // nobody reads it now
+	FAILS(16, mkfifo("/mnt/f", 0600), EEXIST);
+	CHECK(17, mknod("/mnt/g", S_IFIFO | 0600, 0) == 0);
+	int g = open("/mnt/g", O_RDWR);
+	CHECK(18, g >= 0 && fstat(g, &st) == 0 && S_ISFIFO(st.st_mode) && st.st_nlink == 1);
+	CHECK(19, unlink("/mnt/f") == 0 && stat("/mnt/f", &st) < 0 && errno == ENOENT);
+
+	// a stream socket, bound to a name, which others connect to
+	struct sockaddr_un a = addr("/mnt/s");
+	int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+	CHECK(20, srv >= 0 && bind(srv, (struct sockaddr *)&a, sizeof a) == 0 && listen(srv, 4) == 0);
+	CHECK(21, stat("/mnt/s", &st) == 0 && S_ISSOCK(st.st_mode) && (st.st_mode & 07777) == 0755);
+	FAILS(22, open("/mnt/s", O_RDONLY), ENXIO);
+	int other = socket(AF_UNIX, SOCK_STREAM, 0);
+	FAILS(23, bind(other, (struct sockaddr *)&a, sizeof a), EADDRINUSE);
+	pid = fork();
+	CHECK(24, pid >= 0);
+	if (pid == 0) {
+		int c = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (c < 0 || connect(c, (struct sockaddr *)&a, sizeof a) != 0 || write(c, "hi", 2) != 2) _exit(61);
+		_exit(0);
+	}
+	int c = accept(srv, 0, 0);
+	CHECK(25, c >= 0 && read(c, buf, sizeof buf) == 2 && memcmp(buf, "hi", 2) == 0);
+	CHECK(26, waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+	// a datagram socket, and a socket that is moved
+	struct sockaddr_un b = addr("/mnt/d");
+	int d = socket(AF_UNIX, SOCK_DGRAM, 0);
+	CHECK(30, d >= 0 && bind(d, (struct sockaddr *)&b, sizeof b) == 0);
+	int e = socket(AF_UNIX, SOCK_DGRAM, 0);
+	CHECK(31, sendto(e, "x", 1, 0, (struct sockaddr *)&b, sizeof b) == 1 && recv(d, buf, sizeof buf, 0) == 1);
+	CHECK(32, rename("/mnt/d", "/mnt/dd") == 0);
+	struct sockaddr_un moved = addr("/mnt/dd");
+	CHECK(33, sendto(e, "y", 1, 0, (struct sockaddr *)&moved, sizeof moved) == 1 && recv(d, buf, sizeof buf, 0) == 1 && buf[0] == 'y');
+	FAILS(34, sendto(e, "z", 1, 0, (struct sockaddr *)&b, sizeof b), ENOENT);
+
+	// removed, the name is gone and free; the socket that was bound to it goes on
+	CHECK(40, unlink("/mnt/s") == 0);
+	int late = socket(AF_UNIX, SOCK_STREAM, 0);
+	FAILS(41, connect(late, (struct sockaddr *)&a, sizeof a), ENOENT);
+	int again = socket(AF_UNIX, SOCK_STREAM, 0);
+	CHECK(42, bind(again, (struct sockaddr *)&a, sizeof a) == 0);
+
+	// what is no socket to connect to
+	struct sockaddr_un fifo = addr("/mnt/g");
+	int k = socket(AF_UNIX, SOCK_STREAM, 0);
+	FAILS(50, connect(k, (struct sockaddr *)&fifo, sizeof fifo), ECONNREFUSED);
+	CHECK(51, mknod("/mnt/m", S_IFSOCK | 0600, 0) == 0);
+	struct sockaddr_un made = addr("/mnt/m");
+	FAILS(52, connect(k, (struct sockaddr *)&made, sizeof made), ECONNREFUSED); // nothing is bound to it
+
+	// a bind that the kernel refuses leaves no file behind it
+	struct sockaddr_un zz = addr("/mnt/zz");
+	FAILS(60, bind(srv, (struct sockaddr *)&zz, sizeof zz), EINVAL); // it is bound already
+	CHECK(61, stat("/mnt/zz", &st) < 0 && errno == ENOENT);
+
+	// where nothing can be made
+	struct sockaddr_un host = addr("/usr/zz");
+	FAILS(70, bind(other, (struct sockaddr *)&host, sizeof host), EROFS);
+	return 0;
+}
+`
+
+func TestMemFifosAndSockets(t *testing.T) {
+	store := t.TempDir()
+	t.Setenv("TMPDIR", store) // where the supervisor makes its directory for the real ones
+	runCGuestIn(t, tmpfsConfig(), memSpecialGuest)
+	entries, err := os.ReadDir(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "simulacra-") {
+			t.Errorf("the supervisor left %s behind", e.Name())
+		}
 	}
 }

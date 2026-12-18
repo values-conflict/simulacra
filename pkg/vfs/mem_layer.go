@@ -73,14 +73,17 @@ func (l Layer) close() error {
 	return l.Backend.Close()
 }
 
-// hostPath is the host path of rel in the layer, which is what the guest's kernel opens for it: none for an in-memory layer's regular files (whose data is a descriptor of the supervisor's, handed to the guest), and the host's root for its directories.
-func (l Layer) hostPath(rel string, isDir bool) string {
+// hostPath is the host path of rel in the layer, which is what the guest's kernel opens for it (info is what the layer says of it): none for an in-memory layer's regular files (whose data is a descriptor of the supervisor's, handed to the guest), the host's root for its directories, and for a FIFO or socket the real one that stands behind it, if one does.
+func (l Layer) hostPath(rel string, info fs.FileInfo) string {
 	switch {
 	case l.Mem == nil:
 		return joinHostPath(l.Backend.Dir(), rel)
-	case isDir:
+	case info.IsDir():
 		return MemHostPath
 	default:
+		if m, ok := info.(memInfo); ok {
+			return m.info.Backing
+		}
 		return ""
 	}
 }

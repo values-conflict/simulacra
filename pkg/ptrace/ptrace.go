@@ -83,6 +83,7 @@ type supervisor struct {
 
 	// descriptors is the listening socket for the descriptors given to guests
 	descriptors descriptorSocket
+	backings    backingStore // the real FIFOs and sockets behind those of an in-memory tree
 
 	queuedInjections sync.Map // calls a handler has asked to have run before the syscall it is serving -- key: host TID (int); value: func(*injection) []injectedCall
 	arenas           sync.Map // scratch memory of each task's image -- key: host TID (int); value: *scratchArena
@@ -132,6 +133,7 @@ func run(ctx context.Context, sim *simulation.Simulation, preRaiseRlimits [16]un
 	}
 
 	defer s.closeDescriptorSocket()
+	defer s.backings.close()
 
 	waits.join()
 	defer waits.leave()
@@ -895,6 +897,10 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 
 // finishVFSExit applies the exit-stop bookkeeping of open (recording the new descriptor) and of dup(2).
 func (s *supervisor) finishVFSExit(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, regs *ptraceRegs) {
+	if f := thread.OnExit; f != nil {
+		thread.OnExit = nil
+		f(int64(regs.result()))
+	}
 	if thread.PendingOpenRecord {
 		result := int64(regs.result())
 		if thread.HasPendingRaxRewrite { // an open the supervisor served itself: the descriptor it gave the guest is the result

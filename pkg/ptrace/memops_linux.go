@@ -7,6 +7,7 @@
 package ptrace
 
 import (
+	"os"
 	"strings"
 	"syscall"
 	"time"
@@ -57,6 +58,8 @@ type memOp struct {
 
 	held     *mem.Handle // the file that a link of opLinkHeld is a name for, and the tree it is in
 	heldTree *mem.Backend
+
+	newFIFO func() (string, error) // makes the real FIFO behind the FIFO of a mknod, if there is to be one
 }
 
 const utimeNow, utimeOmit = (1 << 30) - 1, (1 << 30) - 2
@@ -327,7 +330,20 @@ func makeEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, umask uint32, op memOp) (
 	default:
 		return true, syscall.EINVAL
 	}
-	return true, errnoOf(target.Mem.Mknod(target.Rel, op.mode&(unix.S_IFMT|0o7777)&^umask, op.dev, creds.EUID, gid))
+	var host string // the real FIFO that is behind a guest's, for its kernel to open
+	if op.mode&unix.S_IFMT == unix.S_IFIFO && op.newFIFO != nil {
+		if host, err = op.newFIFO(); err != nil {
+			return true, syscall.EIO
+		}
+	}
+	err = target.Mem.Mknod(target.Rel, op.mode&(unix.S_IFMT|0o7777)&^umask, op.dev, creds.EUID, gid)
+	if err == nil && host != "" {
+		err = target.Mem.SetBacking(target.Rel, host)
+	}
+	if err != nil && host != "" {
+		os.Remove(host) //nolint:errcheck // it was made a moment ago
+	}
+	return true, errnoOf(err)
 }
 
 // linkEntry makes op.path2 another name of the file op.path, which has to be in the same tree (an entry of a layer below is copied into it).

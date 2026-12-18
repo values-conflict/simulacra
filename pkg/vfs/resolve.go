@@ -530,7 +530,7 @@ func (v *VirtualFS) finalize(hit *layerHit, m *Mount, rel, p string, opts Resolv
 		r.SymlinkTarget = tgt
 	}
 
-	r.HostPath = layer.hostPath(rel, hit.Info.IsDir())
+	r.HostPath = layer.hostPath(rel, hit.Info)
 	return r, nil
 }
 
