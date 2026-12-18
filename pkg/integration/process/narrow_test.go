@@ -119,3 +119,71 @@ func runNarrow(t *testing.T, path string, arch uint32) int {
 	}
 	return result.ExitCode
 }
+
+// goProgram is a static Go program that needs what a real one does of its runtime and of the kernel: threads (a locked goroutine takes a thread of its own), signals, files, and the process ID it is given.  It exits with a status that says what failed.
+const goProgram = `package main
+
+import (
+	"os"
+	"runtime"
+	"sync"
+	"syscall"
+)
+
+func main() {
+	if os.Getpid() != 1 {
+		os.Exit(10)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runtime.LockOSThread()
+			if syscall.Gettid() <= 0 {
+				os.Exit(11)
+			}
+			runtime.Gosched()
+		}()
+	}
+	wg.Wait()
+	f, err := os.Open(os.Args[0])
+	if err != nil {
+		os.Exit(12)
+	}
+	var magic [4]byte
+	if _, err := f.Read(magic[:]); err != nil || string(magic[:]) != "\x7fELF" {
+		os.Exit(13)
+	}
+	os.Exit(0)
+}
+`
+
+// A real static 32-bit Go program runs: its runtime starts threads, installs a handler for every signal, reads files, and asks for its process ID, all through the 32-bit ABI's table and the handlers that serve it.
+func TestStaticGoProgram32(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("no Go toolchain to build the guest with")
+	}
+	goarch, arch := "386", uint32(unix.AUDIT_ARCH_I386)
+	if runtime.GOARCH == "arm64" {
+		goarch, arch = "arm", unix.AUDIT_ARCH_ARM
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(goProgram), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module guest\n\ngo 1.21\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "guest")
+	build := exec.Command(goBin, "build", "-o", path, ".")
+	build.Dir = dir
+	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+goarch, "GOARM=7", "GOFLAGS=-mod=mod", "GOTOOLCHAIN=local")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("cannot build the guest: %v\n%s", err, out)
+	}
+	if got := runNarrow(t, path, arch); got != 0 {
+		t.Errorf("exit status %d, want 0 (10: process ID, 11: thread ID, 12: open, 13: read; others: the runtime itself)", got)
+	}
+}

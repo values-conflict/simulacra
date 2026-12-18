@@ -13,6 +13,8 @@ const (
 	sysChown
 	sysCreat
 	sysDup2
+	sysEpollWait
+	sysFork
 	sysFutimesat
 	sysGetdents
 	sysGetpgrp
@@ -31,4 +33,5 @@ const (
 	sysUselib
 	sysUtime
 	sysUtimes
+	sysVfork
 )

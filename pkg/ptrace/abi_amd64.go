@@ -30,3 +30,23 @@ func abiOf(arch uint32, nr uintptr) (abi, bool) {
 	}
 	return abiNative, false
 }
+
+// the calls only the i386 ABI has, which have no native call to stand for: they get numbers of their own, no syscall's
+const (
+	callSetThreadArea = 0x7ffe0000 + iota
+	callGetThreadArea
+)
+
+// archNarrowRows are the calls the i386 ABI has that others do not.
+var archNarrowRows = []narrowRow{
+	{"set_thread_area", callSetThreadArea},
+	{"get_thread_area", callGetThreadArea},
+}
+
+// archNumberedRows are calls with a number and no name in the tables.
+var archNumberedRows []numberedRow
+
+// archNarrowPassthrough reports whether call, one of archNarrowRows, passes through: a task loads its own thread-local storage descriptor, which reaches nothing outside it.
+func archNarrowPassthrough(call uintptr) bool {
+	return call == callSetThreadArea || call == callGetThreadArea
+}

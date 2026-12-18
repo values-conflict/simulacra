@@ -142,7 +142,7 @@ Implementation -- see DESIGN.md §Architectures and ABIs for the specification:
 
 ### Phase 2.75: 32-bit and foreign-architecture guests
 
-**Status:** in progress: i386 programs run on x86-64, and arm32 programs (ARM and Thumb) on arm64, through the table of their ABI for the calls that need no handler to read the guest's memory (what the allow list passes, the process IDs, `read` and `write`), and every other call is refused ENOSYS, so each handler joins as it is made to read through the ABI.  arm32 runs natively only on the emulated arm64 development machine, so its tests skip in CI.  Not started: the guest-memory access through the ABI, the handlers that need it, and the emulator route.
+**Status:** in progress: i386 programs run on x86-64, and arm32 programs (ARM and Thumb) on arm64, through the table of their ABI, and a static Go program of each (threads, signals, files, epoll) runs.  A handler serves the 32-bit ABIs only once it has been reviewed for what it reads of the guest (`pkg/ptrace/dispatch_linux.go`): those that read only plain arguments serve them now, and the calls of the rest are refused ENOSYS until they are made to read through the ABI.  arm32 runs natively only on the emulated arm64 development machine, so its tests skip in CI.  Not started: the guest-memory access through the ABI (the structures `stat`, `wait4`, `sigaction`, the socket calls and the like need), and the emulator route.
 
 Numbered 2.75 for the same reason as 2.5.
 

@@ -60,13 +60,13 @@ func TestI386ProgramRuns(t *testing.T) {
 	}
 }
 
-// A call the supervisor has no row for is refused, where the kernel would have run it: open(NULL) would have failed EFAULT, so ENOSYS shows it did not get there.  The same for a number that names nothing.
+// A call the supervisor has no row for is refused, where the kernel would have run it: mkdir(NULL) would have failed EFAULT, so ENOSYS shows it did not get there.  The same for a number that names nothing.
 func TestI386CallsWithoutARowAreRefused(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 		nr   uint32
 	}{
-		{"open", 5},
+		{"mkdir", 39},
 		{"mount", 21},
 		{"no such call", 1000},
 	} {
@@ -156,5 +156,22 @@ int main(void) { execl("` + target + `", "` + target + `", (char *)0); return 99
 	}
 	if result.ExitCode != 1 {
 		t.Errorf("exit status %d, want 1: the 32-bit program's getpid, the guest's own PID", result.ExitCode)
+	}
+}
+
+// A call with a row whose handler has not been made to read the guest through the ABI is refused too, where the kernel would have run it: mapping a file is the native handler's, and only an anonymous mapping passes without it.  mmap2 of descriptor 0 would have failed or succeeded in the kernel, not with ENOSYS.
+func TestI386FileMappingIsRefused(t *testing.T) {
+	path := i386Program(t, func(uint32) []byte {
+		return join(
+			movEAX(192), xorEBXEBX, movECX(4096), movEDX(1), // mmap2(0, 4096, PROT_READ,
+			[]byte{0xbe, 2, 0, 0, 0},  // mov esi, MAP_PRIVATE
+			[]byte{0x31, 0xff},        // xor edi, edi: descriptor 0
+			[]byte{0x31, 0xed}, int80, // xor ebp, ebp: offset 0
+			negEAX, movEBXEAX,
+			movEAX(exitGroupNR), int80,
+		)
+	}, "")
+	if got, want := runI386(t, path), int(syscall.ENOSYS); got != want {
+		t.Errorf("exit status %d, want ENOSYS (%d)", got, want)
 	}
 }

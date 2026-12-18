@@ -92,13 +92,13 @@ func TestArm32ThumbProgramRuns(t *testing.T) {
 	}
 }
 
-// A call the supervisor has no row for is refused, where the kernel would have run it: open(NULL) would have failed EFAULT, so ENOSYS shows it did not get there.  The same for a number that names nothing.
+// A call the supervisor has no row for is refused, where the kernel would have run it: mkdir(NULL) would have failed EFAULT, so ENOSYS shows it did not get there.  The same for a number that names nothing.
 func TestArm32CallsWithoutARowAreRefused(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 		nr   uint32
 	}{
-		{"open", 5},
+		{"mkdir", 39},
 		{"mount", 21},
 		{"no such call", 1000},
 	} {
@@ -183,5 +183,20 @@ int main(void) { execl("` + target + `", "` + target + `", (char *)0); return 99
 	}
 	if result.ExitCode != 1 {
 		t.Errorf("exit status %d, want 1: the 32-bit program's getpid, the guest's own PID", result.ExitCode)
+	}
+}
+
+// A call with a row whose handler has not been made to read the guest through the ABI is refused too, where the kernel would have run it: mapping a file is the native handler's, and only an anonymous mapping passes without it.  mmap2 of descriptor 0 would have failed or succeeded in the kernel, not with ENOSYS.
+func TestArm32FileMappingIsRefused(t *testing.T) {
+	path := armProgram(t, func(uint32) []uint32 {
+		return []uint32{
+			mov0, 0xe3011000, mov2 | 1, 0xe3a03002, 0xe3a04000, 0xe3a05000, // mmap2(0, 4096, PROT_READ, MAP_PRIVATE, 0, 0)
+			movw7(192), svc,
+			rsbR0,
+			mov7 | exitGroup, svc,
+		}
+	}, "")
+	if got, want := runArm32(t, path), int(syscall.ENOSYS); got != want {
+		t.Errorf("exit status %d, want ENOSYS (%d)", got, want)
 	}
 }

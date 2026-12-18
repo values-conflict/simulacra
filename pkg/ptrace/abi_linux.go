@@ -77,28 +77,77 @@ func (s *supervisor) refuseEntry(hostPID int, thread *simulation.TracedThread, r
 	s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 }
 
+// narrowRow pairs a call of a 32-bit ABI, by the kernel's name for it, with the call of the native ABI it stands for.
+type narrowRow struct {
+	name string
+	call uintptr
+}
+
+// numberedRow is a row for a call that has no name in the tables x/sys generates (ARM's private calls), by its number.
+type numberedRow struct {
+	nr   uintptr
+	call uintptr
+}
+
 // narrowRows are the calls of the 32-bit ABI the supervisor serves, each with the call of the native ABI it stands for: the name every handler and the allow list know it by.  A call with no row is refused ENOSYS (§Architectures and ABIs): nothing is passed through for lack of a table.
 //
 // A row is a decision that the two calls take their arguments in the same places wherever a handler or the allow list's condition looks, and that what a handler reads or writes in the guest's memory is the same: a name is not enough to go by (i386 `mmap` takes a pointer to its arguments, where x86-64's takes them in registers, and `mmap2` is the one that matches).  So a call joins when the handler it reaches has been made to read the guest through the ABI (Phase 2.75), or when none touches it: the allow list's, and the few unclassified calls that go by the unknown-syscall policy.  The names are the kernel's, and each has been checked in every 32-bit ABI served (i386 and arm32 number the same names, and take these in the same places).
 //
 // The first row of a call is the number the supervisor uses to run it.
-var narrowRows = []struct {
-	name string
-	call uintptr
-}{
+var narrowRows = []narrowRow{
 	// the supervisor's answers to what a task knows of itself
 	{"getpid", unix.SYS_GETPID},
 	{"getppid", unix.SYS_GETPPID},
 	{"gettid", unix.SYS_GETTID},
+	{"set_tid_address", unix.SYS_SET_TID_ADDRESS},
+
+	// descriptors, whose handlers read nothing of the guest's memory that an ABI lays out
+	{"open", sysOpen},
+	{"openat", unix.SYS_OPENAT},
+	{"close", unix.SYS_CLOSE},
+	{"dup", unix.SYS_DUP},
+	{"dup2", sysDup2},
+	{"dup3", unix.SYS_DUP3},
+	{"fcntl64", unix.SYS_FCNTL},
+	{"fcntl", unix.SYS_FCNTL},
+	{"getdents64", unix.SYS_GETDENTS64},
+
+	// tasks
+	{"clone", unix.SYS_CLONE},
+	{"fork", sysFork},
+	{"vfork", sysVfork},
+	{"kill", unix.SYS_KILL},
+	{"tkill", unix.SYS_TKILL},
+	{"tgkill", unix.SYS_TGKILL},
+	{"sched_getaffinity", unix.SYS_SCHED_GETAFFINITY},
+	{"sched_setaffinity", unix.SYS_SCHED_SETAFFINITY},
+	{"prlimit64", unix.SYS_PRLIMIT64},
 
 	// what the supervisor runs in a task itself when a new image starts (injection): a row gives the call its number and no more, so a guest that makes one of them is still refused until a handler is made to read it
 	{"prctl", unix.SYS_PRCTL},
 	{"memfd_create", unix.SYS_MEMFD_CREATE},
-	{"close", unix.SYS_CLOSE},
 
-	// not classified for any ABI yet, so under the unknown-syscall policy as they are natively
+	// not classified for any ABI yet, so under the unknown-syscall policy as they are natively: the kernel reads whatever structures they take
 	{"read", unix.SYS_READ},
 	{"write", unix.SYS_WRITE},
+	{"readv", unix.SYS_READV},
+	{"writev", unix.SYS_WRITEV},
+	{"pread64", unix.SYS_PREAD64},
+	{"pwrite64", unix.SYS_PWRITE64},
+	{"pipe2", unix.SYS_PIPE2},
+	{"epoll_create1", unix.SYS_EPOLL_CREATE1},
+	{"epoll_ctl", unix.SYS_EPOLL_CTL},
+	{"epoll_wait", sysEpollWait},
+	{"epoll_pwait", unix.SYS_EPOLL_PWAIT},
+	{"eventfd2", unix.SYS_EVENTFD2},
+	{"uname", unix.SYS_UNAME},
+	{"rt_sigaction", unix.SYS_RT_SIGACTION},
+	{"rt_sigprocmask", unix.SYS_RT_SIGPROCMASK},
+	{"rt_sigpending", unix.SYS_RT_SIGPENDING},
+	{"clock_gettime", unix.SYS_CLOCK_GETTIME},
+	{"clock_gettime64", unix.SYS_CLOCK_GETTIME},
+	{"gettimeofday", unix.SYS_GETTIMEOFDAY},
+	{"getrandom", unix.SYS_GETRANDOM},
 
 	// the allow list's: memory, thread plumbing, sleeping, signal returns, and exit
 	{"brk", unix.SYS_BRK},
@@ -111,6 +160,8 @@ var narrowRows = []struct {
 	{"futex_time64", unix.SYS_FUTEX},
 	{"sched_yield", unix.SYS_SCHED_YIELD},
 	{"nanosleep", unix.SYS_NANOSLEEP},
+	{"clock_getres", unix.SYS_CLOCK_GETRES},
+	{"clock_getres_time64", unix.SYS_CLOCK_GETRES},
 	{"restart_syscall", unix.SYS_RESTART_SYSCALL},
 	{"rt_sigreturn", unix.SYS_RT_SIGRETURN},
 	{"sigreturn", unix.SYS_RT_SIGRETURN},
@@ -125,15 +176,21 @@ var (
 )
 
 func init() {
-	for _, row := range narrowRows {
+	add := func(nr, call uintptr) {
+		narrowToCall[nr] = call
+		if _, taken := callToNarrow[call]; !taken {
+			callToNarrow[call] = nr
+		}
+	}
+	for _, row := range append(narrowRows[:len(narrowRows):len(narrowRows)], archNarrowRows...) {
 		nr, ok := narrowNumbers[row.name]
 		if !ok {
 			panic(fmt.Sprintf("narrowRows: the 32-bit ABI has no call %q", row.name))
 		}
-		narrowToCall[nr] = row.call
-		if _, taken := callToNarrow[row.call]; !taken {
-			callToNarrow[row.call] = nr
-		}
+		add(nr, row.call)
+	}
+	for _, row := range archNumberedRows {
+		add(row.nr, row.call)
 	}
 }
 
@@ -148,3 +205,6 @@ func narrowNumber(call uintptr) (uintptr, bool) {
 	nr, ok := callToNarrow[call]
 	return nr, ok
 }
+
+// isNarrow reports whether the syscall in flight entered by a 32-bit ABI.
+func isNarrow(ctx *simulation.SyscallCtx) bool { return abi(ctx.Thread.ABI) != abiNative }

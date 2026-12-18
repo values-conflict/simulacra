@@ -35,9 +35,11 @@ static char hostfile[] = HOSTFILE;
 int main(void) {
 	WANT(open(hostfile, O_RDONLY), ENOENT);
 
-	/* the 32-bit entry numbers its calls differently, and what enters by it is read through the i386 table: open has no row yet, so it is refused and never reaches the host file, where x86-64's table would have had 5 name a call of its own; getpid has one, and is answered as the guest's own */
+	/* the 32-bit entry numbers its calls differently, and what enters by it is read through the i386 table: open (5 there) is served by the same VFS as the 64-bit one, so the host file is as out of reach, where a read of the number as x86-64's would have made it some other call; getpid is answered as the guest's own, and mount (21 there, access on x86-64) has no row and is refused */
 	long r = int80(5 /* open */, (long)hostfile, O_RDONLY, 0);
-	if (r != -ENOSYS) { fprintf(stderr, "int 0x80 open = %ld\n", r); return 1; }
+	if (r != -ENOENT) { fprintf(stderr, "int 0x80 open = %ld\n", r); return 1; }
+	r = int80(21 /* mount */, 0, 0, 0);
+	if (r != -ENOSYS) { fprintf(stderr, "int 0x80 mount = %ld\n", r); return 1; }
 	r = int80(20 /* getpid */, 0, 0, 0);
 	if (r != 1) { fprintf(stderr, "int 0x80 getpid = %ld\n", r); return 1; }
 	WANT(syscall(0x40000000 | SYS_getpid), ENOSYS); /* x32 */

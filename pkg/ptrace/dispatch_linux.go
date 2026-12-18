@@ -1,0 +1,288 @@
+//go:build linux
+
+// The dispatcher: which handler serves each call, and for which ABIs.  A handler is keyed by the call it serves, named by its number in the build's native ABI whichever ABI the guest entered by (a 32-bit call is translated to it, §Architectures and ABIs), and says whether it serves the 32-bit ABIs.  Handlers read the guest's memory as the native ABI lays it out, so one that has not been made to read through the ABI must not serve a 32-bit call: it would read a 32-bit program's structures at the wrong offsets.  Each joins when it has been reviewed for what it reads and writes, and a call with a handler that has not is refused ENOSYS.
+
+package ptrace
+
+import (
+	"fmt"
+	"log/slog"
+	"syscall"
+
+	"github.com/values-conflict/simulacra/pkg/seccomp"
+	"github.com/values-conflict/simulacra/pkg/simulation"
+	"golang.org/x/sys/unix"
+)
+
+// serves is which ABIs a handler serves.
+type serves uint8
+
+const (
+	nativeOnly   serves = iota // the native ABI's: it reads the guest's memory as that lays it out, or has not been looked at for another
+	allABIs                    // every ABI's: it reads nothing of the guest's memory that an ABI lays out, or reads it through the ABI
+	narrowIfPass               // the native ABI's, and a 32-bit call only where the allow list passes it without a handler: what the handler is there for is refused
+)
+
+type handlerFunc func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs)
+
+type handler struct {
+	fn   handlerFunc
+	abis serves
+}
+
+var handlers = map[uintptr]handler{}
+
+// serve registers fn for calls.
+func serve(abis serves, fn handlerFunc, calls ...uintptr) {
+	for _, call := range calls {
+		if _, dup := handlers[call]; dup {
+			panic(fmt.Sprintf("two handlers for call %d", call))
+		}
+		handlers[call] = handler{fn, abis}
+	}
+}
+
+func init() {
+	serve(allABIs, (*supervisor).handleOwnIDs, unix.SYS_GETPID, unix.SYS_GETPPID, unix.SYS_GETTID)
+
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		// Passthrough (let kernel register clear_child_tid), then rewrite RAX to virtualTID at exit -- we reuse HasPendingRaxRewrite for this
+		ctx.Thread.HasPendingRaxRewrite = true
+		ctx.Thread.PendingRax = uint64(ctx.Process.VirtualTID())
+	}, unix.SYS_SET_TID_ADDRESS)
+
+	serve(allABIs, (*supervisor).handlePrctl, unix.SYS_PRCTL)
+	serve(allABIs, (*supervisor).handleKill, unix.SYS_KILL)
+
+	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		ctx.Thread.PendingSiginfo = ctx.Args[1] // collected signals never reach a delivery stop
+	}, unix.SYS_RT_SIGTIMEDWAIT)
+
+	serve(nativeOnly, (*supervisor).handleCapability, unix.SYS_CAPGET, unix.SYS_CAPSET)
+
+	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		if s.handleSend(ctx, regs) {
+			s.handleSendHeader(ctx, regs)
+		}
+	}, unix.SYS_SENDMSG, unix.SYS_SENDMMSG)
+
+	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.handleAddress(ctx, regs, 1, false)
+	}, unix.SYS_CONNECT)
+
+	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.handleAddress(ctx, regs, 1, true)
+	}, unix.SYS_BIND)
+
+	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.handleAddress(ctx, regs, 4, false)
+	}, unix.SYS_SENDTO)
+
+	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.handleRecv(ctx)
+	}, unix.SYS_RECVMSG, unix.SYS_RECVMMSG)
+
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		// priority-inheritance lock words hold virtual TIDs, which the kernel would resolve as host threads: report the operations as unsupported (the C library then refuses to create such mutexes)
+		if !ctx.Sim.RootPIDNS.Identity() && seccomp.IsPriorityInheritanceFutex(ctx.Args) {
+			s.intercept(ctx.Thread, regs, negErrno(syscall.ENOSYS))
+		}
+	}, unix.SYS_FUTEX)
+
+	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.handlePriority(ctx, regs, prioSelectors)
+	}, unix.SYS_GETPRIORITY, unix.SYS_SETPRIORITY)
+
+	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.handlePriority(ctx, regs, ioprioSelectors)
+	}, unix.SYS_IOPRIO_GET, unix.SYS_IOPRIO_SET)
+
+	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		ctx.Thread.PendingPID = &simulation.PendingPID{Group: true}
+	}, sysGetpgrp, unix.SYS_SETSID)
+
+	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.translatePIDs(ctx, regs, firstArg)
+		ctx.Thread.PendingPID = &simulation.PendingPID{Group: true}
+	}, unix.SYS_GETPGID, unix.SYS_GETSID)
+
+	serve(nativeOnly, (*supervisor).handleTimerCreate, unix.SYS_TIMER_CREATE)
+
+	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		// pid -1 with a CPU watches every process on it, the host's included; with PERF_FLAG_PID_CGROUP the "PID" is a file descriptor for a cgroup, which is the host's.  Neither names a task, so no translation can confine them
+		if int32(ctx.Args[1]) == -1 || ctx.Args[4]&unix.PERF_FLAG_PID_CGROUP != 0 {
+			s.intercept(ctx.Thread, regs, negErrno(syscall.EACCES))
+			return
+		}
+		s.translatePIDs(ctx, regs, pidSyscalls[ctx.Nr])
+	}, unix.SYS_PERF_EVENT_OPEN)
+
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		// MADV_HWPOISON and MADV_SOFT_OFFLINE inject memory errors into whatever page they name, a host page, and need only the supervisor's CAP_SYS_ADMIN to work: the guest's own would be virtual
+		if advice := int32(ctx.Args[2]); advice == madvHWPoison || advice == madvSoftOffline {
+			s.intercept(ctx.Thread, regs, negErrno(syscall.EPERM))
+		}
+	}, unix.SYS_MADVISE)
+
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.intercept(ctx.Thread, regs, negErrno(syscall.EPERM)) // needs fd injection (Phase 8)
+	}, unix.SYS_PIDFD_GETFD)
+
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.intercept(ctx.Thread, regs, negErrno(syscall.ENOSYS)) // a ring does its I/O where no syscall stop sees it
+	}, unix.SYS_IO_URING_SETUP)
+
+	serve(nativeOnly, (*supervisor).handleWait, unix.SYS_WAIT4, unix.SYS_WAITID)
+	serve(allABIs, (*supervisor).handleClone, unix.SYS_CLONE)
+	serve(nativeOnly, (*supervisor).handleUnshare, unix.SYS_UNSHARE)
+	serve(nativeOnly, (*supervisor).handleSetns, unix.SYS_SETNS)
+
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.redirectHarmless(regs)
+		ctx.Thread.HasPendingRaxRewrite = true
+		ctx.Thread.PendingRax = negErrno(syscall.ENOSYS)
+	}, unix.SYS_CLONE3)
+
+	serve(nativeOnly, (*supervisor).handleGetrlimit, unix.SYS_GETRLIMIT)
+	serve(nativeOnly, (*supervisor).handleSetrlimit, unix.SYS_SETRLIMIT)
+	serve(allABIs, (*supervisor).handlePrlimit64, unix.SYS_PRLIMIT64)
+
+	// VFS read-side (phase 2): fakeroot IDs, stat synthesis, openat/getdents/readlink/execve
+	serve(nativeOnly, (*supervisor).handleGetID, unix.SYS_GETUID, unix.SYS_GETEUID, unix.SYS_GETGID, unix.SYS_GETEGID)
+	serve(nativeOnly, (*supervisor).handleGetres, unix.SYS_GETRESUID, unix.SYS_GETRESGID)
+	serve(nativeOnly, (*supervisor).handleGetgroups, unix.SYS_GETGROUPS)
+	serve(nativeOnly, (*supervisor).handleSetID,
+		unix.SYS_SETUID, unix.SYS_SETGID, unix.SYS_SETREUID, unix.SYS_SETREGID,
+		unix.SYS_SETRESUID, unix.SYS_SETRESGID, unix.SYS_SETFSUID, unix.SYS_SETFSGID)
+	serve(nativeOnly, (*supervisor).handleSetgroups, unix.SYS_SETGROUPS)
+
+	serve(nativeOnly, (*supervisor).handleNewfstatat, unix.SYS_NEWFSTATAT)
+	serve(nativeOnly, (*supervisor).handleStatx, unix.SYS_STATX)
+	serve(nativeOnly, (*supervisor).handleStatLegacy, sysStat, sysLstat)
+	serve(nativeOnly, (*supervisor).handleFstat, unix.SYS_FSTAT)
+	serve(nativeOnly, (*supervisor).handleReadlink, sysReadlink, unix.SYS_READLINKAT)
+	serve(allABIs, (*supervisor).handleOpen, sysOpen)
+	serve(allABIs, (*supervisor).handleOpenat, unix.SYS_OPENAT)
+	serve(nativeOnly, (*supervisor).handleOpenat2, unix.SYS_OPENAT2)
+	serve(allABIs, (*supervisor).handleGetdents, unix.SYS_GETDENTS64)
+	serve(nativeOnly, (*supervisor).handleGetdents, sysGetdents) // its entries hold the C library's long, which a 32-bit program's is half the width of
+	serve(nativeOnly, (*supervisor).handleLseek, unix.SYS_LSEEK)
+
+	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.releaseRobustOnExec(ctx)
+		s.handleExecve(ctx, regs)
+	}, unix.SYS_EXECVE, unix.SYS_EXECVEAT)
+
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.serveOpen(ctx, regs, atFDCWD, 0, unix.O_CREAT|unix.O_WRONLY|unix.O_TRUNC)
+	}, sysCreat)
+
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) { s.handleClose(ctx) }, unix.SYS_CLOSE)
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) { s.handleCloseRange(ctx) }, unix.SYS_CLOSE_RANGE)
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) { s.handleDup(ctx) }, unix.SYS_DUP, sysDup2, unix.SYS_DUP3)
+	serve(allABIs, (*supervisor).handleFcntl, unix.SYS_FCNTL) // but not the lock queries, which report a task in a structure the ABI lays out
+
+	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.substituteHostPath(ctx, regs, atFDCWD, 0, true, false)
+	}, unix.SYS_STATFS)
+
+	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.substituteHostPath(ctx, regs, atFDCWD, 1, ctx.Args[2]&unix.IN_DONT_FOLLOW == 0, false)
+	}, unix.SYS_INOTIFY_ADD_WATCH)
+
+	serve(nativeOnly, (*supervisor).handleIoctl, unix.SYS_IOCTL)
+	serve(narrowIfPass, (*supervisor).handleMmap, unix.SYS_MMAP)
+	serve(nativeOnly, (*supervisor).handleAccess, sysAccess, unix.SYS_FACCESSAT, unix.SYS_FACCESSAT2)
+	serve(nativeOnly, (*supervisor).handleChdir, unix.SYS_CHDIR, unix.SYS_FCHDIR)
+	serve(nativeOnly, (*supervisor).handleGetcwd, unix.SYS_GETCWD)
+}
+
+// ---- Syscall dispatcher ---------------------------------------------------
+//
+// for intercepted syscalls, the pattern is:
+// 1. execute any supervisor-side effects (translate PIDs, store state)
+// 2. redirect ORIG_RAX to SYS_GETPID (harmless) when the real syscall must NOT execute (kill, clone with namespace flags, etc)
+// 3. set thread.HasPendingRaxRewrite = true and thread.PendingRax = result so handleSyscallExit overwrites RAX at the exit stop
+// 4. for truly unknown syscalls: ctx.Unknown = true (logged by caller)
+//
+// Phase 1 never uses PTRACE_SYSEMU after the bootstrap resume, so all intercepted syscalls incur two stops (entry + exit).
+
+func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	if s.guardScratch(ctx, regs) {
+		return
+	}
+	narrow := regs.abi != abiNative
+	if h, ok := handlers[ctx.Nr]; ok {
+		switch {
+		case !narrow, h.abis == allABIs:
+			h.fn(s, ctx, regs)
+		case h.abis == narrowIfPass && seccomp.Allowed(ctx.Nr, ctx.Args):
+		default:
+			s.refuseNarrow(ctx, regs)
+		}
+		return
+	}
+	if m, ok := mutations[ctx.Nr]; ok {
+		if narrow {
+			s.refuseNarrow(ctx, regs)
+			return
+		}
+		s.handleMutation(ctx, regs, m) // phase 2: read-only VFS
+		return
+	}
+	if errno, ok := refused[ctx.Nr]; ok {
+		s.intercept(ctx.Thread, regs, negErrno(errno)) // reads nothing of the guest's memory, so it serves every ABI
+		return
+	}
+	if narrow && isXattrCall(ctx.Nr) {
+		s.refuseNarrow(ctx, regs)
+		return
+	}
+	if !narrow && s.handleXattr(ctx, regs) {
+		return
+	}
+	if which, ok := pidSyscalls[ctx.Nr]; ok {
+		s.translatePIDs(ctx, regs, which) // task IDs are plain arguments, in the same places in every ABI's call
+		return
+	}
+	if narrow && archNarrowPassthrough(ctx.Nr) {
+		return // a call only a 32-bit ABI has, which reaches nothing outside the task
+	}
+	if seccomp.Allowed(ctx.Nr, ctx.Args) {
+		return // explicitly classified as passthrough: not subject to the unknown-syscall policy
+	}
+	s.unclassified(ctx, regs)
+}
+
+// refuseNarrow fails a call of a 32-bit ABI whose handler has not been made to read the guest through the ABI.
+func (s *supervisor) refuseNarrow(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	slog.Warn("refused a call of a 32-bit program that no handler of the supervisor reads the guest for yet", "pid", ctx.VirtualPID, "call", ctx.Nr, "comm", taskName(ctx.HostPID))
+	s.redirectHarmless(regs)
+	ctx.Thread.HasPendingRaxRewrite = true
+	ctx.Thread.PendingRax = negErrno(syscall.ENOSYS)
+}
+
+// unclassified applies the unknown-syscall policy to a call that nothing classifies: passed through, or failed ENOSYS, and logged by the caller.
+func (s *supervisor) unclassified(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	ctx.Unknown = true
+	switch s.sim.UnknownSyscall {
+	case simulation.UnknownSyscallEnosys, simulation.UnknownSyscallEnosysLog:
+		s.redirectHarmless(regs)
+		ctx.Thread.HasPendingRaxRewrite = true
+		ctx.Thread.PendingRax = negErrno(syscall.ENOSYS)
+	}
+}
+
+// handleOwnIDs answers what a task knows of itself: its process, parent, and thread IDs are the virtual ones.  It reads nothing of the guest's memory, so it serves every ABI.
+func (s *supervisor) handleOwnIDs(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	switch ctx.Nr {
+	case unix.SYS_GETPID:
+		s.intercept(ctx.Thread, regs, uint64(ctx.Process.VirtualPID()))
+	case unix.SYS_GETPPID:
+		if !ctx.Sim.RootPIDNS.Identity() { // under --pid=host the kernel's answer is the right one
+			s.intercept(ctx.Thread, regs, uint64(ctx.Process.VirtualPPID()))
+		}
+	case unix.SYS_GETTID:
+		s.intercept(ctx.Thread, regs, uint64(ctx.Process.VirtualTID()))
+	}
+}

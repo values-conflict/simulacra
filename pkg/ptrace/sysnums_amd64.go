@@ -12,6 +12,8 @@ const (
 	sysChown     = unix.SYS_CHOWN
 	sysCreat     = unix.SYS_CREAT
 	sysDup2      = unix.SYS_DUP2
+	sysEpollWait = unix.SYS_EPOLL_WAIT
+	sysFork      = unix.SYS_FORK
 	sysFutimesat = unix.SYS_FUTIMESAT
 	sysGetdents  = unix.SYS_GETDENTS
 	sysGetpgrp   = unix.SYS_GETPGRP
@@ -30,4 +32,5 @@ const (
 	sysUselib    = unix.SYS_USELIB
 	sysUtime     = unix.SYS_UTIME
 	sysUtimes    = unix.SYS_UTIMES
+	sysVfork     = unix.SYS_VFORK
 )

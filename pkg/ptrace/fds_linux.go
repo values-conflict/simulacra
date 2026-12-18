@@ -39,8 +39,15 @@ func (s *supervisor) handleDup(ctx *simulation.SyscallCtx) {
 	ctx.Thread.PendingDupIsNew = true
 }
 
-// handleFcntl serves the fcntl commands that name a task, and tracks those that duplicate a descriptor.
+// the lock queries of a 32-bit ABI: F_GETLK takes its 32-bit struct flock, and F_GETLK64 (12, where x86-64 and arm64 have no such number) takes struct flock64
+const fGetlk64 = 12
+
+// handleFcntl serves the fcntl commands that name a task, and tracks those that duplicate a descriptor.  A lock query reports the task that holds the lock in a structure whose layout is the ABI's, which no 32-bit ABI has been made to read yet: it is refused there.
 func (s *supervisor) handleFcntl(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	if cmd := uint32(ctx.Args[1]); isNarrow(ctx) && (cmd == unix.F_GETLK || cmd == fGetlk64 || cmd == unix.F_OFD_GETLK) {
+		s.refuseNarrow(ctx, regs)
+		return
+	}
 	if s.handleFcntlPIDs(ctx, regs) {
 		return
 	}
