@@ -105,7 +105,7 @@ Practical rules learned while splitting:
 
 ### Phase 2.5: Architecture seam + arm64
 
-**Status:** in progress: the registers and the syscall numbers are behind the seam, the module builds and its tests compile for arm64, and the arm64 CI legs are new; none of it has run on arm64 yet.
+**Status:** done: the registers and the syscall numbers are behind the seam, and the suite passes on arm64 in CI (all six legs, on the hosted runner) and on the emulated arm64 development machine, whose kernel is a real one.
 
 Numbered 2.5 so that no later phase is renumbered (that takes the repo-wide audit above).
 
@@ -178,6 +178,35 @@ Implementation -- see DESIGN.md §Architectures and ABIs:
 - A registration with the `F` flag reaches into containers, as checked: a development container with no emulator of its own, and no registrations visible in it, runs a static arm32 program through the host's.  The registrations of Debian 13's `qemu-user-binfmt` (qemu-user 10.0) carry `OPF`, and Ubuntu's package registers the same way, so the Docker legs reach an emulator the runner registered.
 - Packaging is checked (DESIGN.md §Foreign architecture binaries): CI installs `qemu-user-binfmt`, which every release the CI uses has.
 - What already works, measured before any change of this phase: a static arm32 program runs under the supervisor on x86-64 through the host's emulator, by a host path and from a `--root`, as the design says it should (the emulator is a native process); a static i386 program, which the host runs natively, is refused at the exec path as ENOEXEC.
+
+### Phase 2.875: Native 32-bit builds
+
+**Status:** not started.
+
+Numbered 2.875 for the same reason as 2.5 and 2.75.
+
+**Goal:** simulacra built for a 32-bit architecture (`GOARCH=386` and `GOARCH=arm`) supervises that architecture's own programs: their ABI is the build's native one, and the demonstrations and smoke lines of the earlier phases pass as they do on x86-64 and arm64.  It is what runs in a 32-bit container (`--platform linux/386`, `linux/arm/v7`), on a 64-bit kernel that runs 32-bit programs or on a 32-bit one.
+
+**Why here:**
+
+- Debian and Docker both have i386 and arm32 images, and a supervisor run inside one is a 32-bit build; each later phase's handlers should be written once, for all four architectures, and a native 32-bit build is what keeps them honest about width.  Phase 2.75 serves a 32-bit guest from a 64-bit supervisor, which can read a structure's layout through the ABI but still computes in 64 bits; the first 32-bit build finds what that hides (a guest address held in a `uint64` where a `uintptr` was meant, a 64-bit word read where a pointer is, a `syscall.Stat_t` that is the kernel's `stat64` and not its `stat`).
+- It is cheap to test on x86-64: a `GOARCH=386` binary runs natively on the amd64 runners, so the whole suite can run as a 32-bit build in CI with no emulator.  arm32 cannot: the hosted arm64 runners run no AArch32, so it runs on the emulated arm64 development machine, and in CI only through the emulator route.
+- A 32-bit supervisor cannot supervise a 64-bit program, which was checked, not assumed: on x86-64 a 32-bit tracer's `PTRACE_GETREGS` of a 64-bit task fails EINVAL, and a stack address does not fit its `uintptr`.  So a 32-bit build must refuse every 64-bit image at the exec path (`ENOEXEC`, as x32 and ILP32 are refused now), never run it unsupervised.
+
+Implementation -- see DESIGN.md §Architectures and ABIs:
+
+- the registers of each behind the seam: 386 by `PTRACE_GETREGS` (its own `user_regs_struct`, arguments in `ebx` to `ebp`), arm by `PTRACE_GETREGS` too (its `uregs`, arguments in `r0` to `r5`, number in `r7`, set by `PTRACE_SET_SYSCALL`); the instruction length and the clone argument order are the 32-bit ABIs' already
+- the build's native ABI is the 32-bit one: the identities of the handlers' calls are its numbers (`sysnums_386.go`, `sysnums_arm.go`, with the sentinels for what each lacks), and the rows of Phase 2.75 are what the 64-bit builds use to name a 32-bit call by
+- the exec path refuses what the build cannot supervise: the 64-bit machines (`EM_X86_64`, `EM_AARCH64`), and the foreign-ABI check of each entry
+- `pkg/seccomp`: the allow list for `AUDIT_ARCH_I386` and `AUDIT_ARCH_ARM`; `pkg/trap/posix`: the layouts and registers of each
+- an audit for the width of what the supervisor computes with: guest addresses, sizes, offsets, and the structures it serializes
+- CI: legs that build, vet, and test `GOARCH=386` on the amd64 runners
+
+**Test coverage targets:**
+
+- the registers and tables of each build: 100% on the implemented surface, and the table test extended to each
+- Tier 2: the Phase 1 and Phase 2 demonstrations and smoke lines, as a 386 build in CI and as an arm build on the emulated machine; the refusal of a 64-bit image
+- CI backends: HostNative, as a 386 build on x86-64
 
 ### Phase 3: MemBackend + tmpfs mounts
 
