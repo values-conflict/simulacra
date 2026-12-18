@@ -3,6 +3,8 @@
 package ptrace
 
 import (
+	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -225,30 +227,153 @@ func TestLinksAndRenamesBetweenFilesystems(t *testing.T) {
 	notServed(t, v, root, memOp{kind: opUnlink, path: "/etc/passwd"})
 }
 
-// An entry that has another of the same name under it, in a layer below, is not removed or replaced: that needs a whiteout, which nothing serves yet.
-func TestEntriesThatShadowThoseBelow(t *testing.T) {
-	v, err := simulation.BuildVFS(simulation.Config{InMemory: true})
+// overHost is a directory of the host with files in it, under an in-memory layer, as `--in-memory` makes a simulation's tree, and the tree of that layer.
+func overHost(t *testing.T) (v *vfs.VirtualFS, tree *mem.Backend, host string) {
+	t.Helper()
+	host = t.TempDir()
+	write := func(name, content string, mode os.FileMode) {
+		if err := os.WriteFile(filepath.Join(host, name), []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("f1", "one", 0o644)
+	write("f2", "two", 0o644)
+	write("f3", "three", 0o644)
+	write("f4", "four", 0o644)
+	if err := os.Mkdir(filepath.Join(host, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write("dir/inner", "in", 0o644)
+	if err := os.Symlink("f1", filepath.Join(host, "link")); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	v, err = simulation.BuildVFS(simulation.Config{InMemory: true, Mounts: []simulation.MountSpec{simulation.BindMount(host, "/")}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer v.Close()                                                        //nolint:errcheck
-	do(t, v, root, memOp{kind: opMkdir, path: "/etc/new", mode: 0o755}, 0) // /etc is copied up into the tree to hold it
-	notServed(t, v, root, memOp{kind: opRmdir, path: "/etc"})              // which the host's /etc is under
-	notServed(t, v, root, memOp{kind: opRename, path: "/etc", path2: "/etc2"})
-	notServed(t, v, root, memOp{kind: opRename, path: "/etc/new", path2: "/etc"})    // onto a directory that shadows
-	do(t, v, root, memOp{kind: opLink, path: "/etc", path2: "/etc3"}, syscall.EPERM) // no directory has two names
-	notServed(t, v, root, memOp{kind: opUnlink, path: "/etc/passwd"})                // an entry of the host's
-	// a file of the tree that has the host's file of its name under it
-	h, _, err := v.MountForPath("/").Layers[0].Mem.Create("/etc/passwd", 0o644, 0, 0, true)
+	t.Cleanup(func() { v.Close() }) //nolint:errcheck
+	return v, v.MountForPath("/").Layers[0].Mem, host
+}
+
+func readTree(t *testing.T, tree *mem.Backend, p string) string {
+	t.Helper()
+	h, err := tree.Open(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.Close() //nolint:errcheck
-	notServed(t, v, root, memOp{kind: opUnlink, path: "/etc/passwd"})
-	notServed(t, v, root, memOp{kind: opLink, path: "/etc/passwd", path2: "/etc/passwd2"})
-	notServed(t, v, root, memOp{kind: opRename, path: "/etc/passwd", path2: "/etc/passwd3"})
-	notServed(t, v, root, memOp{kind: opRename, path: "/etc/new", path2: "/etc/passwd"}) // onto it
-	do(t, v, root, memOp{kind: opRmdir, path: "/etc/new"}, 0)
+	defer h.Close() //nolint:errcheck
+	buf := make([]byte, 64)
+	n, _ := h.ReadAt(buf, 0)
+	return string(buf[:n])
+}
+
+// What a layer below the tree has is changed as an overlay does: a copy of it is made in the tree, and what is removed or moved away is hidden with a whiteout; the host's own files are not touched.
+func TestTheEntriesOfTheLayersBelow(t *testing.T) {
+	v, tree, host := overHost(t)
+	exists := func(p string) bool { _, err := v.Resolve(p, root); return err == nil }
+
+	// removed: gone from the guest's view, not from the host's
+	do(t, v, root, memOp{kind: opUnlink, path: "/f1"}, 0)
+	if exists("/f1") {
+		t.Error("/f1 is still there after it was removed")
+	}
+	if _, err := os.Stat(filepath.Join(host, "f1")); err != nil {
+		t.Errorf("the host's file is gone: %v", err)
+	}
+	do(t, v, root, memOp{kind: opUnlink, path: "/f1"}, syscall.ENOENT)
+	do(t, v, root, memOp{kind: opMknod, path: "/f1", mode: unix.S_IFREG | 0o600}, 0) // made again
+	if r, err := v.Resolve("/f1", root); err != nil || r.Mem == nil || r.Mode&0o777 != 0o600 || r.HasAccessPerm(creds(5, 5).Creds, 0o444) {
+		t.Errorf("/f1 made again = %+v, %v", r, err)
+	}
+
+	// changed: a copy in the tree, with the data, and the changed attribute
+	do(t, v, root, memOp{kind: opChmod, path: "/f2", follow: true, mode: 0o600}, 0)
+	if r, _ := v.Resolve("/f2", root); r.Mem == nil || r.Mode&0o7777 != 0o600 || readTree(t, tree, "/f2") != "two" {
+		t.Errorf("/f2 after chmod = %+v", r)
+	}
+	if info, _ := os.Stat(filepath.Join(host, "f2")); info.Mode().Perm() != 0o644 {
+		t.Errorf("the host's file has mode %v", info.Mode())
+	}
+	do(t, v, root, memOp{kind: opTruncate, path: "/f3", follow: true, length: 2}, 0)
+	if readTree(t, tree, "/f3") != "th" {
+		t.Errorf("/f3 holds %q after it was truncated to 2", readTree(t, tree, "/f3"))
+	}
+	do(t, v, root, memOp{kind: opChown, path: "/f4", follow: true, uid: 9, gid: 9}, 0)
+	do(t, v, root, memOp{kind: opUtimens, path: "/f4", follow: true, times: []*time.Time{ptr(time.Unix(5, 0)), ptr(time.Unix(6, 0))}}, 0)
+	do(t, v, root, memOp{kind: opSetxattr, path: "/f4", follow: true, name: "user.k", value: []byte("v")}, 0)
+	if r, _ := v.Resolve("/f4", root); r.UID != 9 || readTree(t, tree, "/f4") != "four" || r.Info.ModTime().Unix() != 6 {
+		t.Errorf("/f4 = %+v", r)
+	}
+	do(t, v, root, memOp{kind: opChmod, path: "/link", mode: 0o600}, syscall.EOPNOTSUPP) // a link has no mode to change
+
+	// linked, and moved: the file is copied up, and its old name hidden
+	do(t, v, root, memOp{kind: opLink, path: "/dir/inner", path2: "/dir/inner2"}, 0)
+	if info, _ := tree.Lstat("/dir/inner2"); info.Nlink != 2 {
+		t.Errorf("a link to a copied-up file has %d links", info.Nlink)
+	}
+	do(t, v, root, memOp{kind: opRename, path: "/dir/inner", path2: "/moved"}, 0)
+	if exists("/dir/inner") || readTree(t, tree, "/moved") != "in" {
+		t.Errorf("after moving /dir/inner: it is %t at the old name, /moved holds %q", exists("/dir/inner"), readTree(t, tree, "/moved"))
+	}
+	if _, err := os.Stat(filepath.Join(host, "dir/inner")); err != nil {
+		t.Errorf("the host's file is gone: %v", err)
+	}
+
+	// a directory with anything of a layer below in it is not moved, or removed while that has entries
+	do(t, v, root, memOp{kind: opRename, path: "/dir", path2: "/dir2"}, syscall.EXDEV)
+	do(t, v, root, memOp{kind: opRmdir, path: "/dir"}, syscall.ENOTEMPTY) // inner2 is still in it
+	do(t, v, root, memOp{kind: opUnlink, path: "/dir/inner2"}, 0)
+	do(t, v, root, memOp{kind: opRmdir, path: "/dir"}, 0)
+	if exists("/dir") {
+		t.Error("/dir is there after it was removed")
+	}
+	do(t, v, root, memOp{kind: opMkdir, path: "/dir", mode: 0o755}, 0)
+	if info, _ := tree.Lstat("/dir"); !info.Opaque {
+		t.Error("a directory made where a deleted one was is not opaque")
+	}
+	if exists("/dir/inner") {
+		t.Error("what the host had in /dir shows through the new directory")
+	}
+
+	// replaced: by a rename, over a name only a layer below has, or one both have
+	do(t, v, root, memOp{kind: opMknod, path: "/new", mode: unix.S_IFREG | 0o644}, 0)
+	do(t, v, root, memOp{kind: opRename, path: "/new", path2: "/f2", flags: mem.RenameNoReplace}, syscall.EEXIST)
+	do(t, v, root, memOp{kind: opRename, path: "/new", path2: "/f2", flags: mem.RenameExchange}, syscall.EXDEV) // the host has /f2 too, which the swap would show through
+	do(t, v, root, memOp{kind: opMknod, path: "/new2", mode: unix.S_IFREG | 0o644}, 0)
+	do(t, v, root, memOp{kind: opRename, path: "/new", path2: "/new2", flags: mem.RenameExchange}, 0)
+	do(t, v, root, memOp{kind: opRename, path: "/f3", path2: "/f3b"}, 0)
+	do(t, v, root, memOp{kind: opMkdir, path: "/newdir", mode: 0o755}, 0)
+	do(t, v, root, memOp{kind: opRename, path: "/newdir", path2: "/f4"}, syscall.ENOTDIR)
+	do(t, v, root, memOp{kind: opMknod, path: "/another", mode: unix.S_IFREG | 0o644}, 0)
+	do(t, v, root, memOp{kind: opRename, path: "/another", path2: "/dir"}, syscall.EISDIR)
+	do(t, v, root, memOp{kind: opRename, path: "/newdir", path2: "/dir"}, syscall.EXDEV) // a directory of the layers below
+	// a rename onto a file only the host has, and an exchange that involves one
+	h, _, err := tree.Create("/mine", 0o644, 0, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.WriteAt([]byte("mine"), 0) //nolint:errcheck
+	h.Close()                    //nolint:errcheck
+	do(t, v, root, memOp{kind: opRename, path: "/mine", path2: "/link", flags: mem.RenameExchange}, syscall.EXDEV)
+	do(t, v, root, memOp{kind: opRename, path: "/mine", path2: "/link"}, 0)
+	if r, err := v.Resolve("/link", root); err != nil || r.Mem == nil || r.IsSymlink {
+		t.Errorf("/link after a rename onto it = %+v, %v, want the file", r, err)
+	}
+}
+
+func ptr(t time.Time) *time.Time { return &t }
+
+// Opening for write and making a file are where the guest first meets the layers below: the same tree answers.
+func TestRemovingWhatOnlyAnotherTreeHas(t *testing.T) {
+	v, err := simulation.BuildVFS(simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/a")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close() //nolint:errcheck
+	// an entry that does not exist is not removed, whatever the mount
+	do(t, v, root, memOp{kind: opUnlink, path: "/a/none"}, syscall.ENOENT)
+	do(t, v, root, memOp{kind: opRmdir, path: "/a/none"}, syscall.ENOENT)
 }
 
 func TestNoOpIsUnserved(t *testing.T) {

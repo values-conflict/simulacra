@@ -64,12 +64,8 @@ func (v *VirtualFS) readDirLayers(r *Resolved) ([]DirEntry, error) {
 
 	// the smallest layer index carrying the opaque flag for this directory (-1 = none)
 	opaqueAt := -1
-	for i := 0; i < len(m.Layers); i++ {
-		res := m.ResidualFor(i)
-		if res == nil {
-			continue
-		}
-		if rec := res.Get(r.Rel); rec != nil && rec.Opaque {
+	for i, l := range m.Layers {
+		if l.isOpaque(r.Rel) {
 			opaqueAt = i
 			break
 		}
@@ -105,6 +101,10 @@ func (v *VirtualFS) readDirLayers(r *Resolved) ([]DirEntry, error) {
 		for _, info := range entries {
 			name := info.Name()
 			if atLayerRoot && name == ReservedFileName {
+				continue
+			}
+			if isWhiteoutInfo(info) { // a deleted name of an in-memory layer hides the name below, and is not listed
+				seen[name] = true
 				continue
 			}
 			if v.isWhiteout(m, r.Rel, name, i) {
@@ -146,7 +146,7 @@ func (v *VirtualFS) readDirLayers(r *Resolved) ([]DirEntry, error) {
 // nameExistsInAnyLayer reports whether name exists in any layer of m at directory rel (mount-point injection dedup).
 func (v *VirtualFS) nameExistsInAnyLayer(m *Mount, rel, name string) bool {
 	for _, l := range m.Layers {
-		if _, err := l.lstat(joinRel(rel, name)); err == nil {
+		if info, err := l.lstat(joinRel(rel, name)); err == nil && !isWhiteoutInfo(info) {
 			return true
 		}
 	}

@@ -809,3 +809,105 @@ func TestExplicitTimesSurviveUntilTheFileIsWrittenAgain(t *testing.T) {
 		t.Errorf("mtime %v after a write through the descriptor, want later than %v", info.Mtime, old)
 	}
 }
+
+// A deleted name is a node that stands for nothing: every operation treats it as absent, and only a listing and a stat say it is there, for the layer that reads the tree.
+func TestWhiteouts(t *testing.T) {
+	b := newBackend(t, Options{})
+	mustFile(t, b, "/gone", 0o644, 0, 0)
+	ok(t, b.Mkdir("/dir", 0o755, 0, 0))
+	mustFile(t, b, "/dir/x", 0o644, 0, 0)
+
+	ok(t, b.Whiteout("/gone", 1, 2)) // replaces a file
+	if info, err := b.Lstat("/gone"); err != nil || !info.Whiteout {
+		t.Errorf("Lstat of a deleted name = %+v, %v, want a whiteout", info, err)
+	}
+	ok(t, b.Whiteout("/gone", 1, 2)) // again: no change
+	if used, _ := b.Usage(); used != 0 {
+		t.Errorf("used %d, want the removed file's bytes gone", used)
+	}
+	ok(t, b.Whiteout("/never-there", 1, 2)) // of a name that only a layer below has
+	is(t, b.Whiteout("/dir", 0, 0), syscall.ENOTEMPTY)
+	is(t, b.Whiteout("/", 0, 0), syscall.EBUSY)
+	is(t, b.Whiteout("/nowhere/x", 0, 0), syscall.ENOENT)
+
+	entries, err := b.ReadDir("/")
+	ok(t, err)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name)
+		if e.Name == "gone" && !e.Info.Whiteout {
+			t.Errorf("entry %+v is not marked as a whiteout", e)
+		}
+	}
+	if len(names) != 3 || names[0] != "dir" || names[1] != "gone" || names[2] != "never-there" {
+		t.Errorf("listing = %v, want the whiteouts in it", names)
+	}
+	if root, _ := b.Lstat("/"); root.Size != int64(direntSize*(1+2)) {
+		t.Errorf("the root's size %d counts the deleted names", root.Size)
+	}
+
+	// nothing else sees them
+	_, err = b.Open("/gone")
+	is(t, err, syscall.ENOENT)
+	_, err = b.Readlink("/gone")
+	is(t, err, syscall.ENOENT)
+	is(t, b.Unlink("/gone"), syscall.ENOENT)
+	is(t, b.Rmdir("/gone"), syscall.ENOENT)
+	is(t, b.Chmod("/gone", 0o600), syscall.ENOENT)
+	is(t, b.Link("/gone", "/other"), syscall.ENOENT)
+	is(t, b.Rename("/gone", "/other", 0), syscall.ENOENT)
+	_, err = b.Lstat("/gone/below")
+	is(t, err, syscall.ENOENT)
+
+	// and what is made of the name replaces the whiteout, however it is made
+	h, created, err := b.Create("/gone", 0o600, 3, 4, true)
+	if err != nil || !created {
+		t.Fatalf("Create over a whiteout = %v, %v", created, err)
+	}
+	h.Close()
+	if info, _ := b.Lstat("/gone"); info.Whiteout || info.Mode != unix.S_IFREG|0o600 {
+		t.Errorf("after creating: %+v", info)
+	}
+	ok(t, b.Mkdir("/never-there", 0o700, 0, 0))
+	ok(t, b.Whiteout("/dir/x", 0, 0))
+	ok(t, b.Whiteout("/also", 0, 0))
+	mustFile(t, b, "/moving", 0o644, 0, 0)
+	ok(t, b.Rename("/moving", "/also", 0)) // onto a whiteout
+	ok(t, b.Symlink("t", "/dir/x", 0, 0))  // over one
+	ok(t, b.Whiteout("/lnk", 0, 0))
+	ok(t, b.Link("/gone", "/lnk"))
+	ok(t, b.Whiteout("/special", 0, 0))
+	ok(t, b.Mknod("/special", unix.S_IFIFO|0o600, 0, 0, 0))
+
+	// a directory of nothing but deleted names can be removed, and is empty to rename onto
+	ok(t, b.Mkdir("/hollow", 0o755, 0, 0))
+	ok(t, b.Whiteout("/hollow/a", 0, 0))
+	ok(t, b.Rmdir("/hollow"))
+	ok(t, b.Mkdir("/hollow", 0o755, 0, 0))
+	ok(t, b.Whiteout("/hollow/a", 0, 0))
+	ok(t, b.Mkdir("/src", 0o755, 0, 0))
+	ok(t, b.Rename("/src", "/hollow", 0))
+}
+
+func TestOpaqueDirectories(t *testing.T) {
+	b := newBackend(t, Options{})
+	ok(t, b.Mkdir("/d", 0o755, 0, 0))
+	ok(t, b.SetOpaque("/d", true))
+	if info, _ := b.Lstat("/d"); !info.Opaque {
+		t.Errorf("%+v is not opaque", info)
+	}
+	ok(t, b.SetOpaque("/d", false))
+	if info, _ := b.Lstat("/d"); info.Opaque {
+		t.Errorf("%+v is still opaque", info)
+	}
+	mustFile(t, b, "/f", 0o644, 0, 0)
+	is(t, b.SetOpaque("/f", true), syscall.ENOTDIR)
+	is(t, b.SetOpaque("/nowhere", true), syscall.ENOENT)
+}
+
+func mustFile(t *testing.T, b *Backend, path string, perm, uid, gid uint32) {
+	t.Helper()
+	h, _, err := b.Create(path, perm, uid, gid, true)
+	ok(t, err)
+	h.Close()
+}

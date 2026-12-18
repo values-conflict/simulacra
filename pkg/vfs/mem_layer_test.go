@@ -354,20 +354,21 @@ func TestFindMemEntry(t *testing.T) {
 	}
 
 	mine, err := tv.V.FindMemEntry("/mine", ResolveOpts{})
-	if err != nil || mine.Mem != mb || mine.Rel != "/mine" || mine.Shadows || mine.Parent.VPath != "/" {
+	if err != nil || mine.Mem != mb || mine.Rel != "/mine" || !mine.InTree || mine.Below || mine.Parent.VPath != "/" {
 		t.Errorf("FindMemEntry(/mine) = %+v, %v", mine, err)
 	}
 	shadowing, err := tv.V.FindMemEntry("/dir", ResolveOpts{})
-	if err != nil || !shadowing.Shadows {
-		t.Errorf("FindMemEntry(/dir) = %+v, %v, want one that shadows the host's", shadowing, err)
+	if err != nil || !shadowing.InTree || !shadowing.Below {
+		t.Errorf("FindMemEntry(/dir) = %+v, %v, want the tree's, with the host's under it", shadowing, err)
 	}
 	// a link is the entry, not what it leads to
 	link, err := tv.V.FindMemEntry("/l", ResolveOpts{})
 	if err != nil || !link.Entry.IsSymlink {
 		t.Errorf("FindMemEntry(/l) = %+v, %v, want the link itself", link, err)
 	}
-	if _, err := tv.V.FindMemEntry("/file1", ResolveOpts{}); err != syscall.EROFS {
-		t.Errorf("an entry of a host directory = %v, want EROFS", err)
+	fromHost, err := tv.V.FindMemEntry("/file1", ResolveOpts{})
+	if err != nil || fromHost.InTree || !fromHost.Below {
+		t.Errorf("FindMemEntry(/file1) = %+v, %v, want an entry of the host's, which the tree could be given a copy of", fromHost, err)
 	}
 	if _, err := tv.V.FindMemEntry("/nowhere", ResolveOpts{}); err != syscall.ENOENT {
 		t.Errorf("a missing entry = %v, want ENOENT", err)
@@ -386,5 +387,214 @@ func TestFindMemEntry(t *testing.T) {
 	base.Layers[0].Writable = false
 	if _, err := tv.V.FindMemEntry("/mine", ResolveOpts{}); err != syscall.EROFS {
 		t.Errorf("an entry of a read-only layer = %v, want EROFS", err)
+	}
+}
+
+// overVFS is the test tree of buildTestVFS (a directory with file1, shadow, hidden, dir/inner, dir/link, link2, with shadow owned by 500) with an in-memory layer on top, and that layer's tree.
+func overVFS(t *testing.T) (*VirtualFS, *mem.Backend) {
+	t.Helper()
+	lower := t.TempDir()
+	layerTree(t, lower)
+	tv := buildTestVFS(t, lower, "", nil, nil)
+	base := tv.V.MountForPath("/")
+	mb, err := mem.New(mem.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { mb.Close() }) //nolint:errcheck
+	base.Layers = append([]Layer{{Mem: mb, Writable: true}}, base.Layers...)
+	return tv.V, mb
+}
+
+func TestCopyUpToTree(t *testing.T) {
+	v, mb := overVFS(t)
+	// a file: its data, owner and mode, and the host's file stays as it was
+	e, err := v.FindMemEntry("/dir/inner", ResolveOpts{})
+	if err != nil || e.InTree {
+		t.Fatalf("FindMemEntry(/dir/inner) = %+v, %v", e, err)
+	}
+	if err := v.CopyUpToTree(e); err != nil || !e.InTree {
+		t.Fatalf("CopyUpToTree = %v, InTree %t", err, e.InTree)
+	}
+	h, err := mb.Open("/dir/inner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 8)
+	if n, _ := h.ReadAt(buf, 0); string(buf[:n]) != "in" {
+		t.Errorf("the copy holds %q, want in", buf[:n])
+	}
+	h.Close() //nolint:errcheck
+	if info, err := mb.Lstat("/dir"); err != nil || !info.IsDir() {
+		t.Errorf("the directory it is in was not copied up: %+v, %v", info, err)
+	}
+	if err := v.CopyUpToTree(e); err != nil { // already
+		t.Errorf("CopyUpToTree of an entry that is the tree's = %v", err)
+	}
+	// the copy is what the guest sees, and a change to it is not undone by the host's record
+	r, err := v.Resolve("/dir/inner", ResolveOpts{})
+	if err != nil || r.Mem == nil {
+		t.Errorf("/dir/inner = %+v, %v, want the tree's", r, err)
+	}
+
+	// a link, and a directory
+	for _, name := range []string{"/link2", "/dir/link"} {
+		e, err := v.FindMemEntry(name, ResolveOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := v.CopyUpToTree(e); err != nil {
+			t.Errorf("CopyUpToTree(%s) = %v", name, err)
+		}
+	}
+	if target, err := mb.Readlink("/link2"); err != nil || target != "file1" {
+		t.Errorf("the copy of the link leads to %q, %v", target, err)
+	}
+	// a file the copy of which cannot be read
+	e, _ = v.FindMemEntry("/hidden", ResolveOpts{})
+	e.Entry.HostPath = "/nonexistent/for/this/test"
+	if err := v.CopyUpToTree(e); err == nil {
+		t.Error("CopyUpToTree of a file that cannot be read succeeded")
+	}
+	if _, err := mb.Lstat("/hidden"); err == nil {
+		t.Error("a file that could not be copied is there")
+	}
+}
+
+func TestCopyUpToTreeOfAFileThatDoesNotFit(t *testing.T) {
+	v, _ := overVFS(t)
+	small, err := mem.New(mem.Options{Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer small.Close() //nolint:errcheck
+	base := v.MountForPath("/")
+	base.Layers[0].Mem = small
+	e, err := v.FindMemEntry("/file1", ResolveOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.CopyUpToTree(e); err != syscall.ENOSPC {
+		t.Errorf("CopyUpToTree over the limit = %v, want ENOSPC", err)
+	}
+	if _, err := small.Lstat("/file1"); err == nil {
+		t.Error("the part of a file that fitted was left")
+	}
+}
+
+func TestCopyUpToTreeOfSpecialFiles(t *testing.T) {
+	v, mb := overVFS(t)
+	// a directory, and a device (given as one by the host's record of it)
+	e, err := v.FindMemEntry("/dir", ResolveOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.CopyUpToTree(e); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := mb.Lstat("/dir"); !info.IsDir() || info.Mode&0o777 != 0o755 {
+		t.Errorf("the copy of the directory = %+v", info)
+	}
+	e, _ = v.FindMemEntry("/hidden", ResolveOpts{})
+	e.Entry.Mode = unix.S_IFCHR | 0o666
+	if err := v.CopyUpToTree(e); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := mb.Lstat("/hidden"); info.Mode&unix.S_IFMT != unix.S_IFCHR {
+		t.Errorf("the copy of a device = %+v", info)
+	}
+}
+
+func TestRemovingTheHostsEntriesWithWhiteouts(t *testing.T) {
+	v, mb := overVFS(t)
+	// an entry that only the host has: a whiteout hides it, and its name is gone from the listing
+	e, err := v.FindMemEntry("/hidden", ResolveOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.RemoveMemEntry(e); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Resolve("/hidden", ResolveOpts{}); err != syscall.ENOENT {
+		t.Errorf("/hidden after removing it = %v, want ENOENT", err)
+	}
+	entries, err := v.ReadDirMerged("/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, de := range entries {
+		if de.Name == "hidden" {
+			t.Error("a deleted name is listed")
+		}
+	}
+	if _, err := v.Resolve("/hidden/below", ResolveOpts{}); err != syscall.ENOENT {
+		t.Errorf("below a deleted name = %v, want ENOENT", err)
+	}
+	// the name can be made again: a file over the whiteout, and a directory that is opaque
+	h, _, err := mb.Create("/hidden", 0o600, 0, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Close() //nolint:errcheck
+	if r, err := v.Resolve("/hidden", ResolveOpts{}); err != nil || r.Mem == nil || r.Mode&unix.S_IFMT != unix.S_IFREG {
+		t.Errorf("/hidden made again = %+v, %v", r, err)
+	}
+
+	// an entry of the tree with the host's under it
+	if err := mb.Mkdir("/dir", 0o755, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	e, _ = v.FindMemEntry("/dir", ResolveOpts{})
+	if !e.Below {
+		t.Fatal("the host's directory is not found under the tree's")
+	}
+	if err := v.RemoveMemEntry(e); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Resolve("/dir", ResolveOpts{}); err != syscall.ENOENT {
+		t.Errorf("/dir after removing the tree's and the host's = %v", err)
+	}
+	// made again, it hides what the host had in it
+	if err := mb.Mkdir("/dir", 0o700, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	m := v.MountForPath("/")
+	if err := v.MakeOpaqueIfBelow(m, mb, 0, "/dir"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Resolve("/dir/inner", ResolveOpts{}); err != syscall.ENOENT {
+		t.Errorf("the host's /dir/inner under an opaque directory = %v, want ENOENT", err)
+	}
+	if entries, err := v.ReadDirMerged("/dir", nil); err != nil || len(entries) != 0 {
+		t.Errorf("an opaque directory lists %+v, %v, want nothing of the host's", entries, err)
+	}
+	// ... and when nothing is below the name, there is nothing to hide
+	if err := mb.Mkdir("/fresh", 0o700, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.MakeOpaqueIfBelow(m, mb, 0, "/fresh"); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := mb.Lstat("/fresh"); info.Opaque {
+		t.Error("a directory with nothing below it was made opaque")
+	}
+
+	// a plain removal where nothing is below
+	if err := mb.Mkdir("/only", 0o755, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	h, _, _ = mb.Create("/onlyfile", 0o644, 0, 0, true)
+	h.Close() //nolint:errcheck
+	for _, name := range []string{"/only", "/onlyfile"} {
+		e, err := v.FindMemEntry(name, ResolveOpts{})
+		if err != nil || e.Below {
+			t.Fatalf("FindMemEntry(%s) = %+v, %v", name, e, err)
+		}
+		if err := v.RemoveMemEntry(e); err != nil {
+			t.Errorf("RemoveMemEntry(%s) = %v", name, err)
+		}
+		if _, err := mb.Lstat(name); err != syscall.ENOENT {
+			t.Errorf("%s is still in the tree: %v", name, err)
+		}
 	}
 }

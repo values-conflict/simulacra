@@ -419,12 +419,9 @@ type layerHit struct {
 // visibleLayers returns how many of m's layers, from the top, can supply rel: an opaque directory above it hides every layer below the one that marks it.
 func (m *Mount) visibleLayers(rel string) int {
 	for i, l := range m.Layers {
-		if l.Residual == nil {
-			continue
-		}
 		for dir := rel; dir != "/"; {
 			dir = path.Dir(dir)
-			if rec := l.Residual.Get(dir); rec != nil && rec.Opaque {
+			if l.isOpaque(dir) {
 				return i + 1
 			}
 		}
@@ -443,6 +440,9 @@ func (v *VirtualFS) lookupComponent(m *Mount, rel string) (*layerHit, error) {
 		}
 		info, err := l.lstat(rel)
 		if err == nil {
+			if isWhiteoutInfo(info) {
+				return nil, syscall.ENOENT // a deleted name of an in-memory layer: nothing below shows through
+			}
 			hit := &layerHit{Layer: i, Info: info}
 			st, ok := info.Sys().(*syscall.Stat_t)
 			if ok {
@@ -450,7 +450,7 @@ func (v *VirtualFS) lookupComponent(m *Mount, rel string) (*layerHit, error) {
 				hit.devMajor, hit.devMinor = uint32(unix.Major(uint64(st.Rdev))), uint32(unix.Minor(uint64(st.Rdev)))
 			}
 			// the Residual overlay is looked up across the whole stack (top-down, first record wins, whole-record replacement): metadata the supervisor recorded in an upper layer applies to lower-layer-owned files -- this is how a fakeroot chown/chmod is reflected without a data COW
-			for j, lj := range m.Layers {
+			for j, lj := range m.Layers[:i+1] { // a layer below the owner has nothing to say of a file that is not its own
 				if lj.Residual != nil {
 					if rec := lj.Residual.Get(rel); rec != nil {
 						hit.Rec, hit.RecLay = rec, j

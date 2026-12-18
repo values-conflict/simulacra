@@ -2,6 +2,8 @@
 //
 // The backend takes the paths of its own tree, absolute and cleaned, with no symbolic link to follow in them: following one is the virtual filesystem's, which walks a path a component at a time and asks the backend about each, as it does of a directory on the host.  It enforces no permission either, only the shape of the tree (the errors a POSIX filesystem gives for a name that is missing, taken, not a directory, not empty, and the like); who may do what is the caller's, by the owner and mode it reads back.  What a creator's identity was is given with the creation and recorded.
 //
+// A tree can sit over layers below it, as `--in-memory` does over the host's tree, so it can record what hides them: a whiteout, which is a name that has nothing behind it though a layer below has an entry of it, and an opaque directory, whose entries are all of the layer below that it hides.  Both are the tree's own nodes, so that creating, renaming and removing treat them as the nothing they stand for, and the layer that reads the tree (pkg/vfs) is the one that acts on them.
+//
 // The size limit (`size=`) is exact, counted by the apparent size of every regular file: a write or truncation that would take the total over it fails ENOSPC, a write that fits in part is a short one.
 package mem
 
@@ -60,6 +62,7 @@ type Info struct {
 	Nlink               uint32
 	UID, GID            uint32
 	Rdev                uint64 // the device number of a character or block special file, as the creator gave it
+	Whiteout, Opaque    bool   // the node is a deleted name, or a directory that hides what is below it
 	Size                int64
 	Blocks              int64 // 512-byte units, as st_blocks
 	Atime, Mtime, Ctime time.Time
@@ -85,7 +88,9 @@ type node struct {
 	mtime    time.Time
 	ctime    time.Time
 
-	children  map[string]*node // a directory's entries
+	whiteout  bool             // this name is deleted: nothing is here, and no layer below is to show through
+	opaque    bool             // a directory's: what a layer below has of it is hidden
+	children  map[string]*node // a directory's entries, whiteouts among them
 	parent    *node            // a directory's parent, itself for the root
 	target    string           // a symbolic link's target
 	size      int64            // a regular file's size
@@ -187,19 +192,48 @@ func split(p string) ([]string, error) {
 	return names, nil
 }
 
-// lookup finds the node at p.  A name below something that is not a directory is ENOTDIR, which includes a symbolic link: following one is the caller's.
+// entries is how many names a directory has that are not deleted ones.
+func (n *node) entries() int {
+	count := 0
+	for _, c := range n.children {
+		if !c.whiteout {
+			count++
+		}
+	}
+	return count
+}
+
+// visible is the entry of dir called name, if there is one: a whiteout is the nothing it stands for.
+func visible(dir *node, name string) (*node, bool) {
+	c, ok := dir.children[name]
+	if !ok || c.whiteout {
+		return nil, false
+	}
+	return c, true
+}
+
+// lookup finds the node at p that is there: a deleted name is not.
 func (b *Backend) lookup(p string) (*node, error) {
+	n, err := b.lookupRaw(p)
+	if err == nil && n.whiteout {
+		return nil, syscall.ENOENT
+	}
+	return n, err
+}
+
+// lookupRaw finds the node at p, a whiteout too if that is what is at the end of the path.  A name below something that is not a directory is ENOTDIR, which includes a symbolic link: following one is the caller's.
+func (b *Backend) lookupRaw(p string) (*node, error) {
 	names, err := split(p)
 	if err != nil {
 		return nil, err
 	}
 	n := b.root
-	for _, name := range names {
+	for i, name := range names {
 		if !n.isDir() {
 			return nil, syscall.ENOTDIR
 		}
 		c, ok := n.children[name]
-		if !ok {
+		if !ok || c.whiteout && i < len(names)-1 { // a deleted name has nothing below it
 			return nil, syscall.ENOENT
 		}
 		n = c
@@ -296,10 +330,10 @@ func (b *Backend) sync(n *node) {
 
 func (b *Backend) info(n *node) Info {
 	b.sync(n)
-	i := Info{Ino: n.ino, Mode: n.mode, Nlink: n.nlink, UID: n.uid, GID: n.gid, Rdev: n.rdev, Atime: n.atime, Mtime: n.mtime, Ctime: n.ctime}
+	i := Info{Ino: n.ino, Mode: n.mode, Nlink: n.nlink, UID: n.uid, GID: n.gid, Rdev: n.rdev, Atime: n.atime, Mtime: n.mtime, Ctime: n.ctime, Whiteout: n.whiteout, Opaque: n.opaque}
 	switch {
 	case n.isDir():
-		i.Size = int64(direntSize * (len(n.children) + 2))
+		i.Size = int64(direntSize * (n.entries() + 2))
 	case n.isLink():
 		i.Size = int64(len(n.target))
 	default:
@@ -309,18 +343,18 @@ func (b *Backend) info(n *node) Info {
 	return i
 }
 
-// Lstat is what the node at p says of itself; a symbolic link is not followed.
+// Lstat is what the node at p says of itself; a symbolic link is not followed.  A deleted name answers as a whiteout, not as missing, since what the layer above is to do about it is the layer's to say.
 func (b *Backend) Lstat(p string) (Info, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	n, err := b.lookup(p)
+	n, err := b.lookupRaw(p)
 	if err != nil {
 		return Info{}, err
 	}
 	return b.info(n), nil
 }
 
-// ReadDir lists the directory at p, in name order, without "." and "..".
+// ReadDir lists the directory at p, in name order, without "." and "..", and with the whiteouts it holds, which say which names of a layer below are deleted.
 func (b *Backend) ReadDir(p string) ([]Entry, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -363,7 +397,7 @@ func (b *Backend) create(p string, mode, uid, gid uint32) (*node, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, taken := dir.children[name]; taken {
+	if _, taken := visible(dir, name); taken {
 		return nil, syscall.EEXIST
 	}
 	n := b.newNode(mode, uid, gid)
@@ -429,7 +463,7 @@ func (b *Backend) Link(oldpath, newpath string) error {
 	if err != nil {
 		return err
 	}
-	if _, taken := dir.children[name]; taken {
+	if _, taken := visible(dir, name); taken {
 		return syscall.EEXIST
 	}
 	if n.isDir() {
@@ -452,7 +486,7 @@ func (b *Backend) Unlink(p string) error {
 		}
 		return err
 	}
-	child, ok := dir.children[name]
+	child, ok := visible(dir, name)
 	if !ok {
 		return syscall.ENOENT
 	}
@@ -474,14 +508,14 @@ func (b *Backend) Rmdir(p string) error {
 		}
 		return err
 	}
-	child, ok := dir.children[name]
+	child, ok := visible(dir, name)
 	if !ok {
 		return syscall.ENOENT
 	}
 	if !child.isDir() {
 		return syscall.ENOTDIR
 	}
-	if len(child.children) > 0 {
+	if child.entries() > 0 { // a directory of nothing but deleted names is empty
 		return syscall.ENOTEMPTY
 	}
 	b.removeEntry(dir, name)
@@ -508,7 +542,7 @@ func (b *Backend) Rename(oldpath, newpath string, flags uint32) error {
 		}
 		return err
 	}
-	moved, ok := oldDir.children[oldName]
+	moved, ok := visible(oldDir, oldName)
 	if !ok {
 		return syscall.ENOENT
 	}
@@ -530,7 +564,7 @@ func (b *Backend) Rename(oldpath, newpath string, flags uint32) error {
 			}
 		}
 	}
-	target, exists := newDir.children[newName]
+	target, exists := visible(newDir, newName)
 	switch {
 	case flags&RenameExchange != 0:
 		if !exists {
@@ -564,7 +598,7 @@ func (b *Backend) Rename(oldpath, newpath string, flags uint32) error {
 		return syscall.ENOTDIR
 	case exists && !moved.isDir() && target.isDir():
 		return syscall.EISDIR
-	case exists && target.isDir() && len(target.children) > 0:
+	case exists && target.isDir() && target.entries() > 0:
 		return syscall.ENOTEMPTY
 	}
 	if exists {
@@ -760,7 +794,7 @@ func (b *Backend) Create(p string, perm, uid, gid uint32, excl bool) (h *Handle,
 		}
 		return nil, false, err
 	}
-	if n, ok := dir.children[name]; ok {
+	if n, ok := visible(dir, name); ok {
 		if excl {
 			return nil, false, syscall.EEXIST
 		}
@@ -962,4 +996,46 @@ func (h *Handle) Fd() (uintptr, error) {
 		return 0, err
 	}
 	return h.n.file.Fd(), nil
+}
+
+// Whiteout makes the name at p a deleted one: what is there is removed (a directory only if it has no entries but deleted names), and a whiteout takes its place, which says that no layer below the tree is to show an entry of that name.  The directory it goes in has to be there.
+func (b *Backend) Whiteout(p string, uid, gid uint32) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	dir, name, err := b.lookupParent(p)
+	if err != nil {
+		if errors.Is(err, syscall.EEXIST) { // the root
+			return syscall.EBUSY
+		}
+		return err
+	}
+	if existing, ok := dir.children[name]; ok {
+		if existing.whiteout {
+			return nil
+		}
+		if existing.isDir() && existing.entries() > 0 {
+			return syscall.ENOTEMPTY
+		}
+		b.removeEntry(dir, name)
+	}
+	w := b.newNode(unix.S_IFCHR, uid, gid)
+	w.whiteout = true
+	b.addEntry(dir, name, w)
+	return nil
+}
+
+// SetOpaque says whether the directory at p hides every entry of that name's directory in the layers below the tree.
+func (b *Backend) SetOpaque(p string, opaque bool) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n, err := b.lookup(p)
+	if err != nil {
+		return err
+	}
+	if !n.isDir() {
+		return syscall.ENOTDIR
+	}
+	n.opaque = opaque
+	b.touch(n, false)
+	return nil
 }

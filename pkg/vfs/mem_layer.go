@@ -145,3 +145,22 @@ func memStat(i mem.Info) *syscall.Stat_t {
 	reflect.ValueOf(st).Elem().FieldByName("Nlink").SetUint(uint64(i.Nlink))
 	return st
 }
+
+// isWhiteoutInfo reports whether what a layer says of a name is that it is deleted.
+func isWhiteoutInfo(info fs.FileInfo) bool {
+	m, ok := info.(memInfo)
+	return ok && m.info.Whiteout
+}
+
+// isOpaque reports whether the directory rel of the layer hides what the layers below it have of it: a Residual says so of a host directory, and the tree itself of its own.
+func (l Layer) isOpaque(rel string) bool {
+	if l.Mem != nil {
+		info, err := l.Mem.Lstat(rel)
+		return err == nil && info.Opaque
+	}
+	if l.Residual == nil {
+		return false
+	}
+	rec := l.Residual.Get(rel)
+	return rec != nil && rec.Opaque
+}

@@ -318,6 +318,14 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 		}
 		return fail(errno)
 	}
+	if r.Mem == nil && !pathOnly && !r.Magic && !r.Synthetic && r.Mode&unix.S_IFMT == unix.S_IFREG && (flags&unix.O_ACCMODE != unix.O_RDONLY || flags&unix.O_TRUNC != 0) {
+		// a file of a layer below an in-memory tree is copied into the tree to be written
+		copied, errno := s.copyUpForWrite(ctx, r, vpath, flags, exclusive, opts)
+		if errno != 0 {
+			return fail(errno)
+		}
+		r = copied
+	}
 	if r.Mem != nil && !pathOnly && r.Mode&unix.S_IFMT == unix.S_IFREG {
 		s.openMemFile(ctx, regs, r, flags, exclusive, opts.Creds)
 		return false

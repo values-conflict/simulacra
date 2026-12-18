@@ -369,3 +369,28 @@ func peerPID(conn *net.UnixConn) (int, bool) {
 	}
 	return int(cred.Pid), true
 }
+
+// copyUpForWrite gives the file r, which a layer below an in-memory tree has, a copy in the tree, if the open of it for writing is one that is to be allowed, and returns what it then resolves to (r itself where there is no tree to put a copy in).
+func (s *supervisor) copyUpForWrite(ctx *simulation.SyscallCtx, r *vfs.Resolved, vpath string, flags int32, exclusive bool, opts vfs.ResolveOpts) (*vfs.Resolved, syscall.Errno) {
+	access := flags & unix.O_ACCMODE
+	switch {
+	case exclusive:
+		return nil, syscall.EEXIST
+	case flags&unix.O_DIRECTORY != 0:
+		return nil, syscall.ENOTDIR
+	case access != unix.O_RDONLY && !r.HasAccessPerm(opts.Creds, 0o222):
+		return nil, syscall.EACCES
+	}
+	e, err := ctx.Sim.VFS.FindMemEntry(vpath, opts)
+	if err != nil || e.InTree {
+		return r, 0 // no tree to copy it into: it is refused as a read-only one is, below
+	}
+	if err := ctx.Sim.VFS.CopyUpToTree(e); err != nil {
+		return nil, vfs.ErrnoOf(err)
+	}
+	copied, err := ctx.Sim.VFS.Resolve(vpath, opts)
+	if err != nil {
+		return nil, vfs.ErrnoOf(err)
+	}
+	return copied, 0
+}

@@ -3,9 +3,17 @@
 package process_test
 
 import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
+	"github.com/values-conflict/simulacra/pkg/supervisor"
+	"golang.org/x/sys/unix"
 )
 
 // tmpfsConfig is a simulation with an in-memory tmpfs at /mnt, over the host's tree.
@@ -239,4 +247,233 @@ func TestMemTreePermissions(t *testing.T) {
 		},
 	}
 	runCGuestIn(t, cfg, memTreePermissionsGuest)
+}
+
+// memGuest32 is a Go program of a 32-bit architecture that makes, reads, renames, links and changes files of a tmpfs, so that the 32-bit forms of every one of those syscalls, with their own layouts of times and lengths, and the descriptor the guest is given, are run: a 64-bit supervisor reading a 32-bit task, or a 32-bit one supervising its own kind.
+const memGuest32 = `package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"syscall"
+	"time"
+)
+
+func check(n int, err error) {
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "check %d: %v\n", n, err)
+		os.Exit(n)
+	}
+}
+
+func want(n int, ok bool, what string) {
+	if !ok {
+		fmt.Fprintf(os.Stderr, "check %d: %s\n", n, what)
+		os.Exit(n)
+	}
+}
+
+func main() {
+	syscall.Umask(022)
+	f, err := os.OpenFile("/mnt/f", os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o666)
+	check(10, err)
+	_, err = f.WriteString("hello world")
+	check(11, err)
+	_, err = f.Seek(0, 0)
+	check(12, err)
+	data, err := io.ReadAll(f)
+	want(13, err == nil && string(data) == "hello world", "read back")
+	info, err := f.Stat()
+	check(14, err)
+	want(15, info.Size() == 11 && info.Mode().Perm() == 0o644, fmt.Sprintf("stat %v %v", info.Size(), info.Mode()))
+	f.Close()
+
+	// two opens: an offset each, and an append
+	a, err := os.OpenFile("/mnt/f", os.O_RDONLY, 0)
+	check(20, err)
+	b, err := os.OpenFile("/mnt/f", os.O_WRONLY|os.O_APPEND, 0)
+	check(21, err)
+	_, err = b.WriteString("!")
+	check(22, err)
+	b.Close()
+	data, err = io.ReadAll(a)
+	want(23, err == nil && string(data) == "hello world!", "read after an append")
+	a.Close()
+
+	check(30, os.Mkdir("/mnt/d", 0o755))
+	check(31, os.Rename("/mnt/f", "/mnt/d/g"))
+	_, err = os.Stat("/mnt/f")
+	want(32, os.IsNotExist(err), "the old name is gone")
+	check(33, os.Link("/mnt/d/g", "/mnt/d/h"))
+	st, err := os.Stat("/mnt/d/h")
+	check(34, err)
+	want(35, st.Sys().(*syscall.Stat_t).Nlink == 2, "two links")
+	check(36, os.Symlink("d/g", "/mnt/l"))
+	target, err := os.Readlink("/mnt/l")
+	want(37, err == nil && target == "d/g", "readlink")
+
+	check(40, os.Chmod("/mnt/d/g", 0o600))
+	check(41, os.Chown("/mnt/d/g", 11, 12))
+	st, err = os.Stat("/mnt/d/g")
+	check(42, err)
+	sys := st.Sys().(*syscall.Stat_t)
+	want(43, st.Mode().Perm() == 0o600 && sys.Uid == 11 && sys.Gid == 12, fmt.Sprintf("attributes %v %d:%d", st.Mode(), sys.Uid, sys.Gid))
+	when := time.Unix(1_000_000_000, 0)
+	check(44, os.Chtimes("/mnt/d/g", when, when))
+	st, err = os.Stat("/mnt/d/g")
+	check(45, err)
+	want(46, st.ModTime().Equal(when), fmt.Sprintf("mtime %v", st.ModTime()))
+	check(47, os.Truncate("/mnt/d/g", 5)) // truncate64, whose 64-bit length is two registers, after one the ABI skips
+	st, err = os.Stat("/mnt/d/g")
+	check(48, err)
+	want(49, st.Size() == 5, fmt.Sprintf("size %d", st.Size()))
+
+	entries, err := os.ReadDir("/mnt/d")
+	want(50, err == nil && len(entries) == 2 && entries[0].Name() == "g" && entries[1].Name() == "h", fmt.Sprintf("listing %v %v", entries, err))
+	check(60, os.Remove("/mnt/d/g"))
+	check(61, os.Remove("/mnt/d/h"))
+	check(62, os.Remove("/mnt/d"))
+	check(63, os.Remove("/mnt/l"))
+}
+`
+
+func TestMemTree32BitGuest(t *testing.T) {
+	goarch, arch := "386", uint32(unix.AUDIT_ARCH_I386)
+	if runtime.GOARCH == "arm64" || runtime.GOARCH == "arm" {
+		goarch, arch = "arm", unix.AUDIT_ARCH_ARM
+	}
+	guest := goBuild(t, memGuest32, goarch, "guest")
+	if !hostEnters(t, guest, arch) {
+		t.Skip("this host does not run such programs natively")
+	}
+	rt := supervisor.New(tmpfsConfig())
+	defer rt.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	result, err := rt.Run(ctx, guest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ExitCode != 0 {
+		t.Errorf("guest exited %d (its stderr above names the failure)", result.ExitCode)
+	}
+}
+
+// With --in-memory the guest's tree is the host's with an in-memory layer on top: the guest can write what is the host's, remove it, move it and change it, and the host's own is as it was.
+const overlayGuest = `
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+#define FAILS(n, call, want) CHECK(n, (call) < 0 && errno == (want))
+#define H "@HOST@/"
+
+static int read_all(const char *path, char *buf, size_t size) {
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) return -1;
+	ssize_t n = read(fd, buf, size - 1);
+	close(fd);
+	if (n >= 0) buf[n] = 0;
+	return (int)n;
+}
+
+static int listed(const char *dir, const char *name) {
+	DIR *d = opendir(dir);
+	if (!d) return -1;
+	int found = 0;
+	for (struct dirent *e; (e = readdir(d));) if (strcmp(e->d_name, name) == 0) found = 1;
+	closedir(d);
+	return found;
+}
+
+int main(void) {
+	char buf[64];
+	struct stat st;
+	umask(022);
+
+	// what the host has can be read, and written: the write is to a copy
+	CHECK(10, read_all(H "f1", buf, sizeof buf) == 3 && strcmp(buf, "one") == 0);
+	int fd = open(H "f1", O_RDWR);
+	CHECK(11, fd >= 0 && write(fd, "ONE!", 4) == 4);
+	close(fd);
+	CHECK(12, read_all(H "f1", buf, sizeof buf) == 4 && strcmp(buf, "ONE!") == 0);
+	CHECK(13, stat(H "f1", &st) == 0 && st.st_size == 4);
+	fd = open(H "f2", O_WRONLY | O_TRUNC);
+	CHECK(14, fd >= 0 && write(fd, "2", 1) == 1);
+	close(fd);
+	CHECK(15, read_all(H "f2", buf, sizeof buf) == 1 && strcmp(buf, "2") == 0);
+	fd = open(H "f3", O_WRONLY | O_APPEND);
+	CHECK(16, fd >= 0 && write(fd, "+", 1) == 1);
+	close(fd);
+	CHECK(17, read_all(H "f3", buf, sizeof buf) == 6 && strcmp(buf, "three+") == 0);
+	FAILS(18, open(H "f4", O_WRONLY | O_CREAT | O_EXCL, 0644), EEXIST);
+
+	// removed, and made again
+	CHECK(20, unlink(H "f5") == 0);
+	FAILS(21, stat(H "f5", &st), ENOENT);
+	CHECK(22, listed(H, "f5") == 0 && listed(H, "f4") == 1);
+	fd = open(H "f5", O_CREAT | O_WRONLY, 0600);
+	CHECK(23, fd >= 0 && write(fd, "again", 5) == 5);
+	close(fd);
+	CHECK(24, read_all(H "f5", buf, sizeof buf) == 5 && strcmp(buf, "again") == 0 && stat(H "f5", &st) == 0 && (st.st_mode & 0777) == 0600);
+
+	// changed in place, and moved
+	CHECK(30, chmod(H "f4", 0600) == 0 && stat(H "f4", &st) == 0 && (st.st_mode & 07777) == 0600);
+	CHECK(31, read_all(H "f4", buf, sizeof buf) == 4 && strcmp(buf, "four") == 0);
+	CHECK(32, rename(H "f6", H "f6-moved") == 0);
+	FAILS(33, stat(H "f6", &st), ENOENT);
+	CHECK(34, read_all(H "f6-moved", buf, sizeof buf) == 3 && strcmp(buf, "six") == 0);
+	CHECK(35, listed(H, "f6") == 0 && listed(H, "f6-moved") == 1);
+
+	// a directory of the host's: made into, its files removed, itself removed, and made again with nothing in it
+	CHECK(40, listed(H "dir", "inner") == 1);
+	CHECK(41, mkdir(H "dir/new", 0755) == 0 && listed(H "dir", "new") == 1 && listed(H "dir", "inner") == 1);
+	FAILS(42, rmdir(H "dir"), ENOTEMPTY);
+	CHECK(43, rmdir(H "dir/new") == 0 && unlink(H "dir/inner") == 0 && rmdir(H "dir") == 0);
+	FAILS(44, stat(H "dir", &st), ENOENT);
+	CHECK(45, mkdir(H "dir", 0755) == 0 && listed(H "dir", "inner") == 0);
+	FAILS(46, rename(H "dir", H "dir2"), EXDEV); // it has a directory of the host's under it
+	return 0;
+}
+`
+
+func TestInMemoryOverlayOverTheHost(t *testing.T) {
+	host := t.TempDir()
+	files := map[string]string{"f1": "one", "f2": "two", "f3": "three", "f4": "four", "f5": "five", "f6": "six", "dir/inner": "inner"}
+	for name, content := range files {
+		path := filepath.Join(host, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runCGuestIn(t, simulation.Config{InMemory: true}, strings.ReplaceAll(overlayGuest, "@HOST@", host))
+
+	// whatever the guest did, the host has what it had
+	for name, content := range files {
+		if got, err := os.ReadFile(filepath.Join(host, name)); err != nil || string(got) != content {
+			t.Errorf("the host's %s = %q, %v, want %q", name, got, err, content)
+		}
+	}
+	var names []string
+	entries, err := os.ReadDir(host)
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if want := "dir f1 f2 f3 f4 f5 f6"; err != nil || strings.Join(names, " ") != want {
+		t.Errorf("the host's directory has %v, %v, want %s", names, err, want)
+	}
+	if got, err := os.Stat(filepath.Join(host, "f4")); err != nil || got.Mode().Perm() != 0o644 {
+		t.Errorf("the host's f4 has mode %v, %v: the guest's chmod reached it", got, err)
+	}
 }
