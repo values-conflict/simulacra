@@ -1189,10 +1189,40 @@ func (b *Backend) allocInode() error {
 }
 
 // MaxInodes is the most files the tree may have, or zero for no limit.
-func (b *Backend) MaxInodes() int64 { return b.maxInodes }
+func (b *Backend) MaxInodes() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.maxInodes
+}
+
+// SetLimits changes the most bytes and the most files the tree may hold (zero for none), as a remount of a tmpfs does: EINVAL for a limit that is less than what it holds now.
+func (b *Backend) SetLimits(limit, maxInodes int64) error {
+	if limit < 0 || maxInodes < 0 {
+		return syscall.EINVAL
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var walk func(n *node)
+	walk = func(n *node) {
+		b.sync(n)
+		for _, c := range n.children {
+			walk(c)
+		}
+	}
+	walk(b.root)
+	if limit > 0 && b.used > limit || maxInodes > 0 && b.inodes > maxInodes {
+		return syscall.EINVAL
+	}
+	b.limit, b.maxInodes = limit, maxInodes
+	return nil
+}
 
 // Limited reports whether the tree has a size limit.
-func (b *Backend) Limited() bool { return b.limit > 0 }
+func (b *Backend) Limited() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.limit > 0
+}
 
 // Headroom is how many more bytes the regular files may hold: the limit less what they are known to hold, which SyncPath brings up to date for a file a guest writes through its descriptor.  It is meaningless, and zero, for a tree with no limit.
 func (b *Backend) Headroom() int64 {

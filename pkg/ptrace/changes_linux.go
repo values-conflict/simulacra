@@ -226,9 +226,7 @@ const (
 
 // refused lists the syscalls that name files, or act on the host's filesystems, in ways the VFS does not serve: left to the kernel they would act on the host's.  Each fails as where the facility is missing or forbidden, so that programs fall back; the phase that serves one removes it.
 var refused = map[uintptr]syscall.Errno{
-	// the mount table and root directory (phases 3 and 9)
-	unix.SYS_MOUNT:         syscall.EPERM,
-	unix.SYS_UMOUNT2:       syscall.EPERM,
+	// the mount table and root directory (phase 9; mount and umount2 of a tmpfs are served: mount_linux.go)
 	unix.SYS_PIVOT_ROOT:    syscall.EPERM,
 	unix.SYS_CHROOT:        syscall.EPERM,
 	unix.SYS_OPEN_TREE:     syscall.ENOSYS,

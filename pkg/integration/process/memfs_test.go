@@ -965,3 +965,139 @@ func TestMemFifosAndSockets(t *testing.T) {
 		}
 	}
 }
+
+// A guest that is root makes a tmpfs with mount(2): on a directory of a tmpfs or of the host's, with the flags and data a tmpfs takes, and has it as its own (a device of its own, its files, its limits); remounts it; and removes it with umount2, which is EBUSY while it is in use unless it is detached.  What it covered shows again.
+const memMountGuest = `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <unistd.h>
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+#define FAILS(n, call, want) CHECK(n, (call) < 0 && errno == (want))
+#define TMPFS_MAGIC 0x01021994
+#define ST_RDONLY 1
+#define ST_NOSUID 2
+
+// mk makes an empty file, and does not keep it open, which would be use
+static int mk(const char *path) {
+	int fd = creat(path, 0600);
+	return fd < 0 ? -1 : close(fd);
+}
+
+int main(void) {
+	struct stat st, parent;
+	struct statfs sf;
+	char block[8192];
+	memset(block, 'x', sizeof block);
+	umask(022);
+	CHECK(1, mkdir("/mnt/m", 0755) == 0 && mkdir("/mnt/n", 0755) == 0);
+
+	// a tmpfs on a directory, owned as it says, with the limits it says, and a device of its own
+	CHECK(10, mount("tmpfs", "/mnt/m", "tmpfs", MS_NOSUID, "size=8k,nr_inodes=4,mode=0700,uid=5,gid=6") == 0);
+	CHECK(11, stat("/mnt/m", &st) == 0 && stat("/mnt", &parent) == 0 && S_ISDIR(st.st_mode) && st.st_uid == 5 && st.st_gid == 6 && (st.st_mode & 07777) == 0700 && st.st_dev != parent.st_dev);
+	CHECK(12, statfs("/mnt/m", &sf) == 0 && sf.f_type == TMPFS_MAGIC && sf.f_blocks == 2 && sf.f_files == 4 && (sf.f_flags & ST_NOSUID));
+	int fd = open("/mnt/m/f", O_CREAT | O_RDWR, 0600);
+	CHECK(13, fd >= 0 && write(fd, block, sizeof block) == sizeof block);
+	FAILS(14, write(fd, block, 1), ENOSPC);
+
+	// in use, so it is not removed; and then it is
+	FAILS(15, umount2("/mnt/m", 0), EBUSY);
+	CHECK(16, close(fd) == 0 && umount2("/mnt/m", 0) == 0);
+	CHECK(17, stat("/mnt/m/f", &st) < 0 && errno == ENOENT && stat("/mnt/m", &st) == 0 && st.st_dev == parent.st_dev && st.st_uid == 0 && (st.st_mode & 07777) == 0755);
+	FAILS(18, umount2("/mnt/m", 0), EINVAL); // it is not a mount point now
+
+	// the owner is the mounter's unless it is said, and a working directory is use
+	CHECK(20, mount("tmpfs", "/mnt/m", "tmpfs", 0, NULL) == 0 && stat("/mnt/m", &st) == 0 && st.st_uid == 0 && (st.st_mode & 07777) == 01777);
+	CHECK(21, chdir("/mnt/m") == 0);
+	FAILS(22, umount2("/mnt/m", 0), EBUSY);
+	CHECK(23, chdir("/") == 0 && umount2("/mnt/m", 0) == 0);
+
+	// a tmpfs on a tmpfs on a tmpfs: what is covered is not lost, and the outer one is in use while the inner is
+	CHECK(30, mount("tmpfs", "/mnt/m", "tmpfs", 0, NULL) == 0);
+	CHECK(31, mk("/mnt/m/a") == 0 && mkdir("/mnt/m/d", 0755) == 0);
+	CHECK(32, mount("tmpfs", "/mnt/m/d", "tmpfs", 0, NULL) == 0 && mk("/mnt/m/d/b") == 0);
+	FAILS(33, umount2("/mnt/m", 0), EBUSY);
+	CHECK(34, umount2("/mnt/m/d", 0) == 0 && stat("/mnt/m/d/b", &st) < 0 && umount2("/mnt/m", 0) == 0);
+	CHECK(35, mount("tmpfs", "/mnt/n", "tmpfs", 0, "size=4k") == 0 && mk("/mnt/n/under") == 0);
+	CHECK(36, mount("tmpfs", "/mnt/n", "tmpfs", 0, "size=8k") == 0 && stat("/mnt/n/under", &st) < 0 && statfs("/mnt/n", &sf) == 0 && sf.f_blocks == 2);
+	CHECK(37, umount2("/mnt/n", 0) == 0 && stat("/mnt/n/under", &st) == 0 && statfs("/mnt/n", &sf) == 0 && sf.f_blocks == 1);
+	CHECK(38, umount2("/mnt/n", 0) == 0 && stat("/mnt/n/under", &st) < 0);
+
+	// a remount: read-only, and the limits
+	CHECK(40, mount("tmpfs", "/mnt/m", "tmpfs", 0, "size=8k") == 0);
+	int g = open("/mnt/m/g", O_CREAT | O_RDWR, 0600);
+	CHECK(41, g >= 0 && write(g, block, 4096) == 4096 && close(g) == 0);
+	CHECK(42, mount(NULL, "/mnt/m", NULL, MS_REMOUNT | MS_RDONLY, NULL) == 0 && statfs("/mnt/m", &sf) == 0 && (sf.f_flags & ST_RDONLY) && sf.f_blocks == 2);
+	FAILS(43, open("/mnt/m/h", O_CREAT | O_RDWR, 0600), EROFS);
+	CHECK(44, mount(NULL, "/mnt/m", NULL, MS_REMOUNT, "size=16k,nr_inodes=9") == 0 && statfs("/mnt/m", &sf) == 0 && !(sf.f_flags & ST_RDONLY) && sf.f_blocks == 4 && sf.f_files == 9);
+	int g2 = open("/mnt/m/g", O_RDWR);
+	CHECK(44, g2 >= 0 && pwrite(g2, block, 4096, 4096) == 4096 && close(g2) == 0); // two pages now
+	FAILS(45, mount(NULL, "/mnt/m", NULL, MS_REMOUNT, "size=4k"), EINVAL); // a page is less than it holds
+	CHECK(45, mount(NULL, "/mnt/m", NULL, MS_REMOUNT, "size=8k") == 0 && statfs("/mnt/m", &sf) == 0 && sf.f_blocks == 2 && sf.f_bfree == 0);
+	FAILS(46, mount(NULL, "/mnt/m", NULL, MS_REMOUNT, "size=nonsense"), EINVAL);
+	CHECK(47, mount(NULL, "/mnt/m", NULL, MS_REMOUNT, "size=0") == 0 && statfs("/mnt/m", &sf) == 0 && sf.f_blocks > 4);
+	FAILS(48, mount(NULL, "/mnt", NULL, MS_REMOUNT | MS_RDONLY, NULL), EPERM); // the supervisor's own
+	FAILS(49, mount(NULL, "/mnt/m/g", NULL, MS_REMOUNT, NULL), EINVAL); // no mount point
+
+	// detached, a mount is gone from the table and what holds it goes on
+	int k = open("/mnt/m/k", O_CREAT | O_RDWR, 0600);
+	CHECK(50, k >= 0 && umount2("/mnt/m", MNT_DETACH) == 0 && write(k, "ok", 2) == 2 && stat("/mnt/m/k", &st) < 0 && fstat(k, &st) == 0 && st.st_size == 2);
+	close(k);
+
+	// over a directory of the host's, which shows again
+	struct stat before;
+	CHECK(60, stat("/usr/share", &before) == 0);
+	CHECK(61, mount("tmpfs", "/usr/share", "tmpfs", 0, "mode=0755") == 0 && stat("/usr/share", &st) == 0 && st.st_dev != before.st_dev && open("/usr/share/zoneinfo", O_RDONLY) < 0);
+	CHECK(62, umount2("/usr/share", 0) == 0 && stat("/usr/share", &st) == 0 && st.st_dev == before.st_dev && st.st_ino == before.st_ino);
+
+	// what is refused, and how
+	FAILS(70, mount("tmpfs", "/nowhere", "tmpfs", 0, NULL), ENOENT);
+	FAILS(71, mount("tmpfs", "/mnt/m/../m/g", "tmpfs", 0, NULL), ENOENT);
+	CHECK(72, mount("tmpfs", "/mnt/m", "tmpfs", 0, NULL) == 0 && mk("/mnt/m/file") == 0);
+	FAILS(73, mount("tmpfs", "/mnt/m/file", "tmpfs", 0, NULL), ENOTDIR);
+	FAILS(74, mount("tmpfs", "/mnt/m", "ext4", 0, NULL), EPERM);
+	FAILS(75, mount("tmpfs", "/mnt/m", "tmpfs", 0, "bogus=1"), EINVAL);
+	FAILS(76, mount("/usr", "/mnt/m", NULL, MS_BIND, NULL), EPERM);
+	FAILS(77, mount(NULL, "/mnt/m", NULL, MS_PRIVATE, NULL), EPERM);
+	FAILS(78, umount2("/mnt", 0), EPERM); // the supervisor's own
+	FAILS(79, umount2("/usr", 0), EINVAL);
+	FAILS(80, umount2("/mnt/m", 0x10), EINVAL);
+	FAILS(81, umount2("/nowhere", 0), ENOENT);
+	CHECK(82, mount("tmpfs", "/mnt/m", "ramfs", 0, NULL) == 0); // a ramfs is a tmpfs here
+	return 0;
+}
+`
+
+func TestMemGuestMount(t *testing.T) {
+	runCGuestIn(t, tmpfsConfig(), memMountGuest)
+}
+
+// Not root, a guest may not change the mount table.
+const memMountUnprivilegedGuest = `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <unistd.h>
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+
+int main(void) {
+	CHECK(10, mount("tmpfs", "/mnt", "tmpfs", 0, NULL) < 0 && errno == EPERM);
+	CHECK(11, umount2("/mnt", 0) < 0 && errno == EPERM);
+	return 0;
+}
+`
+
+func TestMemGuestMountNeedsRoot(t *testing.T) {
+	cfg := tmpfsConfig()
+	cfg.VirtualUID, cfg.VirtualGID = 1000, 1000
+	runCGuestIn(t, cfg, memMountUnprivilegedGuest)
+}

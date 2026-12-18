@@ -229,8 +229,9 @@ int main(void) {
 	WANT(syscall(SYS_name_to_handle_at, AT_FDCWD, "/no-such", handle, &id, 0), EOPNOTSUPP);
 	WANT(syscall(SYS_open_by_handle_at, AT_FDCWD, handle, O_RDONLY), EPERM);
 	WANT(chroot("/"), EPERM);
-	WANT(mount("none", "/sub", "tmpfs", 0, 0), EPERM);
-	WANT(umount2("/sub", 0), EPERM);
+	WANT(mount("none", "/sub", "ext4", 0, 0), EPERM); /* a type that is not served: a tmpfs is, in the process tests */
+	WANT(mount("/sub", "/sub", 0, MS_BIND, 0), EPERM);
+	WANT(umount2("/sub", 0), EINVAL); /* it is no mount point */
 	WANT(syscall(SYS_pivot_root, "/", "/sub"), EPERM);
 	WANT(syscall(428 /* open_tree */, AT_FDCWD, HOSTFILE, 0), ENOSYS);
 	WANT(syscall(430 /* fsopen */, "tmpfs", 0), ENOSYS);

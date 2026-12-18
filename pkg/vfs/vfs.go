@@ -195,6 +195,20 @@ func (v *VirtualFS) Mounts() []*Mount {
 	return out
 }
 
+// ReplaceMount puts m in the table in the place of old, with old's ID, for a remount: a resolution that holds old goes on with it, and the next one finds m.  It reports whether old was in the table.
+func (v *VirtualFS) ReplaceMount(old, m *Mount) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for i, x := range v.mounts {
+		if x == old {
+			m.ID = old.ID
+			v.mounts[i] = m
+			return true
+		}
+	}
+	return false
+}
+
 // RemoveMount deletes m from the table (guest umount path, phase 6+).
 func (v *VirtualFS) RemoveMount(m *Mount) {
 	v.mu.Lock()

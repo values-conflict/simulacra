@@ -192,6 +192,8 @@ func init() {
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) { s.handleDup(ctx) }, unix.SYS_DUP, sysDup2, unix.SYS_DUP3)
 	serve(allABIs, (*supervisor).handleFcntl, unix.SYS_FCNTL) // but not the lock queries, which report a task in a structure the ABI lays out
 
+	serve(allABIs, (*supervisor).handleMount, unix.SYS_MOUNT)     // a tmpfs, and the remount of one: the arguments are pointers and flags
+	serve(allABIs, (*supervisor).handleUmount2, unix.SYS_UMOUNT2) // of a mount the guest made
 	serve(allABIs, (*supervisor).handleStatfs, unix.SYS_STATFS)   // the host's files are answered by the kernel, which writes the structure; those of a tmpfs by the supervisor, in the ABI's (statfs and statfs64 of a 32-bit task)
 	serve(allABIs, (*supervisor).handleFstatfs, unix.SYS_FSTATFS) // likewise
 
