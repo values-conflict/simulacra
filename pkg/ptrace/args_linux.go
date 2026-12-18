@@ -26,7 +26,9 @@ func setArg(thread *simulation.TracedThread, regs *ptraceRegs, i int, v uint64) 
 
 // setNumber has the kernel run the call of the native ABI that nr names (in the number of the task's own ABI) in place of the guest's, which setArg may then give other arguments.
 func setNumber(thread *simulation.TracedThread, regs *ptraceRegs, nr uint64) {
-	thread.SavedNr = regs.nr()
+	if thread.SavedNr == 0 { // the first: a call that is rewritten again must come back as the guest's
+		thread.SavedNr = regs.nr()
+	}
 	regs.setNr(regs.numberOf(nr))
 }
 

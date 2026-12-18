@@ -35,12 +35,14 @@ func abiOf(arch uint32, nr uintptr) (abi, bool) {
 const (
 	callSetThreadArea = 0x7ffe0000 + iota
 	callGetThreadArea
+	callSocketcall
 )
 
 // archNarrowRows are the calls the i386 ABI has that others do not.
 var archNarrowRows = []narrowRow{
 	{"set_thread_area", callSetThreadArea},
 	{"get_thread_area", callGetThreadArea},
+	{"socketcall", callSocketcall},
 }
 
 // archNumberedRows are calls with a number and no name in the tables.

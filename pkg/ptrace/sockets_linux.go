@@ -16,14 +16,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// amd64 socket address sizes, and the name fields of struct msghdr
+// socket address sizes, which are the same in every ABI
 const (
-	sockaddrMax   = 128 // sizeof(struct sockaddr_storage)
-	familySize    = 2
-	sunPathMax    = 108
-	msghdrName    = 0
-	msghdrNamelen = 8
-	mmsghdrLen    = msghdrSize // offset of msg_len in struct mmsghdr
+	sockaddrMax = 128 // sizeof(struct sockaddr_storage)
+	familySize  = 2
+	sunPathMax  = 108
 )
 
 // socketPath returns the path a unix socket address names.  ok is false for other families, for abstract and unnamed addresses, and for ones too long for the kernel to accept.
@@ -115,14 +112,16 @@ func (s *supervisor) handleSendHeader(ctx *simulation.SyscallCtx, regs *ptraceRe
 	if many && uint32(ctx.Args[2]) == 0 {
 		return // reads nothing
 	}
-	var header [msghdrSize]byte
-	if err := ctx.ReadMem(ctx.Args[1], header[:]); err != nil {
+	l := msgLayoutOf(abi(ctx.Thread.ABI))
+	w := uintptr(l.align)
+	var header [56]byte
+	if err := ctx.ReadMem(ctx.Args[1], header[:l.size]); err != nil {
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT))
 		return
 	}
 	var address []byte
-	name := uintptr(binary.LittleEndian.Uint64(header[msghdrName:]))
-	if n := int(int32(binary.LittleEndian.Uint32(header[msghdrNamelen:]))); name != 0 && n != 0 {
+	name := word(header[l.name:], w)
+	if n := int(int32(binary.LittleEndian.Uint32(header[l.namelen:]))); name != 0 && n != 0 {
 		if n < 0 {
 			s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
 			return
@@ -132,18 +131,18 @@ func (s *supervisor) handleSendHeader(ctx *simulation.SyscallCtx, regs *ptraceRe
 			return
 		}
 	}
-	view, guest, ok := s.scratch(ctx, regs, scratchAddress, msghdrSize+len(address))
+	view, guest, ok := s.scratch(ctx, regs, scratchAddress, l.size+len(address))
 	if !ok {
 		return
 	}
 	if address == nil {
 		name = 0
 	} else {
-		name = guest + msghdrSize
+		name = guest + uintptr(l.size)
 	}
-	binary.LittleEndian.PutUint64(header[msghdrName:], uint64(name))
-	binary.LittleEndian.PutUint32(header[msghdrNamelen:], uint32(len(address)))
-	copy(view[copy(view, header[:]):], address)
+	copy(header[l.name:], appendWord(nil, name, w))
+	binary.LittleEndian.PutUint32(header[l.namelen:], uint32(len(address)))
+	copy(view[copy(view, header[:l.size]):], address)
 	if !many {
 		setArg(ctx.Thread, regs, 1, uint64(guest))
 		return
@@ -161,7 +160,7 @@ func (s *supervisor) finishSentOne(hostPID int, addr uintptr, regs *ptraceRegs) 
 		return // including to be restarted
 	}
 	regs.setResult(1)
-	if err := s.writeMem(hostPID, addr+mmsghdrLen, binary.LittleEndian.AppendUint32(nil, uint32(sent))); err != nil {
+	if err := s.writeMem(hostPID, addr+uintptr(msgLayoutOf(regs.abi).size), binary.LittleEndian.AppendUint32(nil, uint32(sent))); err != nil {
 		regs.setResult(negErrno(syscall.EFAULT))
 	}
 }

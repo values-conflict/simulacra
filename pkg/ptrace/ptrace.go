@@ -670,7 +670,8 @@ func (s *supervisor) handlePtraceEvent(ctx context.Context, hostPID int, proc *s
 			s.zeroAuxvSysinfoEhdr(hostPID, regs)
 		}
 		// NB: AwaitingPassthroughExit is deliberately NOT cleared: the execve's exit stop still arrives and must pair with its entry, or every later stop on this thread is entry/exit-swapped
-		clearPending(thread) // the old image, and any buffers in it, are gone
+		clearPending(thread)        // the old image, and any buffers in it, are gone
+		thread.CompatRobustList = 0 // and its robust list
 		s.pendingForkVirtualPID.Delete(hostPID)
 		s.detachArena(hostPID)
 		s.needsSetup.Store(hostPID, struct{}{})
@@ -686,7 +687,7 @@ func (s *supervisor) handlePtraceEvent(ctx context.Context, hostPID int, proc *s
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 
 	case unix.PTRACE_EVENT_EXIT:
-		s.releaseRobustOnExit(hostPID, proc)
+		s.releaseRobustOnExit(hostPID, proc, thread)
 		s.ptraceCont(hostPID, 0) //nolint:errcheck
 
 	case unix.PTRACE_EVENT_VFORK_DONE:

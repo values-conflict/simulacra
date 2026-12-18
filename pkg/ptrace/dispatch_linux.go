@@ -51,6 +51,13 @@ func init() {
 	}, unix.SYS_SET_TID_ADDRESS)
 
 	serve(allABIs, (*supervisor).handlePrctl, unix.SYS_PRCTL)
+
+	// the call passes through; a 32-bit task's robust list is kept by the kernel apart from the native one, so its head is taken from the call
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		if isNarrow(ctx) && ctx.Args[1] == robustHeadSize(4) {
+			ctx.Thread.CompatRobustList = ctx.Args[0]
+		}
+	}, unix.SYS_SET_ROBUST_LIST)
 	serve(allABIs, (*supervisor).handleKill, unix.SYS_KILL)
 
 	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
@@ -59,25 +66,26 @@ func init() {
 
 	serve(nativeOnly, (*supervisor).handleCapability, unix.SYS_CAPGET, unix.SYS_CAPSET)
 
-	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	// the socket calls read their addresses and message headers through the ABI (msgLayout), and a 32-bit socketcall is unpacked into them
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		if s.handleSend(ctx, regs) {
 			s.handleSendHeader(ctx, regs)
 		}
 	}, unix.SYS_SENDMSG, unix.SYS_SENDMMSG)
 
-	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		s.handleAddress(ctx, regs, 1, false)
 	}, unix.SYS_CONNECT)
 
-	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		s.handleAddress(ctx, regs, 1, true)
 	}, unix.SYS_BIND)
 
-	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		s.handleAddress(ctx, regs, 4, false)
 	}, unix.SYS_SENDTO)
 
-	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		s.handleRecv(ctx)
 	}, unix.SYS_RECVMSG, unix.SYS_RECVMMSG)
 

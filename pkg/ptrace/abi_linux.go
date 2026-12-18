@@ -104,6 +104,8 @@ var narrowRows = []narrowRow{
 	{"getppid", unix.SYS_GETPPID},
 	{"gettid", unix.SYS_GETTID},
 	{"set_tid_address", unix.SYS_SET_TID_ADDRESS},
+	{"set_robust_list", unix.SYS_SET_ROBUST_LIST},
+	{"get_robust_list", unix.SYS_GET_ROBUST_LIST},
 
 	// descriptors, whose handlers read nothing of the guest's memory that an ABI lays out
 	{"open", sysOpen},
@@ -148,6 +150,26 @@ var narrowRows = []narrowRow{
 	{"getresuid32", unix.SYS_GETRESUID},
 	{"getresgid32", unix.SYS_GETRESGID},
 	{"getgroups32", unix.SYS_GETGROUPS},
+
+	// sockets: the 32-bit ABIs also have these as direct calls (i386 only since Linux 4.3, besides its socketcall multiplexer), and the handlers of the ones that take addresses and message headers read them through the ABI
+	{"socket", unix.SYS_SOCKET},
+	{"socketpair", unix.SYS_SOCKETPAIR},
+	{"bind", unix.SYS_BIND},
+	{"connect", unix.SYS_CONNECT},
+	{"listen", unix.SYS_LISTEN},
+	{"accept4", unix.SYS_ACCEPT4},
+	{"getsockname", unix.SYS_GETSOCKNAME},
+	{"getpeername", unix.SYS_GETPEERNAME},
+	{"sendto", unix.SYS_SENDTO},
+	{"recvfrom", unix.SYS_RECVFROM},
+	{"shutdown", unix.SYS_SHUTDOWN},
+	{"setsockopt", unix.SYS_SETSOCKOPT},
+	{"getsockopt", unix.SYS_GETSOCKOPT},
+	{"sendmsg", unix.SYS_SENDMSG},
+	{"recvmsg", unix.SYS_RECVMSG},
+	{"sendmmsg", unix.SYS_SENDMMSG},
+	{"recvmmsg", unix.SYS_RECVMMSG},
+	{"recvmmsg_time64", unix.SYS_RECVMMSG},
 
 	// tasks
 	{"execve", unix.SYS_EXECVE},

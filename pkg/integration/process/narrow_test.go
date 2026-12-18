@@ -124,12 +124,15 @@ func runNarrow(t *testing.T, path string, arch uint32) int {
 const goProgram = `package main
 
 import (
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
+	"unsafe"
 )
 
 func main() {
@@ -193,6 +196,57 @@ func main() {
 	if wd, err := os.Getwd(); err != nil || wd != "/" {
 		os.Exit(21)
 	}
+	// a thread's robust list: the lock it holds, which it names by its virtual thread ID, is released by the kernel when the thread dies, and the kernel looks for the host's ID, which the supervisor must have put there
+	mem, err := syscall.Mmap(-1, 0, 4096, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+	if err != nil {
+		os.Exit(40)
+	}
+	base := uintptr(unsafe.Pointer(&mem[0]))
+	put := func(off int, v uint32) { binary.LittleEndian.PutUint32(mem[off:], v) }
+	tid := make(chan uint32)
+	go func() {
+		runtime.LockOSThread() // never unlocked: the thread ends with this goroutine
+		id := uint32(syscall.Gettid())
+		// the head (12 bytes: the list, the offset of a lock word from its entry, and the one being taken), the entry that the list holds, and the lock word 4 bytes after it
+		put(0, uint32(base+16))
+		put(4, 4)
+		put(8, 0)
+		put(16, uint32(base))
+		put(20, id)
+		syscall.RawSyscall(syscall.SYS_SET_ROBUST_LIST, base, 12, 0)
+		tid <- id
+	}()
+	id := <-tid
+	for i := 0; i < 300 && binary.LittleEndian.Uint32(mem[20:]) == id; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if binary.LittleEndian.Uint32(mem[20:])&0x40000000 == 0 { // FUTEX_OWNER_DIED
+		os.Exit(41)
+	}
+	// sockets, whose message header and control messages are laid out as the ABI does: the credentials sent are the guest's own, virtual, and arrive as such, though the kernel was given and reports the real ones
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		os.Exit(50)
+	}
+	if err := syscall.SetsockoptInt(fds[1], syscall.SOL_SOCKET, syscall.SO_PASSCRED, 1); err != nil {
+		os.Exit(51)
+	}
+	sent := syscall.Ucred{Pid: int32(os.Getpid()), Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid())}
+	if err := syscall.Sendmsg(fds[0], []byte("x"), syscall.UnixCredentials(&sent), nil, 0); err != nil {
+		os.Exit(52)
+	}
+	oob := make([]byte, 128)
+	_, oobn, _, _, err := syscall.Recvmsg(fds[1], make([]byte, 1), oob, 0)
+	if err != nil {
+		os.Exit(53)
+	}
+	msgs, err := syscall.ParseSocketControlMessage(oob[:oobn])
+	if err != nil || len(msgs) != 1 {
+		os.Exit(54)
+	}
+	if got, err := syscall.ParseUnixCredentials(&msgs[0]); err != nil || *got != sent {
+		os.Exit(55)
+	}
 	// a child that is waited for: started by the 32-bit ABI's clone and execve, with a vector of 4-byte pointers, and reaped by wait4
 	child := exec.Command(os.Args[0], "child", "with an argument")
 	child.Stderr = os.Stderr
@@ -248,6 +302,6 @@ func TestStaticGoProgram32(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := runNarrow(t, path, arch); got != 0 {
-		t.Errorf("exit status %d, want 0 (10: process ID, 11: thread ID, 12: open, 13: read, 14 to 17: stat of a file, 18 and 19: a directory, 20 and 21: the working directory, 22 to 25: a child, and a script, that are run and waited for; others: the runtime itself)", got)
+		t.Errorf("exit status %d, want 0 (10: process ID, 11: thread ID, 12: open, 13: read, 14 to 17: stat of a file, 18 and 19: a directory, 20 and 21: the working directory, 22 to 25: a child, and a script, that are run and waited for, 40 and 41: a robust lock released when its thread ends, 50 to 55: credentials sent through a socket; others: the runtime itself)", got)
 	}
 }

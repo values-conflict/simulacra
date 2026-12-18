@@ -15,46 +15,67 @@ import (
 
 const (
 	futexTIDMask    = 0x3fffffff // FUTEX_TID_MASK
-	robustHeadSize  = 24         // struct robust_list_head
 	robustListLimit = 2048       // ROBUST_LIST_LIMIT
 
 	// the owner is rewritten three bytes at a time: every TID fits (pid_max is at most 2^22), and the top byte, where contenders atomically set FUTEX_WAITERS, is left alone
 	futexOwnerBytes = 3
 )
 
-// ownedRobustLocks returns the addresses of the lock words on hostTID's robust list that name owner.
-func (s *supervisor) ownedRobustLocks(hostTID int, owner simulation.VirtualPID) []uintptr {
+// robustHeadSize is the size of `struct robust_list_head`, which holds three pointers (the list, the offset of a lock word from its entry, and the lock being taken or released): the width of a pointer of the ABI that registered it.
+func robustHeadSize(w uintptr) uintptr { return 3 * w }
+
+// ownedRobustLocks returns the addresses of the lock words on hostTID's robust lists that name owner: the native one the kernel reports, and the one a 32-bit task registered (compatHead, which the supervisor recorded, since the kernel reports it to nobody).
+func (s *supervisor) ownedRobustLocks(hostTID int, owner simulation.VirtualPID, compatHead uintptr) []uintptr {
+	read := func(addr uintptr, buf []byte) error { return s.readMem(hostTID, addr, buf) }
+	locks := robustLocks(read, nativeHead(hostTID), 8, owner)
+	if compatHead != 0 {
+		locks = append(locks, robustLocks(read, compatHead, 4, owner)...)
+	}
+	return locks
+}
+
+// nativeHead returns the head of the native robust list of the thread hostTID, or zero.
+func nativeHead(hostTID int) uintptr {
 	var head, size uintptr
 	// ISOLATION: native get_robust_list on a guest thread.
 	// Checked against: the isolation invariant -- it only reads, and only a supervised thread.
 	// Safe because: hostTID is the guest thread whose stop is being handled.
 	if _, _, errno := unix.Syscall(unix.SYS_GET_ROBUST_LIST, uintptr(hostTID), uintptr(unsafe.Pointer(&head)), uintptr(unsafe.Pointer(&size))); errno != 0 {
 		slog.Debug("get_robust_list", "pid", hostTID, "errno", errno)
+		return 0
+	}
+	return head
+}
+
+// robustLocks walks the robust list whose head is at head, of pointers w bytes wide, and returns the addresses of the lock words that name owner.
+func robustLocks(read func(uintptr, []byte) error, head, w uintptr, owner simulation.VirtualPID) []uintptr {
+	if head == 0 {
 		return nil
 	}
-	var hdr [robustHeadSize]byte
-	if head == 0 || s.readMem(hostTID, head, hdr[:]) != nil {
+	var hdr [24]byte
+	if read(head, hdr[:robustHeadSize(w)]) != nil {
 		return nil
 	}
-	next := uintptr(binary.LittleEndian.Uint64(hdr[0:8]))
-	offset := uintptr(binary.LittleEndian.Uint64(hdr[8:16])) // signed: the addition wraps as intended
-	pending := uintptr(binary.LittleEndian.Uint64(hdr[16:24]))
+	next := word(hdr[0:], w)
+	offset := word(hdr[w:], w) // signed: the addition wraps as intended, at the width of a pointer
+	pending := word(hdr[2*w:], w)
+	wrap := func(addr uintptr) uintptr { return addr & (1<<(8*w) - 1) }
 
 	var locks []uintptr
 	check := func(entry uintptr) {
-		addr := entry&^1 + offset // the low bit of an entry marks a priority-inheritance lock
-		var word [4]byte
-		if s.readMem(hostTID, addr, word[:]) == nil && binary.LittleEndian.Uint32(word[:])&futexTIDMask == uint32(owner) {
+		addr := wrap(entry&^1 + offset) // the low bit of an entry marks a priority-inheritance lock
+		var lock [4]byte
+		if read(addr, lock[:]) == nil && binary.LittleEndian.Uint32(lock[:])&futexTIDMask == uint32(owner) {
 			locks = append(locks, addr)
 		}
 	}
 	for n := 0; n < robustListLimit && next != 0 && next&^1 != head; n++ {
 		var link [8]byte
-		if s.readMem(hostTID, next&^1, link[:]) != nil {
+		if read(next&^1, link[:w]) != nil {
 			break
 		}
 		check(next)
-		next = uintptr(binary.LittleEndian.Uint64(link[:]))
+		next = word(link[:], w)
 	}
 	if pending&^1 != 0 {
 		check(pending) // a lock being taken or released when the thread stopped
@@ -67,11 +88,11 @@ func hostOwner(hostTID int) []byte {
 }
 
 // releaseRobustOnExit prepares an exiting thread's robust locks for the kernel's release of them.
-func (s *supervisor) releaseRobustOnExit(hostTID int, proc *simulation.Process) {
+func (s *supervisor) releaseRobustOnExit(hostTID int, proc *simulation.Process, thread *simulation.TracedThread) {
 	if int(proc.VirtualTID()) == hostTID {
 		return // --pid=host: the words already name the host TID
 	}
-	for _, addr := range s.ownedRobustLocks(hostTID, proc.VirtualTID()) {
+	for _, addr := range s.ownedRobustLocks(hostTID, proc.VirtualTID(), thread.CompatRobustList) {
 		if err := s.writeMem(hostTID, addr, hostOwner(hostTID)); err != nil {
 			slog.Debug("robust lock rewrite", "pid", hostTID, "err", err)
 		}
@@ -83,7 +104,7 @@ func (s *supervisor) releaseRobustOnExec(ctx *simulation.SyscallCtx) {
 	if int(ctx.Process.VirtualTID()) == ctx.HostPID || ctx.HostPID != ctx.Process.HostTGID() {
 		return
 	}
-	for _, addr := range s.ownedRobustLocks(ctx.HostPID, ctx.Process.VirtualTID()) {
+	for _, addr := range s.ownedRobustLocks(ctx.HostPID, ctx.Process.VirtualTID(), ctx.Thread.CompatRobustList) {
 		if err := rewriteMem(ctx, addr, hostOwner(ctx.HostPID)); err != nil {
 			slog.Debug("robust lock rewrite", "pid", ctx.HostPID, "err", err)
 		}
