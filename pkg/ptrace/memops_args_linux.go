@@ -1,0 +1,276 @@
+//go:build linux
+
+// What each syscall that changes an in-memory tree asks for, read from its arguments into a memOp: where the arguments are, in what layout, and in the ABI of the task.
+
+package ptrace
+
+import (
+	"encoding/binary"
+	"syscall"
+	"time"
+
+	"github.com/values-conflict/simulacra/pkg/simulation"
+	"golang.org/x/sys/unix"
+)
+
+// narrowIs reports whether the syscall of a 32-bit task is the call of the kernel's name, where one number of the task's ABI and another of it are the same call of the native one but not the same call to read the arguments of: the `_time64` forms, which have 64-bit times, and the 64-bit `truncate64`.
+func narrowIs(regs *ptraceRegs, name string) bool {
+	n, ok := narrowNumbers[name]
+	return ok && regs.abi == abiNarrow && syscallNumber(regs.nr()) == n
+}
+
+// mutateMem serves the change to the filesystem that the syscall asks for, if it is one the tree of an in-memory layer serves, and reports whether it did.  The path the change is made to is vpath, as anchored; a second path, an old name, is read here.  A syscall that this does not read is not handled, and is refused as a read-only tree refuses it.
+func (s *supervisor) mutateMem(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string) (handled bool) {
+	op, state := s.memOpOf(ctx, regs, ctx.Nr, vpath)
+	switch state {
+	case argsFailed:
+		return true
+	case argsUnserved:
+		return false
+	}
+	opts := resolveOpts(ctx.Process, op.follow)
+	handled, errno := serveMemOp(ctx.Sim.VFS, opts, guestUmask(ctx.Process.HostTGID()), op)
+	if handled {
+		s.intercept(ctx.Thread, regs, negErrno(errno))
+	}
+	return handled
+}
+
+// whether the arguments of a syscall were read into an op
+const (
+	argsRead = iota
+	argsFailed
+	argsUnserved
+)
+
+// memOpOf reads the arguments of syscall nr into the op they ask for.  It fails the syscall itself (argsFailed) when an argument cannot be read.
+func (s *supervisor) memOpOf(ctx *simulation.SyscallCtx, regs *ptraceRegs, nr uintptr, vpath string) (memOp, int) {
+	a := ctx.Args
+	fail := func(errno syscall.Errno) (memOp, int) {
+		s.intercept(ctx.Thread, regs, negErrno(errno))
+		return memOp{}, argsFailed
+	}
+	second := func(dirfd uintptr, addr uintptr) (string, bool) {
+		p, _, ok := s.virtualPath(ctx, regs, dirfd, addr, false)
+		return p, ok
+	}
+	switch nr {
+	case sysMkdir:
+		return memOp{kind: opMkdir, path: vpath, mode: uint32(a[1])}, argsRead
+	case unix.SYS_MKDIRAT:
+		return memOp{kind: opMkdir, path: vpath, mode: uint32(a[2])}, argsRead
+	case sysMknod:
+		return memOp{kind: opMknod, path: vpath, mode: uint32(a[1]), dev: uint64(a[2])}, argsRead
+	case unix.SYS_MKNODAT:
+		return memOp{kind: opMknod, path: vpath, mode: uint32(a[2]), dev: uint64(a[3])}, argsRead
+	case sysSymlink, unix.SYS_SYMLINKAT:
+		target, errno := readPath(ctx.ReadMem, a[0])
+		if errno != 0 {
+			return fail(errno)
+		}
+		return memOp{kind: opSymlink, path: vpath, target: target}, argsRead
+	case sysLink:
+		old, ok := second(atFDCWD, a[0])
+		if !ok {
+			return memOp{}, argsFailed
+		}
+		return memOp{kind: opLink, path: old, path2: vpath}, argsRead
+	case unix.SYS_LINKAT:
+		old, ok := second(a[0], a[1])
+		if !ok {
+			return memOp{}, argsFailed
+		}
+		return memOp{kind: opLink, path: old, path2: vpath, follow: a[4]&unix.AT_SYMLINK_FOLLOW != 0}, argsRead
+	case sysUnlink:
+		return memOp{kind: opUnlink, path: vpath}, argsRead
+	case unix.SYS_UNLINKAT:
+		if a[2]&^unix.AT_REMOVEDIR != 0 {
+			return fail(syscall.EINVAL)
+		}
+		kind := opUnlink
+		if a[2]&unix.AT_REMOVEDIR != 0 {
+			kind = opRmdir
+		}
+		return memOp{kind: kind, path: vpath}, argsRead
+	case sysRmdir:
+		return memOp{kind: opRmdir, path: vpath}, argsRead
+	case sysRename:
+		to, ok := second(atFDCWD, a[1])
+		if !ok {
+			return memOp{}, argsFailed
+		}
+		return memOp{kind: opRename, path: vpath, path2: to}, argsRead
+	case unix.SYS_RENAMEAT, unix.SYS_RENAMEAT2:
+		to, ok := second(a[2], a[3])
+		if !ok {
+			return memOp{}, argsFailed
+		}
+		op := memOp{kind: opRename, path: vpath, path2: to}
+		if nr == unix.SYS_RENAMEAT2 {
+			op.flags = uint32(a[4])
+		}
+		return op, argsRead
+	case sysChmod:
+		return memOp{kind: opChmod, path: vpath, follow: true, mode: uint32(a[1])}, argsRead
+	case unix.SYS_FCHMODAT:
+		return memOp{kind: opChmod, path: vpath, follow: true, mode: uint32(a[2])}, argsRead
+	case sysFchmodat2:
+		if a[3]&^unix.AT_SYMLINK_NOFOLLOW != 0 {
+			return fail(syscall.EINVAL)
+		}
+		return memOp{kind: opChmod, path: vpath, follow: a[3]&unix.AT_SYMLINK_NOFOLLOW == 0, mode: uint32(a[2])}, argsRead
+	case sysChown:
+		return memOp{kind: opChown, path: vpath, follow: true, uid: uint32(a[1]), gid: uint32(a[2])}, argsRead
+	case sysLchown:
+		return memOp{kind: opChown, path: vpath, uid: uint32(a[1]), gid: uint32(a[2])}, argsRead
+	case unix.SYS_FCHOWNAT:
+		if a[4]&^(unix.AT_SYMLINK_NOFOLLOW|unix.AT_EMPTY_PATH) != 0 {
+			return fail(syscall.EINVAL)
+		}
+		return memOp{kind: opChown, path: vpath, follow: a[4]&unix.AT_SYMLINK_NOFOLLOW == 0, uid: uint32(a[2]), gid: uint32(a[3])}, argsRead
+	case sysUtime, sysUtimes, sysFutimesat:
+		return s.timesOp(ctx, regs, vpath)
+	case unix.SYS_UTIMENSAT:
+		return s.timesOp(ctx, regs, vpath)
+	case unix.SYS_TRUNCATE:
+		length := int64(a[1])
+		switch {
+		case narrowIs(regs, "truncate64"):
+			lo, hi := a[1], a[2]
+			if narrowPadsWideArgs { // the 64-bit argument starts at an even register
+				lo, hi = a[2], a[3]
+			}
+			length = int64(uint64(uint32(hi))<<32 | uint64(uint32(lo)))
+		case isNarrow(ctx):
+			length = int64(int32(a[1]))
+		}
+		return memOp{kind: opTruncate, path: vpath, follow: true, length: length}, argsRead
+	case unix.SYS_SETXATTR, unix.SYS_LSETXATTR:
+		name, errno := readPath(ctx.ReadMem, a[1])
+		if errno != 0 {
+			return fail(errno)
+		}
+		if a[3] > 1<<16 {
+			return fail(syscall.E2BIG)
+		}
+		value := make([]byte, a[3])
+		if len(value) > 0 {
+			if err := ctx.ReadMem(a[2], value); err != nil {
+				return fail(syscall.EFAULT)
+			}
+		}
+		return memOp{kind: opSetxattr, path: vpath, follow: nr == unix.SYS_SETXATTR, name: name, value: value, flags: uint32(a[4])}, argsRead
+	case unix.SYS_REMOVEXATTR, unix.SYS_LREMOVEXATTR:
+		name, errno := readPath(ctx.ReadMem, a[1])
+		if errno != 0 {
+			return fail(errno)
+		}
+		return memOp{kind: opRemovexattr, path: vpath, follow: nr == unix.SYS_REMOVEXATTR, name: name}, argsRead
+	}
+	return memOp{}, argsUnserved
+}
+
+// timesOp reads the times of utime, utimes, futimesat and utimensat, in the layout of the task's ABI.
+func (s *supervisor) timesOp(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string) (memOp, int) {
+	a := ctx.Args
+	op := memOp{kind: opUtimens, path: vpath, follow: true}
+	var addr uintptr
+	switch ctx.Nr {
+	case sysUtime, sysUtimes:
+		addr = a[1]
+	case sysFutimesat:
+		addr = a[2]
+	default: // utimensat
+		addr = a[2]
+		if a[3]&^(unix.AT_SYMLINK_NOFOLLOW|unix.AT_EMPTY_PATH) != 0 {
+			s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
+			return memOp{}, argsFailed
+		}
+		op.follow = a[3]&unix.AT_SYMLINK_NOFOLLOW == 0
+	}
+	if addr == 0 {
+		return op, argsRead // the time now
+	}
+	// the size of one second field and one fraction field, by syscall and ABI
+	word := 8
+	if isNarrow(ctx) && !narrowIs(regs, "utimensat_time64") {
+		word = 4
+	}
+	buf := make([]byte, 4*word)
+	n := 4 * word
+	if ctx.Nr == sysUtime {
+		n = 2 * word // a struct utimbuf: two times, with no fractions
+	}
+	if err := ctx.ReadMem(addr, buf[:n]); err != nil {
+		s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT))
+		return memOp{}, argsFailed
+	}
+	field := func(i int) int64 {
+		if word == 8 {
+			return int64(binary.LittleEndian.Uint64(buf[i*8:]))
+		}
+		return int64(int32(binary.LittleEndian.Uint32(buf[i*4:])))
+	}
+	op.times = make([]*time.Time, 2)
+	for i := range 2 {
+		sec, frac := field(2*i), field(2*i+1)
+		if ctx.Nr == sysUtime {
+			frac = 0
+		}
+		switch {
+		case ctx.Nr == unix.SYS_UTIMENSAT && frac == utimeNow:
+			now := time.Now()
+			op.times[i] = &now
+		case ctx.Nr == unix.SYS_UTIMENSAT && frac == utimeOmit:
+			op.omit[i] = true
+		default:
+			if ctx.Nr != unix.SYS_UTIMENSAT { // microseconds
+				frac *= 1000
+			}
+			if frac < 0 || frac >= 1e9 {
+				s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
+				return memOp{}, argsFailed
+			}
+			t := time.Unix(sec, frac)
+			op.times[i] = &t
+		}
+	}
+	return op, argsRead
+}
+
+// mutateMemByDescriptor serves the change that a syscall makes to the file open as fd, if that is a file of an in-memory layer that still has its name: the by-descriptor syscalls take the arguments of the by-path ones with the descriptor in the place of the path.  ftruncate is the kernel's, since the guest holds the file.
+func (s *supervisor) mutateMemByDescriptor(ctx *simulation.SyscallCtx, regs *ptraceRegs, fd uintptr) bool {
+	e, ok := ctx.Process.GetFD(simulation.VirtualFD(int32(fd)))
+	if !ok || e.VFSPath == "" {
+		return false
+	}
+	if r, err := ctx.Sim.VFS.Resolve(e.VFSPath, resolveOpts(ctx.Process, true)); err != nil || r.Mem == nil {
+		return false
+	}
+	nr := ctx.Nr
+	switch nr {
+	case unix.SYS_FCHMOD:
+		nr = sysChmod
+	case unix.SYS_FCHOWN:
+		nr = sysChown
+	case unix.SYS_FSETXATTR:
+		nr = unix.SYS_SETXATTR
+	case unix.SYS_FREMOVEXATTR:
+		nr = unix.SYS_REMOVEXATTR
+	case unix.SYS_FTRUNCATE:
+		return false
+	}
+	op, state := s.memOpOf(ctx, regs, nr, e.VFSPath)
+	switch state {
+	case argsFailed:
+		return true
+	case argsUnserved:
+		return false
+	}
+	op.follow = true
+	handled, errno := serveMemOp(ctx.Sim.VFS, resolveOpts(ctx.Process, true), guestUmask(ctx.Process.HostTGID()), op)
+	if handled {
+		s.intercept(ctx.Thread, regs, negErrno(errno))
+	}
+	return handled
+}

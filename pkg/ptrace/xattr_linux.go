@@ -107,6 +107,8 @@ func (s *supervisor) handleXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs) b
 	switch {
 	case r.Synthetic:
 		real()
+	case r.Mem != nil:
+		s.memXattr(ctx, regs, r, c)
 	case c.list:
 		s.listXattrs(ctx, regs, r, c)
 	default:

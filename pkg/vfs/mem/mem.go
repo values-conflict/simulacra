@@ -85,13 +85,14 @@ type node struct {
 	mtime    time.Time
 	ctime    time.Time
 
-	children map[string]*node // a directory's entries
-	parent   *node            // a directory's parent, itself for the root
-	target   string           // a symbolic link's target
-	size     int64            // a regular file's size
-	file     File             // a regular file's data, made when first wanted
-	opens    int              // handles open on it, so that an unlinked file lives on while one is
-	xattrs   map[string][]byte
+	children  map[string]*node // a directory's entries
+	parent    *node            // a directory's parent, itself for the root
+	target    string           // a symbolic link's target
+	size      int64            // a regular file's size
+	file      File             // a regular file's data, made when first wanted
+	fileMtime time.Time        // the modification time the anonymous file had when it was last asked, so that a change of it, and no other, is a change by a guest
+	opens     int              // handles open on it, so that an unlinked file lives on while one is
+	xattrs    map[string][]byte
 }
 
 func (n *node) isDir() bool  { return n.mode&unix.S_IFMT == unix.S_IFDIR }
@@ -285,8 +286,11 @@ func (b *Backend) sync(n *node) {
 		b.used += size - n.size
 		n.size = size
 	}
-	if mt := fi.ModTime(); mt.After(n.mtime) {
-		n.mtime = mt
+	if mt := fi.ModTime(); !mt.Equal(n.fileMtime) { // written through a descriptor since it was last asked
+		n.fileMtime = mt
+		if mt.After(n.mtime) {
+			n.mtime = mt
+		}
 	}
 }
 
@@ -631,6 +635,7 @@ func (b *Backend) Utimens(p string, atime, mtime *time.Time) error {
 	if err != nil {
 		return err
 	}
+	b.sync(n) // what the file has had done to it so far is before this
 	if atime != nil {
 		n.atime = *atime
 	}

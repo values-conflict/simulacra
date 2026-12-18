@@ -156,6 +156,7 @@ func TestRunFlags(t *testing.T) {
 	}{
 		{"inherit", nil, host},
 		{"clear", []string{"--env-clear"}, []string{}},
+		{"in-memory", []string{"--in-memory"}, host},
 		{"clear applies before edits wherever it appears", []string{"--env", "A=1", "--env-clear", "--env", "TERM"}, []string{"A=1", "TERM=t"}},
 		{"env and env-unset keep their relative order", []string{"--env-clear", "--env", "A=1", "--env-unset", "A", "--env", "B=2"}, []string{"B=2"}},
 		{"env-unset with a value", []string{"--env-unset", "A=1"}, nil},
@@ -165,7 +166,6 @@ func TestRunFlags(t *testing.T) {
 		{"single-valued flag twice", []string{"--unknown-syscall", "enosys", "--unknown-syscall", "enosys"}, nil},
 		{"workdir twice", []string{"--workdir", "/a", "--workdir", "/b"}, nil},
 		{"workdir under two names", []string{"-w", "/a", "--chdir", "/b"}, nil},
-		{"in-memory before tmpfs exists", []string{"--in-memory"}, nil},
 		{"user without a GID", []string{"--user", "1000"}, nil},
 		{"user by name", []string{"--user", "root:root"}, nil},
 		{"negative user", []string{"--user", "-1:0"}, nil},
@@ -194,5 +194,22 @@ func TestRunFlags(t *testing.T) {
 				t.Errorf("environment = %q, want %q", cfg.Environ, tt.environ)
 			}
 		})
+	}
+}
+
+// --in-memory is the simulation's InMemory option.
+func TestInMemoryFlag(t *testing.T) {
+	var f runFlags
+	flags := pflag.NewFlagSet("run", pflag.ContinueOnError)
+	f.register(flags)
+	if err := flags.Parse([]string{"--in-memory"}); err != nil {
+		t.Fatal(err)
+	}
+	var cfg simulation.Config
+	if err := f.apply(&cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.InMemory {
+		t.Error("--in-memory did not set Config.InMemory")
 	}
 }

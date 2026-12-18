@@ -30,3 +30,6 @@ const sysMmap = unix.SYS_MMAP
 func abiOf(arch uint32, nr uintptr) (abi, bool) {
 	return abiNarrow, arch == unix.AUDIT_ARCH_I386
 }
+
+// narrowPadsWideArgs is whether a 32-bit task's 64-bit syscall argument starts at an even register, leaving the one before it unused (the ARM EABI does, i386 does not).
+const narrowPadsWideArgs = false

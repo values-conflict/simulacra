@@ -785,3 +785,27 @@ func TestWhatADescriptorChangesIsNoticed(t *testing.T) {
 type statFails struct{ File }
 
 func (statFails) Stat() (os.FileInfo, error) { return nil, errors.New("no stat") }
+
+// Times set on purpose are not undone by the file's own, which is of when it was last written: only a write after that is a change.
+func TestExplicitTimesSurviveUntilTheFileIsWrittenAgain(t *testing.T) {
+	b := newBackend(t, Options{})
+	h := create(t, b, "/f")
+	defer h.Close()
+	write(t, h, 0, "x")
+	old := time.Unix(1000, 0)
+	ok(t, b.Utimens("/f", &old, &old))
+	for i := 0; i < 2; i++ { // asked twice: the second is no change either
+		if info, _ := b.Lstat("/f"); !info.Mtime.Equal(old) || !info.Atime.Equal(old) {
+			t.Fatalf("times %v, %v after setting %v", info.Atime, info.Mtime, old)
+		}
+	}
+	// a write through the descriptor after that is a change
+	fd, _ := h.Fd()
+	time.Sleep(20 * time.Millisecond)
+	if _, err := unix.Pwrite(int(fd), []byte("y"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := b.Lstat("/f"); !info.Mtime.After(old) {
+		t.Errorf("mtime %v after a write through the descriptor, want later than %v", info.Mtime, old)
+	}
+}

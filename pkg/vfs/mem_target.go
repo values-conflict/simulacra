@@ -69,3 +69,39 @@ func (v *VirtualFS) copyUpDirs(m *Mount, tree *mem.Backend, w int, rel string) e
 	}
 	return tree.Mkdir(rel, hit.Mode&0o7777, hit.UID, hit.GID)
 }
+
+// MemEntry is an entry that is there, in an in-memory layer, and what a change to it needs to know.
+type MemEntry struct {
+	Mem    *mem.Backend
+	Rel    string    // the path of the entry in the tree
+	Entry  *Resolved // the entry, as the guest sees it (a symbolic link is not followed)
+	Parent *Resolved // the directory it is in, whose owner and mode say who may remove or rename it
+	// Shadows is whether a layer below the tree has an entry of the same name, which removing or replacing this one would uncover: not served, since a whiteout would be needed.
+	Shadows bool
+}
+
+// FindMemEntry finds the entry at vpath (a final symbolic link followed if opts say so) if it is one of an in-memory layer that is the mount's topmost writable layer, and so one a change can be made to: EROFS if it is not, and the error of the resolution if it is not there.
+func (v *VirtualFS) FindMemEntry(vpath string, opts ResolveOpts) (*MemEntry, error) {
+	entry, err := v.Resolve(vpath, opts)
+	if err != nil {
+		return nil, err
+	}
+	m := entry.Mount
+	if entry.Synthetic || entry.Mem == nil || m == nil || m.WritableIndex() != entry.Layer || !m.Layers[entry.Layer].Writable {
+		return nil, syscall.EROFS
+	}
+	found := &MemEntry{Mem: entry.Mem, Rel: entry.Rel, Entry: entry}
+	for _, below := range m.Layers[entry.Layer+1:] {
+		if _, err := below.lstat(entry.Rel); err == nil {
+			found.Shadows = true
+		}
+	}
+	// the root of a mount has no directory of the mount to be in
+	if entry.Rel != "/" {
+		opts.Follow = true
+		if found.Parent, err = v.Resolve(path.Dir(vpath), opts); err != nil {
+			return nil, err
+		}
+	}
+	return found, nil
+}

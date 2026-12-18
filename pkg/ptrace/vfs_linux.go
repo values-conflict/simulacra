@@ -322,6 +322,9 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 		s.openMemFile(ctx, regs, r, flags, exclusive, opts.Creds)
 		return false
 	}
+	if r.Mem != nil && !pathOnly && !r.IsSymlink && r.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return fail(syscall.ENXIO) // a pipe, socket or device of the tree has nothing behind it to open yet
+	}
 	host := r.HostPath
 	if pathOnly && r.Mem != nil && r.Mode&unix.S_IFMT != unix.S_IFDIR {
 		host = vfs.MemHostPath // a descriptor to name the file by, which the supervisor answers for

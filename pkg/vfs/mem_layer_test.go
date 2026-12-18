@@ -331,3 +331,60 @@ func TestCreateTargetOnAReadOnlyTree(t *testing.T) {
 		t.Errorf("CreateTarget on a read-only tmpfs = %v, want EROFS", err)
 	}
 }
+
+func TestFindMemEntry(t *testing.T) {
+	lower := t.TempDir()
+	layerTree(t, lower)
+	tv := buildTestVFS(t, lower, "", nil, nil)
+	base := tv.V.MountForPath("/")
+	mb, err := mem.New(mem.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mb.Close() //nolint:errcheck
+	base.Layers = append([]Layer{{Mem: mb, Writable: true}}, base.Layers...)
+	if err := mb.Mkdir("/dir", 0o755, 0, 0); err != nil { // over the host's /dir
+		t.Fatal(err)
+	}
+	if err := mb.Mkdir("/mine", 0o755, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := mb.Symlink("/dir", "/l", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	mine, err := tv.V.FindMemEntry("/mine", ResolveOpts{})
+	if err != nil || mine.Mem != mb || mine.Rel != "/mine" || mine.Shadows || mine.Parent.VPath != "/" {
+		t.Errorf("FindMemEntry(/mine) = %+v, %v", mine, err)
+	}
+	shadowing, err := tv.V.FindMemEntry("/dir", ResolveOpts{})
+	if err != nil || !shadowing.Shadows {
+		t.Errorf("FindMemEntry(/dir) = %+v, %v, want one that shadows the host's", shadowing, err)
+	}
+	// a link is the entry, not what it leads to
+	link, err := tv.V.FindMemEntry("/l", ResolveOpts{})
+	if err != nil || !link.Entry.IsSymlink {
+		t.Errorf("FindMemEntry(/l) = %+v, %v, want the link itself", link, err)
+	}
+	if _, err := tv.V.FindMemEntry("/file1", ResolveOpts{}); err != syscall.EROFS {
+		t.Errorf("an entry of a host directory = %v, want EROFS", err)
+	}
+	if _, err := tv.V.FindMemEntry("/nowhere", ResolveOpts{}); err != syscall.ENOENT {
+		t.Errorf("a missing entry = %v, want ENOENT", err)
+	}
+	if _, err := tv.V.FindMemEntry("/dev/null", ResolveOpts{}); err != syscall.EROFS {
+		t.Errorf("a synthetic entry = %v, want EROFS", err)
+	}
+	if _, err := tv.V.FindMemEntry("/mine/gone/x", ResolveOpts{}); err != syscall.ENOENT {
+		t.Errorf("below a missing directory = %v, want ENOENT", err)
+	}
+	root, err := tv.V.FindMemEntry("/", ResolveOpts{})
+	if err != nil || root.Parent != nil || root.Rel != "/" {
+		t.Errorf("FindMemEntry(/) = %+v, %v, want the root, with no parent", root, err)
+	}
+	// a layer that is not the one writes go to
+	base.Layers[0].Writable = false
+	if _, err := tv.V.FindMemEntry("/mine", ResolveOpts{}); err != syscall.EROFS {
+		t.Errorf("an entry of a read-only layer = %v, want EROFS", err)
+	}
+}

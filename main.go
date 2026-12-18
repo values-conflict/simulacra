@@ -201,7 +201,7 @@ func (f *runFlags) register(flags *pflag.FlagSet) {
 	flags.StringArrayVar(&f.overlay, "overlay", nil,
 		"overlay directory layered above the base (repeatable, left-to-right; supports :ro/:rw suffix)")
 	flags.StringVar(&f.user, "user", "", "virtual identity for the guest as UID:GID (default: 0:0, virtual root)")
-	flags.BoolVar(&f.inMemory, "in-memory", false, "add a writable in-memory tmpfs as the topmost / overlay layer")
+	flags.BoolVar(&f.inMemory, "in-memory", false, "make the guest's tree writable in memory: a tmpfs over every other layer of /, which what the guest makes goes to, and which nothing of leaves the process")
 	flags.BoolVar(&f.readOnly, "read-only", false, "mount the guest VFS read-only (the phase 2 default for mutations is EROFS regardless)")
 	flags.StringVarP(&f.workdir, "workdir", "w", "", "guest initial working directory (virtual path; resolved through the VFS)")
 	singleValued(flags, "unknown-syscall", "pid", "user", "workdir")
@@ -389,9 +389,7 @@ func (f *runFlags) apply(cfg *simulation.Config, host []string) error {
 		return fmt.Errorf("invalid --pid value '%s'; only 'host' is accepted", f.pid)
 	}
 
-	if f.inMemory {
-		return errors.New("--in-memory is not implemented yet: it arrives with tmpfs mounts (PHASES.md, Phase 3)")
-	}
+	cfg.InMemory = f.inMemory
 
 	// the zero identity is the default: virtual root
 	if f.user != "" {

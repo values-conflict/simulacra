@@ -189,6 +189,10 @@ jobs:
           ln -sf smoke-script /tmp/smoke-link
           [ "$(/tmp/simulacra run /tmp/smoke-link 2>/dev/null)" = /tmp/smoke-link ]
 
+          # Phase 3 (tmpfs): --in-memory makes the tree writable in memory only: what the guest writes reads back, and the host (whose /tmp the guest could write if it passed through) never has it
+          [ "$(/tmp/simulacra run --in-memory sh -c 'echo hi > /tmp/smoke-in-memory; cat /tmp/smoke-in-memory' 2>/dev/null)" = hi ]
+          [ ! -e /tmp/smoke-in-memory ]
+
           # Phase 2 (VFS): --root confines the guest, so a command that is only on the host is not found
           mkdir -p /tmp/empty-root
           rc=0

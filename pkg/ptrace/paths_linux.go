@@ -115,7 +115,7 @@ func (s *supervisor) substituteHostPath(ctx *simulation.SyscallCtx, regs *ptrace
 	}
 }
 
-// ---- mutations (the VFS is read-only until phase 4) --------------------------
+// ---- mutations (a host directory is read-only until phase 4) -----------------
 
 // mutation describes how a syscall that would change the filesystem names its target, so that it can fail the way it would on a read-only mount.
 type mutation struct {
@@ -188,6 +188,9 @@ func (s *supervisor) handleMutation(ctx *simulation.SyscallCtx, regs *ptraceRegs
 	}
 	if byFD {
 		s.changeDescriptor(ctx, regs, dirfd)
+		return
+	}
+	if s.mutateMem(ctx, regs, vpath) { // the tree of an in-memory layer can be changed
 		return
 	}
 	errno := syscall.EROFS
