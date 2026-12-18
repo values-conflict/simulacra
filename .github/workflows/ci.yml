@@ -88,6 +88,8 @@ jobs:
           - docker-default
           - docker-standard
           - docker-max-lockdown
+          # the same steps on a 32-bit userland (`--platform linux/386`, which the runner's kernel runs natively), where the 386 build is the one that is supervising 32-bit programs of its own
+          - docker-386
         # Phase 2.5: the same legs on a hosted arm64 runner.
         include:
           - { arch: arm64, go: go.mod }
@@ -129,12 +131,13 @@ jobs:
 
       - run: mkdir -p "$GOCOVERDIR"
       - name: go test
-        run: go test -coverpkg=./... -race -count=1 ./... -args -test.gocoverdir="$GOCOVERDIR"
+        # the race detector does not exist for 32-bit builds
+        run: go test -coverpkg=./... ${{ matrix.go != 'docker-386' && '-race' || '' }} -count=1 ./... -args -test.gocoverdir="$GOCOVERDIR"
 
       - name: go test -tags posix_trap
         # TODO: revisit whether all six matrix entries are necessary once tests grow;
         # this exercises load-bearing platform code that can vary by Go version.
-        run: go test -tags posix_trap -coverpkg=./... -race -count=1 ./... -args -test.gocoverdir="$GOCOVERDIR"
+        run: go test -tags posix_trap -coverpkg=./... ${{ matrix.go != 'docker-386' && '-race' || '' }} -count=1 ./... -args -test.gocoverdir="$GOCOVERDIR"
 
       - name: go test (386)
         # the 32-bit build, run natively on an x86-64 machine (no emulator): what it can supervise of the runner's 64-bit userland it does, and the tests skip the programs it cannot (it refuses a 64-bit image, as it must).  The same tests run whole in a 32-bit container, once there is a leg for that.  No -race: the race detector is 64-bit only, and the docker legs test what the runner's own leg tests.
@@ -224,3 +227,47 @@ jobs:
           path: ${{ env.GOCOVERDIR }}/coverage-${{ matrix.go }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}.html
           archive: false
           include-hidden-files: true
+
+  # Programs of other architectures, and what the supervisor does with them under each way a host can run them: a host with an emulator registered with binfmt_misc has the kernel run it, a native process the supervisor reads as it does any; a host with none answers ENOEXEC, and the supervisor runs the program in the emulator it finds on its own PATH.  The one leg, with both: qemu-user alone first (no registrations, which the leg checks), then its binfmt registrations.  Only the tests of these two ways are run (the rest of the suite does not care what the host has), and where a runner image changes what it comes with, a check here says so.
+  emulators:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Prevent Go from silently upgrading the toolchain.
+      GOTOOLCHAIN: local
+    steps:
+      - uses: tianon/actions/checkout/composite@581498642ee39d41dc3a801d22b3f7f42a95acc7 # HEAD
+      - uses: tianon/actions/setup-go@581498642ee39d41dc3a801d22b3f7f42a95acc7 # HEAD
+        with:
+          go-version: stable
+          #cache-dependency-path: '**/go.sum'
+
+      - name: install qemu-user, without its binfmt registrations
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-user
+          # the premise of the next step: there are no registrations yet
+          if compgen -G '/proc/sys/fs/binfmt_misc/qemu-*'; then
+            echo 'the runner already has emulators registered with binfmt_misc, so the kernel, not the supervisor, would run these programs' >&2
+            exit 1
+          fi
+
+      - name: go test, the supervisor running the emulator
+        run: go test -count=1 -v -run 'Emulated|Foreign' ./pkg/integration/process/ 2>&1 | tee /tmp/supervisor-runs-emulator.log
+      - name: the emulator was the supervisor's (a skip is no pass)
+        run: |
+          grep -- '--- PASS: TestForeignProgramRunsInQemu ' /tmp/supervisor-runs-emulator.log
+          grep -- '--- PASS: TestForeignProgramRunByAGuestRunsInQemu ' /tmp/supervisor-runs-emulator.log
+          grep -- 'run by the supervisor in the emulator on its PATH' /tmp/supervisor-runs-emulator.log
+
+      - name: register qemu-user's emulators with binfmt_misc
+        run: |
+          sudo apt-get install --yes --no-install-recommends qemu-user-binfmt
+          compgen -G '/proc/sys/fs/binfmt_misc/qemu-*'
+
+      - name: go test, the kernel running the emulator
+        run: go test -count=1 -v -run 'Emulated|Foreign' ./pkg/integration/process/ 2>&1 | tee /tmp/kernel-runs-emulator.log
+      - name: the emulator was the kernel's (a skip is no pass)
+        run: |
+          grep -- '--- PASS: TestForeignProgramRunsInQemu ' /tmp/kernel-runs-emulator.log
+          grep -- 'run by the emulator the host has registered for it' /tmp/kernel-runs-emulator.log

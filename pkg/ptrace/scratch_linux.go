@@ -209,13 +209,9 @@ func (s *supervisor) detachArena(hostPID int) {
 
 // scratch takes n bytes of scratch memory of the kind for the syscall at this entry stop, until its exit stop.  When it cannot, the syscall is failed, never passed through with what the guest wrote, and ok is false.
 func (s *supervisor) scratch(ctx *simulation.SyscallCtx, regs *ptraceRegs, kind, n int) (view []byte, guest uintptr, ok bool) {
-	err := error(syscall.ENOMEM)
-	if v, found := s.arenas.Load(ctx.HostPID); found {
-		var release func()
-		if view, guest, release, err = v.(*scratchArena).alloc(kind, n); err == nil {
-			keepScratch(ctx.Thread, release)
-			return view, guest, true
-		}
+	view, guest, err := s.tryScratch(ctx, kind, n)
+	if err == nil {
+		return view, guest, true
 	}
 	errno, isErrno := err.(syscall.Errno)
 	if !isErrno {
@@ -224,6 +220,20 @@ func (s *supervisor) scratch(ctx *simulation.SyscallCtx, regs *ptraceRegs, kind,
 	slog.Debug("no scratch memory for a substitution", "pid", ctx.VirtualPID, "nr", ctx.Nr, "bytes", n, "err", err)
 	s.intercept(ctx.Thread, regs, negErrno(errno))
 	return nil, 0, false
+}
+
+// tryScratch is scratch for a caller that can do without: the syscall is left as it is when there is none.
+func (s *supervisor) tryScratch(ctx *simulation.SyscallCtx, kind, n int) (view []byte, guest uintptr, err error) {
+	v, found := s.arenas.Load(ctx.HostPID)
+	if !found {
+		return nil, 0, syscall.ENOMEM
+	}
+	view, guest, release, err := v.(*scratchArena).alloc(kind, n)
+	if err != nil {
+		return nil, 0, err
+	}
+	keepScratch(ctx.Thread, release)
+	return view, guest, nil
 }
 
 // redirectPath points argument i of the current syscall at hostPath for the duration of the syscall, reporting false after failing the syscall when that cannot be done.

@@ -32,6 +32,8 @@ type execPlan struct {
 	host string    // the file for the kernel to run
 	argv []execArg // replaces the guest's argv[0]; nil leaves the vector as it is
 	exec simulation.PendingExec
+
+	emulation *emulation // how to run the program in an emulator, if the kernel will not; nil where none applies
 }
 
 // planExec decides how to run target, which the guest named as named.  cwd anchors relative interpreter names.  held is a descriptor of the guest's own with no virtual path, whose permissions are the kernel's business.
@@ -79,6 +81,9 @@ func (s *supervisor) planExec(target *vfs.Resolved, named, cwd string, argv0 exe
 	}
 
 	plan.host = cur.HostPath
+	if img.emu != nil && !cur.Magic {
+		plan.emulation = planEmulation(img.emu, cur.VPath, named, argv0, plan.argv)
+	}
 	loaded := false
 	if img.native && img.interp != "" {
 		loader, err := lookup(img.interp)
@@ -280,6 +285,9 @@ func (s *supervisor) handleExecve(ctx *simulation.SyscallCtx, regs *ptraceRegs) 
 	}
 	if s.redirectPath(ctx, regs, pathArg, plan.host) {
 		ctx.Thread.Exec = plan.exec
+		if plan.emulation != nil && !byFD {
+			s.prepareEmulation(ctx, pathArg, plan.emulation)
+		}
 	}
 }
 
@@ -363,11 +371,25 @@ func readPointers(read func(uintptr, []byte) error, addr uintptr, limit int, w u
 
 // redirectArgv points argument i of the current syscall at a copy of the vector it names, with head in place of the first entry.
 func (s *supervisor) redirectArgv(ctx *simulation.SyscallCtx, regs *ptraceRegs, i int, head []execArg) bool {
-	w := ptrSize(abi(ctx.Thread.ABI))
-	rest, errno := readPointers(ctx.ReadMem, ctx.Args[i], argvSlotSize/int(w), w)
+	alloc := func(kind, n int) ([]byte, uintptr, bool) { return s.scratch(ctx, regs, kind, n) }
+	addr, errno, ok := s.layoutArgv(ctx, i, head, alloc)
 	if errno != 0 {
 		s.intercept(ctx.Thread, regs, negErrno(errno))
 		return false
+	}
+	if !ok {
+		return false
+	}
+	setArg(ctx.Thread, regs, i, uint64(addr))
+	return true
+}
+
+// layoutArgv builds in memory that alloc gives (the kind and size it is asked for) the argument vector whose first arguments are head, followed by the guest's own from its second, which the vector at argument i of the syscall holds.  It gives the guest address of the vector.  An errno is the guest's own vector being unreadable; ok is false when alloc gave no memory, which it has dealt with itself.
+func (s *supervisor) layoutArgv(ctx *simulation.SyscallCtx, i int, head []execArg, alloc func(kind, n int) ([]byte, uintptr, bool)) (addr uintptr, errno syscall.Errno, ok bool) {
+	w := ptrSize(abi(ctx.Thread.ABI))
+	rest, errno := readPointers(ctx.ReadMem, ctx.Args[i], argvSlotSize/int(w), w)
+	if errno != 0 {
+		return 0, errno, false
 	}
 	if len(rest) > 0 {
 		rest = rest[1:]
@@ -383,9 +405,9 @@ func (s *supervisor) redirectArgv(ctx *simulation.SyscallCtx, regs *ptraceRegs, 
 	if size <= pathSlotSize { // as nearly all are: spare the few large slots, which many threads spawning at once would exhaust
 		kind = scratchPath
 	}
-	view, addr, ok := s.scratch(ctx, regs, kind, size)
+	view, addr, ok := alloc(kind, size)
 	if !ok {
-		return false
+		return 0, 0, false
 	}
 	pointers := make([]byte, 0, strings)
 	for _, a := range head {
@@ -402,8 +424,7 @@ func (s *supervisor) redirectArgv(ctx *simulation.SyscallCtx, regs *ptraceRegs, 
 		pointers = appendWord(pointers, p, w)
 	}
 	copy(view, appendWord(pointers, 0, w))
-	setArg(ctx.Thread, regs, i, uint64(addr))
-	return true
+	return addr, 0, true
 }
 
 // applyExecTransition applies what execve does to a process's identity for the program at the virtual path name ("" if it has none): SUID sets euid = suid = file uid; SGID on a regular file sets egid = sgid = file gid; fsuid/fsgid track them.  nosuid mounts suppress the transition.  The new image is dumpable unless its identity changed.

@@ -249,7 +249,14 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 			cmd.Args = append(image.texts(), args...)
 		}
 	}
-	if err := startWithUmask(cmd, s.guestUmask); err != nil {
+	err := startWithUmask(cmd, s.guestUmask)
+	if emu := image.emulation; err != nil && emu != nil && errors.Is(err, syscall.ENOEXEC) {
+		// the kernel has no emulator registered for the program: run it in the one on the PATH, as a registration would have
+		retry := &exec.Cmd{Path: emu.emulator, Args: append(emu.texts(), args...), SysProcAttr: cmd.SysProcAttr, Stdin: cmd.Stdin, Stdout: cmd.Stdout, Stderr: cmd.Stderr, Env: cmd.Env, Dir: cmd.Dir}
+		image.exec = emu.exec
+		cmd, err = retry, startWithUmask(retry, s.guestUmask)
+	}
+	if err != nil {
 		startErrCh <- err
 		return
 	}
@@ -731,7 +738,7 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 		*regs.arg(thread.RestartArg.Index) = thread.RestartArg.Value
 		thread.HasRestartArg = false
 	}
-	if s.injectionEntry(hostPID, thread) {
+	if s.injectionEntry(hostPID, thread) || s.resumeRetried(hostPID, thread) {
 		return
 	}
 	if !known {
@@ -800,6 +807,9 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 		return
 	}
 	regs.abi = abi(thread.ABI)
+	if s.retryExec(hostPID, thread, regs) {
+		return
+	}
 	dirty := s.restoreRewrites(hostPID, thread, regs)
 	s.finishVFSExit(hostPID, proc, thread, regs)
 

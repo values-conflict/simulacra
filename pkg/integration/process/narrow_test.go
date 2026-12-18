@@ -335,7 +335,18 @@ func TestStaticGoProgram32(t *testing.T) {
 // hostAudit is the arch the host's own syscalls enter by: what a program run by an emulator makes them as, since the emulator is a native process.
 var hostAudit = map[string]uint32{"amd64": unix.AUDIT_ARCH_X86_64, "arm64": unix.AUDIT_ARCH_AARCH64, "386": unix.AUDIT_ARCH_I386, "arm": unix.AUDIT_ARCH_ARM}[runtime.GOARCH]
 
-// A program of another architecture, which the host runs through an emulator that binfmt_misc has for it, is supervised as the emulator it is to the kernel: a native process, whose syscalls are the host's and read through the host's table, with the guest's own memory and layouts translated by the emulator.  That needs nothing of the supervisor's, and the same guest passes every check it does as a native 64-bit one, bar the one the emulator cannot give the kernel (a robust list), which the test leaves out.  Each architecture whose programs the host does not run through an emulator is skipped, as is the whole test where none is.
+// qemuOnPath reports whether qemu-user's emulator for programs of the Go architecture goarch is on the PATH, which is where the supervisor looks for one of its own.
+func qemuOnPath(goarch string) bool {
+	name := map[string]string{"arm": "arm", "arm64": "aarch64", "386": "i386", "amd64": "x86_64", "riscv64": "riscv64", "ppc64le": "ppc64le"}[goarch]
+	for _, candidate := range []string{"qemu-" + name + "-static", "qemu-" + name} {
+		if _, err := exec.LookPath(candidate); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// A program of another architecture is supervised as the emulator it runs in, which is a native process whose syscalls are the host's and read through the host's table, with the guest's own memory and layouts translated by the emulator.  Where the host has an emulator registered for it with binfmt_misc, the kernel runs it, and that needs nothing of the supervisor's; where it has none and the supervisor finds one on its PATH, the kernel's refusal is answered by running the program in that.  Either way the same guest passes every check it does as a native 64-bit one, bar the one the emulator cannot give the kernel (a robust list), which the test leaves out.  Each architecture that neither route serves is skipped, as is the whole test where none is.
 func TestStaticGoProgramEmulated(t *testing.T) {
 	ran := 0
 	for _, goarch := range []string{"arm", "arm64", "386", "amd64", "riscv64", "ppc64le"} {
@@ -344,8 +355,13 @@ func TestStaticGoProgramEmulated(t *testing.T) {
 		}
 		t.Run(goarch, func(t *testing.T) {
 			path := buildGoGuest(t, goarch)
-			if !hostEnters(t, path, hostAudit) {
-				t.Skip("this host does not run such programs through an emulator (natively, or not at all)")
+			switch {
+			case hostEnters(t, path, hostAudit):
+				t.Log("run by the emulator the host has registered for it")
+			case unsafe.Sizeof(uintptr(0)) == 8 && kernelRefuses(path) && qemuOnPath(goarch):
+				t.Log("refused by the kernel, and run by the supervisor in the emulator on its PATH")
+			default:
+				t.Skip("this host does not run such programs through an emulator (natively, or not at all), and the supervisor has none on its PATH to run them in")
 			}
 			if err := os.WriteFile(filepath.Join(filepath.Dir(path), "emulated"), nil, 0o600); err != nil {
 				t.Fatal(err)

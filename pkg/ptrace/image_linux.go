@@ -23,10 +23,19 @@ const (
 
 // image is what a program file says about how to run it.
 type image struct {
-	script bool   // it starts "#!"
-	native bool   // it is a 64-bit program of the supervised architecture
-	interp string // the script's interpreter, or the program's ELF loader ("" if it has none)
-	arg    string // the single argument a script gives its interpreter ("" if none)
+	script bool     // it starts "#!"
+	native bool     // it is a 64-bit program of the supervised architecture
+	interp string   // the script's interpreter, or the program's ELF loader ("" if it has none)
+	arg    string   // the single argument a script gives its interpreter ("" if none)
+	emu    *machine // what an emulator is chosen by, where the program is an ELF one of a machine other than the supervised architecture's own: the kernel runs it through an emulator registered with binfmt_misc, or answers ENOEXEC
+}
+
+// machine is what an emulator is chosen by: the ELF header's machine, word size and byte order, and the flags that tell apart the ABIs of one machine (MIPS's n32).
+type machine struct {
+	machine elf.Machine
+	class   elf.Class
+	data    elf.Data
+	flags   uint32
 }
 
 // parseImage reads the program file r.  A file the kernel would not run through a path of its own choosing yields the zero image; 32-bit programs are ENOEXEC.
@@ -68,6 +77,45 @@ func parseScript(head []byte) (image, syscall.Errno) {
 
 // parseELF reads the program headers of the ELF file r for its loader.
 func parseELF(r io.ReaderAt, head []byte) (image, syscall.Errno) {
+	img, errno := parseNativeELF(r, head)
+	if errno == 0 {
+		img.emu = emulable(head)
+	}
+	return img, errno
+}
+
+// emulable reads from the ELF header in head what an emulator is chosen by, if the program is one that an emulator could run in place of the kernel: an executable or shared object of a machine that is not the supervised architecture's own, and not one that this build refuses outright.
+func emulable(head []byte) *machine {
+	var bo binary.ByteOrder
+	switch elf.Data(head[elf.EI_DATA]) {
+	case elf.ELFDATA2LSB:
+		bo = binary.LittleEndian
+	case elf.ELFDATA2MSB:
+		bo = binary.BigEndian
+	default:
+		return nil
+	}
+	class := elf.Class(head[elf.EI_CLASS])
+	flagsAt := 36 // e_flags, after the 32-bit header's e_shoff and e_entry
+	switch class {
+	case elf.ELFCLASS32:
+	case elf.ELFCLASS64:
+		flagsAt = 48
+	default:
+		return nil
+	}
+	if t := elf.Type(bo.Uint16(head[16:])); t != elf.ET_EXEC && t != elf.ET_DYN {
+		return nil
+	}
+	m := elf.Machine(bo.Uint16(head[18:]))
+	if m == nativeMachine || isRefusedNarrowMachine(m) || isRefusedWideMachine(m) {
+		return nil
+	}
+	return &machine{machine: m, class: class, data: elf.Data(head[elf.EI_DATA]), flags: bo.Uint32(head[flagsAt:])}
+}
+
+// parseNativeELF is parseELF for what the kernel's own binary format handlers read of the program.
+func parseNativeELF(r io.ReaderAt, head []byte) (image, syscall.Errno) {
 	le := binary.LittleEndian
 	machine := elf.Machine(le.Uint16(head[18:]))
 	// the kernel's native handler goes by the machine and the program header size, not the class byte

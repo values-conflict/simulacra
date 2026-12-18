@@ -307,6 +307,10 @@ type TracedThread struct {
 	// Exec describes the image of the execve in flight; consumed at PTRACE_EVENT_EXEC.
 	Exec PendingExec
 
+	// ExecRetry is the execve to run again, with the emulator of another architecture, if the kernel answers ENOEXEC for the program it is first asked to run (nil if there is none); RetryingExec is set while that second execve is in flight, which is not the guest's own and is not looked at again.
+	ExecRetry    *ExecRetry
+	RetryingExec bool
+
 	// PendingWait is set while a wait4 or waitid passthrough is in flight (nil otherwise).
 	PendingWait *PendingWait
 
@@ -374,6 +378,14 @@ type PendingExec struct {
 	Path string // the program's virtual path, for the SUID/SGID transition ("" if it has none)
 	Exe  string // what the process's link to its executable must lead to, where the host's would be wrong in the guest's view ("" otherwise)
 	Comm string // the task name the guest path implies, where the kernel will have taken a different one ("" otherwise)
+}
+
+// ExecRetry is an execve to run in place of one the kernel refused (ENOEXEC) for a program that no registered emulator takes: the emulator, with its arguments, put in guest-visible scratch memory ahead of time, so that running it again is only a matter of pointing the call's arguments at them.
+type ExecRetry struct {
+	PathArg int     // the argument that holds the program's path: 0 for execve, 1 for execveat
+	Path    uintptr // the emulator's path, as the kernel is to find it
+	Argv    uintptr // its argument vector
+	Exec    PendingExec
 }
 
 // SavedArg is one syscall argument register as the guest set it.

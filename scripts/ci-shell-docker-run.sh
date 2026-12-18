@@ -16,6 +16,14 @@ set -Eeuo pipefail
 #                        default seccomp profile (the baseline level); the
 #                        image's own user, which is root
 #
+#   docker-386           docker-default's confinement on a 32-bit userland
+#                        (`--platform linux/386`: the runner's x86-64 kernel runs
+#                        32-bit programs natively, with no emulator), which is
+#                        where the 386 build supervises programs of its own
+#                        architecture, its shell and C compiler's output
+#                        included; not a confinement level, and so not in
+#                        SECURITY.md
+#
 #   docker-standard      SECURITY.md "Standard": non-root, as the user who runs
 #                        this script (--user "$(id -u):$(id -g)", so what the
 #                        container writes belongs to that user), plus
@@ -69,6 +77,10 @@ case "$mode" in
 	docker-default)
 		;;
 
+	docker-386)
+		args+=( --platform linux/386 )
+		;;
+
 	docker-standard | docker-max-lockdown)
 		if [ "$mode" = 'docker-max-lockdown' ]; then
 			if [ -n "${SIMULACRA_CI_UID:-}" ] || [ -n "${SIMULACRA_CI_GID:-}" ]; then
@@ -110,7 +122,7 @@ case "$mode" in
 		;;
 
 	*)
-		>&2 echo "ci-shell-docker-run.sh: unsupported docker confinement level '$mode' (supported: docker-default, docker-standard, docker-max-lockdown; see SECURITY.md Deployment modes)"
+		>&2 echo "ci-shell-docker-run.sh: unsupported docker confinement level '$mode' (supported: docker-default, docker-386, docker-standard, docker-max-lockdown; see SECURITY.md Deployment modes)"
 		exit 2
 		;;
 esac
