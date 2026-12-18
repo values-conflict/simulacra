@@ -201,7 +201,7 @@ func (f *runFlags) register(flags *pflag.FlagSet) {
 	flags.Var(mountFlag{&f.mounts, "--overlay", "DIR[:ro|:rw]"}, "overlay",
 		"overlay directory layered above the base (repeatable, left-to-right; supports :ro/:rw suffix)")
 	flags.Var(mountFlag{&f.mounts, "--mount", "type=bind|tmpfs,..."}, "mount",
-		"mount, as type=bind,src=DIR,dst=PATH or type=tmpfs,dst=PATH[,size=N][,mode=OCTAL][,uid=N][,gid=N][,ro][,overlay][,nosuid][,noexec][,nodev] (repeatable, in the order of the layers)")
+		"mount, as type=bind,src=DIR,dst=PATH or type=tmpfs,dst=PATH[,size=N][,nr_inodes=N][,mode=OCTAL][,uid=N][,gid=N][,ro][,overlay][,nosuid][,noexec][,nodev] (repeatable, in the order of the layers)")
 	flags.Var(mountFlag{&f.mounts, "--tmpfs", "PATH[:OPTIONS]"}, "tmpfs",
 		"tmpfs at PATH, with the --mount options of type=tmpfs after a colon, comma-separated, as --tmpfs /tmp:size=64MiB,mode=1777 (repeatable)")
 	flags.StringVar(&f.user, "user", "", "virtual identity for the guest as UID:GID (default: 0:0, virtual root)")
