@@ -105,7 +105,7 @@ func (s *supervisor) injectionExit(hostPID int) bool {
 			next.rearm()
 			s.injections.Delete(hostPID)
 		}
-		next.setPC(next.pc() - syscallInstructionLen) // the length of the syscall instruction
+		next.setPC(next.pc() - next.syscallLen())
 		if err := s.ptraceSetRegs(hostPID, &next); err != nil {
 			slog.Error("PTRACE_SETREGS after injection", "pid", hostPID, "err", err)
 		}

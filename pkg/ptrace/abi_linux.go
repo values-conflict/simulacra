@@ -8,10 +8,12 @@ package ptrace
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"syscall"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
+	"golang.org/x/sys/unix"
 )
 
 // abi is the ABI a syscall entered the kernel by.
@@ -19,7 +21,7 @@ type abi uint8
 
 const (
 	abiNative abi = iota // the build's own 64-bit ABI
-	abiNarrow            // the 32-bit ABI of this architecture, which the host may or may not run: i386 on x86-64
+	abiNarrow            // the 32-bit ABI of this architecture, which the host may or may not run: i386 on x86-64, arm32 on arm64
 )
 
 // String names the ABI for the log, where a call's number is the native ABI's for it, whichever the task entered by.
@@ -39,6 +41,14 @@ type syscallInfo struct {
 
 // syscallNumber returns the number the kernel dispatches on for the register value origRax.
 func syscallNumber(origRax uint64) uintptr { return uintptr(uint32(origRax)) }
+
+// narrowResult is the result of a call of a 32-bit ABI, from the register that holds it: a 32-bit value, of which only the last 4095 are errors (an address above 2GB, which a mapping may well be at, is not), and which comes back as the negative number a 64-bit result of an error has.
+func narrowResult(reg uint64) uint64 {
+	if v := uint32(reg); v > 0xfffff000 {
+		return uint64(int64(int32(v)))
+	}
+	return uint64(uint32(reg))
+}
 
 // entryABI sets the ABI of the syscall that entered the kernel through arch in regs, reporting whether the supervisor has a table for it.
 func entryABI(regs *ptraceRegs, arch uint32) bool {
@@ -65,4 +75,76 @@ func (s *supervisor) refuseEntry(hostPID int, thread *simulation.TracedThread, r
 	thread.PendingRax = negErrno(syscall.ENOSYS)
 	thread.AwaitingPassthroughExit = true
 	s.ptraceSyscall(hostPID, 0) //nolint:errcheck
+}
+
+// narrowRows are the calls of the 32-bit ABI the supervisor serves, each with the call of the native ABI it stands for: the name every handler and the allow list know it by.  A call with no row is refused ENOSYS (§Architectures and ABIs): nothing is passed through for lack of a table.
+//
+// A row is a decision that the two calls take their arguments in the same places wherever a handler or the allow list's condition looks, and that what a handler reads or writes in the guest's memory is the same: a name is not enough to go by (i386 `mmap` takes a pointer to its arguments, where x86-64's takes them in registers, and `mmap2` is the one that matches).  So a call joins when the handler it reaches has been made to read the guest through the ABI (Phase 2.75), or when none touches it: the allow list's, and the few unclassified calls that go by the unknown-syscall policy.  The names are the kernel's, and each has been checked in every 32-bit ABI served (i386 and arm32 number the same names, and take these in the same places).
+//
+// The first row of a call is the number the supervisor uses to run it.
+var narrowRows = []struct {
+	name string
+	call uintptr
+}{
+	// the supervisor's answers to what a task knows of itself
+	{"getpid", unix.SYS_GETPID},
+	{"getppid", unix.SYS_GETPPID},
+	{"gettid", unix.SYS_GETTID},
+
+	// what the supervisor runs in a task itself when a new image starts (injection): a row gives the call its number and no more, so a guest that makes one of them is still refused until a handler is made to read it
+	{"prctl", unix.SYS_PRCTL},
+	{"memfd_create", unix.SYS_MEMFD_CREATE},
+	{"close", unix.SYS_CLOSE},
+
+	// not classified for any ABI yet, so under the unknown-syscall policy as they are natively
+	{"read", unix.SYS_READ},
+	{"write", unix.SYS_WRITE},
+
+	// the allow list's: memory, thread plumbing, sleeping, signal returns, and exit
+	{"brk", unix.SYS_BRK},
+	{"mmap2", unix.SYS_MMAP},
+	{"mprotect", unix.SYS_MPROTECT},
+	{"munmap", unix.SYS_MUNMAP},
+	{"mremap", unix.SYS_MREMAP},
+	{"madvise", unix.SYS_MADVISE},
+	{"futex", unix.SYS_FUTEX},
+	{"futex_time64", unix.SYS_FUTEX},
+	{"sched_yield", unix.SYS_SCHED_YIELD},
+	{"nanosleep", unix.SYS_NANOSLEEP},
+	{"restart_syscall", unix.SYS_RESTART_SYSCALL},
+	{"rt_sigreturn", unix.SYS_RT_SIGRETURN},
+	{"sigreturn", unix.SYS_RT_SIGRETURN},
+	{"sigaltstack", unix.SYS_SIGALTSTACK},
+	{"exit", unix.SYS_EXIT},
+	{"exit_group", unix.SYS_EXIT_GROUP},
+}
+
+var (
+	narrowToCall = map[uintptr]uintptr{}
+	callToNarrow = map[uintptr]uintptr{}
+)
+
+func init() {
+	for _, row := range narrowRows {
+		nr, ok := narrowNumbers[row.name]
+		if !ok {
+			panic(fmt.Sprintf("narrowRows: the 32-bit ABI has no call %q", row.name))
+		}
+		narrowToCall[nr] = row.call
+		if _, taken := callToNarrow[row.call]; !taken {
+			callToNarrow[row.call] = nr
+		}
+	}
+}
+
+// narrowCall returns the call of the native ABI that the number nr of the 32-bit ABI stands for.
+func narrowCall(nr uintptr) (uintptr, bool) {
+	call, ok := narrowToCall[nr]
+	return call, ok
+}
+
+// narrowNumber returns the number the 32-bit ABI runs the call of the native ABI that call names by.
+func narrowNumber(call uintptr) (uintptr, bool) {
+	nr, ok := callToNarrow[call]
+	return nr, ok
 }

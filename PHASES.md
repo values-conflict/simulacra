@@ -142,7 +142,7 @@ Implementation -- see DESIGN.md §Architectures and ABIs for the specification:
 
 ### Phase 2.75: 32-bit and foreign-architecture guests
 
-**Status:** in progress: i386 programs run on x86-64 through the i386 table for the calls that need no handler to read the guest's memory (what the allow list passes, the process IDs, `read` and `write`), and every other call is refused ENOSYS, so each handler joins as it is made to read through the ABI.  Not started: arm32 on arm64, the guest-memory access through the ABI, the handlers that need it, and the emulator route.
+**Status:** in progress: i386 programs run on x86-64, and arm32 programs (ARM and Thumb) on arm64, through the table of their ABI for the calls that need no handler to read the guest's memory (what the allow list passes, the process IDs, `read` and `write`), and every other call is refused ENOSYS, so each handler joins as it is made to read through the ABI.  arm32 runs natively only on the emulated arm64 development machine, so its tests skip in CI.  Not started: the guest-memory access through the ABI, the handlers that need it, and the emulator route.
 
 Numbered 2.75 for the same reason as 2.5.
 

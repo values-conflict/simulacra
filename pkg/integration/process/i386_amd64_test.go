@@ -4,53 +4,19 @@ package process_test
 
 import (
 	"context"
-	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"syscall"
 	"testing"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
-// i386Program writes a static 32-bit program: a header, one segment, and the machine code of body, which is given the address its data (appended after it) will have.  No toolchain, and no C library to make calls the supervisor has no row for yet: the program makes the calls it means to.
+// i386Program writes a static 32-bit i386 program, whose body is given the address its data will have.
 func i386Program(t *testing.T, body func(data uint32) []byte, data string) string {
 	t.Helper()
-	const (
-		base    = 0x08048000
-		headers = 52 + 32
-	)
-	code := body(base + headers + uint32(len(body(0))))
-	total := headers + len(code) + len(data)
-	le := binary.LittleEndian
-	b := make([]byte, headers, total)
-	copy(b, "\x7fELF\x01\x01\x01")
-	le.PutUint16(b[16:], 2) // ET_EXEC
-	le.PutUint16(b[18:], 3) // EM_386
-	le.PutUint32(b[20:], 1) // e_version
-	le.PutUint32(b[24:], base+headers)
-	le.PutUint32(b[28:], 52) // e_phoff
-	le.PutUint16(b[40:], 52) // e_ehsize
-	le.PutUint16(b[42:], 32) // e_phentsize
-	le.PutUint16(b[44:], 1)  // e_phnum
-	ph := b[52:]
-	le.PutUint32(ph[0:], 1) // PT_LOAD
-	le.PutUint32(ph[8:], base)
-	le.PutUint32(ph[12:], base)
-	le.PutUint32(ph[16:], uint32(total))
-	le.PutUint32(ph[20:], uint32(total))
-	le.PutUint32(ph[24:], 5) // PF_R | PF_X
-	le.PutUint32(ph[28:], 0x1000)
-	b = append(append(b, code...), data...)
-
-	path := filepath.Join(t.TempDir(), "guest")
-	if err := os.WriteFile(path, b, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return path
+	return elf32Program(t, 3 /* EM_386 */, 0, 0, body, data)
 }
 
 // i386 machine code, by what each does
@@ -72,70 +38,10 @@ var (
 	exitGroupNR = uint32(252)
 )
 
-func le32(n uint32) []byte { return binary.LittleEndian.AppendUint32(nil, n) }
-
-func join(parts ...[]byte) []byte {
-	var out []byte
-	for _, p := range parts {
-		out = append(out, p...)
-	}
-	return out
-}
-
-// hostEntersI386 reports whether the kernel runs path as the 32-bit task it is, as the supervisor's tables are made for, not as the emulator that binfmt_misc may have for it: a native task's first syscall says it entered by the i386 ABI, and an emulator's, being a 64-bit program, does not.
-func hostEntersI386(t *testing.T, path string) bool {
-	t.Helper()
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-
-	cmd := exec.Command(path)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
-	if err := cmd.Start(); err != nil {
-		return false // the kernel will not run it at all
-	}
-	pid := cmd.Process.Pid
-	defer func() {
-		cmd.Process.Kill() //nolint:errcheck
-		cmd.Wait()         //nolint:errcheck
-	}()
-	var ws syscall.WaitStatus
-	if _, err := syscall.Wait4(pid, &ws, 0, nil); err != nil || !ws.Stopped() {
-		return false
-	}
-	for range 64 {
-		if err := unix.PtraceSyscall(pid, 0); err != nil {
-			return false
-		}
-		if _, err := syscall.Wait4(pid, &ws, 0, nil); err != nil || !ws.Stopped() {
-			return false
-		}
-		var info struct {
-			op   uint8
-			_    [3]uint8
-			arch uint32
-			_    [48]byte
-		}
-		if _, _, errno := syscall.Syscall6(syscall.SYS_PTRACE, 0x420e /* PTRACE_GET_SYSCALL_INFO */, uintptr(pid), unsafe.Sizeof(info), uintptr(unsafe.Pointer(&info)), 0, 0); errno != 0 {
-			continue
-		}
-		return info.arch == unix.AUDIT_ARCH_I386
-	}
-	return false
-}
-
-// runI386 runs the program under the supervisor and returns its exit status, skipping the test where the host does not run 32-bit programs as such.
+// runI386 runs the program under the supervisor and returns its exit status, skipping the test where the host does not run 32-bit programs as the i386 task they are.
 func runI386(t *testing.T, path string) int {
 	t.Helper()
-	if !hostEntersI386(t, path) {
-		t.Skip("this host does not run 32-bit programs natively (no 32-bit support, or an emulator takes them)")
-	}
-	rt := newRT()
-	defer rt.Close()
-	result, err := rt.Run(context.Background(), path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return result.ExitCode
+	return runNarrow(t, path, unix.AUDIT_ARCH_I386)
 }
 
 // A 32-bit program is read through the i386 table: it is the guest's own process ID that getpid answers, write reaches the kernel as the program numbered it, and the status comes out of exit_group.
@@ -228,7 +134,7 @@ func TestExecFromNativeIntoI386(t *testing.T) {
 			movEAX(exitGroupNR), int80,
 		)
 	}, "")
-	if !hostEntersI386(t, target) {
+	if !hostEnters(t, target, unix.AUDIT_ARCH_I386) {
 		t.Skip("this host does not run 32-bit programs natively (no 32-bit support, or an emulator takes them)")
 	}
 	dir := t.TempDir()

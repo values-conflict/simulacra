@@ -4,8 +4,8 @@
 
 package ptrace
 
-// i386Numbers is the number of each call of the i386 ABI, by the kernel's name for it.
-var i386Numbers = map[string]uintptr{
+// narrowNumbers is the number of each call of the i386 ABI, by the kernel's name for it.
+var narrowNumbers = map[string]uintptr{
 	"restart_syscall":              0,
 	"exit":                         1,
 	"fork":                         2,

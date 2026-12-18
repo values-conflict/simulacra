@@ -17,21 +17,18 @@ type ptraceRegs struct {
 	abi abi
 }
 
-// syscallInstructionLen is the length of the instruction that enters the kernel, which a task stopped after it is rewound by to run the call again.
-const syscallInstructionLen = 2
+// syscallLen is the length of the instruction that enters the kernel (`syscall`, `int $0x80`, and the 32-bit `sysenter` the vDSO's restart is made for), which a task stopped after it is rewound by to run the call again.
+func (r *ptraceRegs) syscallLen() uint64 { return 2 }
 
 // nr is the number of the syscall in flight, as the kernel will dispatch on it once syscallNumber has read it.
 func (r *ptraceRegs) nr() uint64 { return r.u.Orig_rax }
 
 func (r *ptraceRegs) setNr(v uint64) { r.u.Orig_rax = v }
 
-// result is the register that holds a syscall's return value: at an entry stop the kernel has put -ENOSYS there.  The i386 ABI returns a 32-bit value, of which only the last 4095 are errors (an address above 2GB is not): they come back as the negative numbers a 64-bit result has.
+// result is the register that holds a syscall's return value: at an entry stop the kernel has put -ENOSYS there.  The i386 ABI returns a 32-bit value (see narrowResult).
 func (r *ptraceRegs) result() uint64 {
 	if r.abi == abiNarrow {
-		if v := uint32(r.u.Rax); v > 0xfffff000 {
-			return uint64(int64(int32(v)))
-		}
-		return uint64(uint32(r.u.Rax))
+		return narrowResult(r.u.Rax)
 	}
 	return r.u.Rax
 }

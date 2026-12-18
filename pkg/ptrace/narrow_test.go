@@ -1,0 +1,83 @@
+//go:build linux
+
+package ptrace
+
+import (
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+// every row names a call its 32-bit ABI has, pairs it with the one number and the one native call, and the call runs by the first number given to it
+func TestNarrowRows(t *testing.T) {
+	for _, row := range narrowRows {
+		nr, ok := narrowNumbers[row.name]
+		if !ok {
+			t.Errorf("%s: the 32-bit ABI has no such call", row.name)
+			continue
+		}
+		if call, ok := narrowCall(nr); !ok || call != row.call {
+			t.Errorf("%s: number %d is call %d (%v), want %d", row.name, nr, call, ok, row.call)
+		}
+		back, ok := narrowNumber(row.call)
+		if !ok {
+			t.Errorf("%s: call %d has no 32-bit number", row.name, row.call)
+			continue
+		}
+		if got, _ := narrowCall(back); got != row.call {
+			t.Errorf("%s: call %d runs as %d, which is call %d", row.name, row.call, back, got)
+		}
+	}
+}
+
+// the numbers a task of a 32-bit ABI is given, and the calls its numbers are read as
+func TestNarrowNumbers(t *testing.T) {
+	r := ptraceRegs{abi: abiNarrow}
+	r.setSyscall(unix.SYS_GETPID)
+	if nr := r.nr(); nr != 20 {
+		t.Errorf("getpid is set as %d, want 20, which both 32-bit ABIs number it", nr)
+	}
+	if call, ok := r.call(); !ok || call != unix.SYS_GETPID {
+		t.Errorf("number 20 is call %d (%v), want getpid", call, ok)
+	}
+	// a call the table has no number for must never run as another's
+	r.setSyscall(unix.SYS_EXECVE)
+	if nr := r.nr(); nr != ^uint64(0) {
+		t.Errorf("a call with no 32-bit number is set as %#x, want -1 (which no table has)", nr)
+	}
+	r.setNr(1000)
+	if call, ok := r.call(); ok {
+		t.Errorf("number 1000 is call %d, want none", call)
+	}
+
+	n := ptraceRegs{}
+	n.setSyscall(unix.SYS_EXECVE)
+	if call, ok := n.call(); !ok || call != unix.SYS_EXECVE {
+		t.Errorf("native execve is call %d (%v)", call, ok)
+	}
+}
+
+// only the last 4095 values of a 32-bit result register are errors: an address above 2GB, which a mapping may well be at, is not
+func TestNarrowResult(t *testing.T) {
+	tests := []struct {
+		name string
+		reg  uint64
+		want int64
+	}{
+		{"zero", 0, 0},
+		{"a count", 3, 3},
+		{"ENOENT", 0xfffffffe, -2},
+		{"the last error", 0xfffff001, -4095},
+		{"the first value that is not one", 0xfffff000, 0xfffff000},
+		{"an address above 2GB", 0xf7a00000, 0xf7a00000},
+		{"an address below it", 0x08048000, 0x08048000},
+		{"the high half is not the result", 0xdead_0000_0000_0003, 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := int64(narrowResult(tt.reg)); got != tt.want {
+				t.Errorf("result = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
