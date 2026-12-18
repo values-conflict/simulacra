@@ -195,6 +195,27 @@ func TestForeignProgramRunByAGuestRunsInTheEmulator(t *testing.T) {
 	}
 }
 
+// A program of another architecture that the guest has made in a tmpfs is run in the emulator too, by the path the guest knows it by.  A program of a tmpfs is run from memory when the kernel runs it itself, but an emulator is told the program's path to open, and a descriptor handed to the guest for the first exec is closed by it; so this one is run from a copy on the supervisor's disk, which the emulator then finds by the guest's name.
+func TestForeignProgramOfATmpfsRunsInTheEmulator(t *testing.T) {
+	supervisable.Require(t, "/bin/sh")
+	supervisable.Require(t, "/bin/cp")
+	host := bigEndianProgram(t, filepath.Join(t.TempDir(), "prog"), emMicroblaze, microblazeExit7)
+	requireEmulation(t, host)
+	buildFakeEmulator(t)
+
+	rt := supervisor.New(tmpfsConfig())
+	defer rt.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	result, err := rt.Run(ctx, "/bin/sh", "-c", "cp "+host+" /mnt/prog && chmod 755 /mnt/prog && /mnt/prog x; exit $?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ExitCode != 41 {
+		t.Errorf("exit status %d, want 41 (the emulator's own report of how it was run, with the program's one argument)", result.ExitCode)
+	}
+}
+
 // Where there is no emulator on the PATH the program is what the kernel says it is: not executable.
 func TestForeignProgramWithNoEmulatorIsNotExecutable(t *testing.T) {
 	host := bigEndianProgram(t, filepath.Join(t.TempDir(), "prog"), emMicroblaze, microblazeExit7)

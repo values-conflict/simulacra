@@ -887,6 +887,11 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 		dirty = true
 	}
 
+	// an execve that failed has left the descriptor of its program in the guest: close it before the guest sees the failure
+	if s.closeProgramFD(hostPID, thread, regs) {
+		return
+	}
+
 	if dirty {
 		if err := s.ptraceSetRegs(hostPID, regs); err != nil {
 			slog.Error("PTRACE_SETREGS at exit", "pid", hostPID, "err", err)

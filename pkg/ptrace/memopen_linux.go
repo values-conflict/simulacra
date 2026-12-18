@@ -173,20 +173,30 @@ func (s *supervisor) handOver(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 
 	tgid, l := ctx.Process.HostTGID(), msgLayoutOf(abi(ctx.Thread.ABI))
 	s.queueInjection(ctx.HostPID, func(in *injection) []injectedCall {
-		return s.handOverCalls(in, h, fd, flags, tgid, l)
+		// the open's result is the descriptor received
+		deliver := func(received uint32) { in.thread.PendingRax = uint64(received) }
+		return s.handOverCalls(in, fd, flags, tgid, l, deliver, func() {})
 	})
 }
 
-// handOverCalls are the calls that give a task a file description of h made as flags say, and leave its number as the result of the open that is answered.
-func (s *supervisor) handOverCalls(in *injection, h *mem.Handle, memfd uintptr, flags int32, tgid int, l msgLayout) []injectedCall {
+// handOverCalls are the calls that give a task a file description of the anonymous file memfd made as flags say, and tell deliver the number of the descriptor it is.  release is called once the supervisor is done with memfd, which is when the description has been sent, or the calls have failed before they could send it.
+func (s *supervisor) handOverCalls(in *injection, memfd uintptr, flags int32, tgid int, l msgLayout, deliver func(received uint32), release func()) []injectedCall {
 	var (
-		page   uintptr
-		sock   = int32(-1) // the guest's socket
-		failed bool
+		page     uintptr
+		sock     = int32(-1) // the guest's socket
+		failed   bool
+		released bool
 	)
+	done := func() {
+		if !released {
+			released = true
+			release()
+		}
+	}
 	die := func(errno syscall.Errno) {
 		if !failed {
 			failed = true
+			done()
 			in.fail(s, errno)
 			in.thread.ClearPendingOpenState()
 		}
@@ -281,7 +291,9 @@ func (s *supervisor) handOverCalls(in *injection, h *mem.Handle, memfd uintptr, 
 				die(syscall.Errno(-result))
 				return
 			}
-			if err := s.sendDescription(tgid, memfd, flags); err != nil {
+			err := s.sendDescription(tgid, memfd, flags)
+			done() // sent, or not: the supervisor needs the file no more
+			if err != nil {
 				slog.Error("cannot give a guest a descriptor of an in-memory file", "pid", tgid, "err", err)
 				die(syscall.EIO)
 			}
@@ -314,7 +326,7 @@ func (s *supervisor) handOverCalls(in *injection, h *mem.Handle, memfd uintptr, 
 				die(syscall.EIO)
 				return
 			}
-			in.thread.PendingRax = uint64(binary.LittleEndian.Uint32(control[l.cmsgHeader:]))
+			deliver(binary.LittleEndian.Uint32(control[l.cmsgHeader:]))
 		},
 	}, {
 		prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) {

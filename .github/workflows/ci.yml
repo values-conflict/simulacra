@@ -198,6 +198,8 @@ jobs:
           [ "$(/tmp/simulacra run --tmpfs /smoke-tmpfs:size=8k sh -c 'dd if=/dev/zero of=/smoke-tmpfs/big bs=1k count=64 2>&1 | grep -c "No space left"' 2>/dev/null)" = 1 ]
           # ... a program written into the tree runs, under the name it was given
           [ "$(/tmp/simulacra run --in-memory sh -c 'printf "#!/bin/sh\necho \$0\n" > /tmp/smoke-built; chmod +x /tmp/smoke-built; /tmp/smoke-built' 2>/dev/null)" = /tmp/smoke-built ]
+          # ... and so does a compiled one, from memory: an unusable $TMPDIR leaves it no copy on disk to be run from
+          [ "$(TMPDIR=/nonexistent /tmp/simulacra run --in-memory sh -c 'cp /bin/echo /tmp/smoke-elf; /tmp/smoke-elf elf' 2>/dev/null)" = elf ]
           # ... a FIFO in it carries what is written to it
           [ "$(/tmp/simulacra run --in-memory sh -c 'mkfifo /tmp/smoke-fifo; echo through > /tmp/smoke-fifo & cat /tmp/smoke-fifo' 2>/dev/null)" = through ]
           # ... and a guest that is root makes (and removes) a tmpfs of its own with the real mount and umount

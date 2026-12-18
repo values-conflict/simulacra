@@ -332,6 +332,8 @@ type TracedThread struct {
 
 	// ExecRetry is the execve to run again, with the emulator of another architecture, if the kernel answers ENOEXEC for the program it is first asked to run (nil if there is none).
 	ExecRetry *ExecRetry
+	// ProgramFD is the descriptor the guest was handed to run a program of a tree from, while the execve that uses it is in flight (nil if there is none): it is closed by the exec that succeeds, and by the supervisor when the exec fails, which would leave it in the guest's table.
+	ProgramFD *ProgramDescriptor
 	// ReplayEntry is set when the entry stop that comes next is a syscall the supervisor has dealt with already, run again after calls it injected, or a retry of it: it is not the guest's own to be looked at again.
 	ReplayEntry bool
 
@@ -415,6 +417,12 @@ type ExecRetry struct {
 	Path    uintptr // the emulator's path, as the kernel is to find it
 	Argv    uintptr // its argument vector
 	Exec    PendingExec
+}
+
+// ProgramDescriptor is a descriptor of the guest's that the supervisor made for it to run a program from, and the file it is a description of (the device and inode that tell it from another file that has taken its number).
+type ProgramDescriptor struct {
+	FD       int32
+	Dev, Ino uint64
 }
 
 // SavedArg is one syscall argument register as the guest set it.

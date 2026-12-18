@@ -2,9 +2,13 @@
 
 Every place where the supervisor uses a resource of the host that guests share, or that a guest's choice could reach, carries an `// ISOLATION:` comment next to it, which says what it uses, which invariant of [DESIGN.md](DESIGN.md)'s "The Isolation Invariant" it was checked against, and why it is safe.  This file is generated from those comments by `go generate` (`gen_isolation.go`): do not edit it, change the comment.  A comment that is missing a part, or cites an invariant that DESIGN.md does not have, makes the generation fail.
 
-42 places.
+47 places.
 
 ## the isolation invariant
+
+- `pkg/ptrace/execmem_linux.go`, `supervisor.closeProgramFD`: native close in the guest process.
+  - Checked: it closes one descriptor of the guest's own, which the supervisor gave it for the execve that failed and has just found to be still the same file.
+  - Safe because: the number is the one the supervisor was told when it gave it, and the guest has no use for it: nothing of the guest's has been told of it.
 
 - `pkg/ptrace/inject_linux.go`, `supervisor.commCall`: native prctl in the guest process.
   - Checked: it changes only the calling task's own name.
@@ -88,17 +92,29 @@ Every place where the supervisor uses a resource of the host that guests share, 
   - Checked: the path is the one the store made, not a guest's.
   - Safe because: it is a directory this supervisor made, and holds only what it made.
 
+- `pkg/ptrace/backing_linux.go`, `backingStore.diskProgram`: a file of the supervisor's own private directory, made to hold what a program of an in-memory tree is, which the kernel can run and a memory file cannot be.
+  - Checked: the name is the store's own counter, and what is copied into it is a file of the tree that the guest was allowed to run.
+  - Safe because: it is made with mode 0700 in a directory of mode 0700 that holds only what the supervisor made, and it goes with the supervisor, which removes the directory.
+
 - `pkg/ptrace/backing_linux.go`, `backingStore.fifo`: mkfifo of a name the supervisor chose, in its own directory.
   - Checked: the name is the store's own counter, not the guest's.
   - Safe because: a FIFO holds no data, and it is only opened by a guest that the tree's permissions let open it.
 
+- `pkg/ptrace/backing_linux.go`, `backingStore.memoryProgram`: a file of memory, made to hold what a program of an in-memory tree is, which the kernel can run and the tree's own file cannot be.
+  - Checked: it has no name, is of the supervisor's own, and what is copied into it is a file of the tree that the guest was allowed to run.
+  - Safe because: it is made close-on-exec and is never given to a guest but as a read-only description, and it is sealed against every change, so that no description of it can write it.
+
+- `pkg/ptrace/backing_linux.go`, `backingStore.memoryProgram`: seals on the supervisor's own file of memory.
+  - Checked: the descriptor is the one made above.
+  - Safe because: sealing only takes away what could be done to the file.
+
+- `pkg/ptrace/backing_linux.go`, `backingStore.memoryProgram`: open of the supervisor's own descriptor through its own /proc, for a description that can only read.
+  - Checked: the file is the sealed memory file of the program, which the guest was allowed to run.
+  - Safe because: it is opened read-only, and the supervisor opens only its own descriptors this way (which the supervisor's being non-dumpable does not keep it from).
+
 - `pkg/ptrace/backing_linux.go`, `backingStore.path`: a directory of the supervisor's own, made in the host's temporary directory.
   - Checked: nothing of the guest's choosing is in the path.
   - Safe because: it is made with mode 0700 by the supervisor's user, which is the guest's too, and holds only what the supervisor made in it; it is removed when the supervisor ends.
-
-- `pkg/ptrace/backing_linux.go`, `backingStore.program`: a file of the supervisor's own private directory, made to hold what a program of an in-memory tree is, which the kernel can run and a memory file cannot be.
-  - Checked: the name is the store's own counter, and what is copied into it is a file of the tree that the guest was allowed to run.
-  - Safe because: it is made with mode 0700 in a directory of mode 0700 that holds only what the supervisor made, and it goes with the supervisor, which removes the directory.
 
 - `pkg/ptrace/changes_linux.go`, `supervisor.pinChangeable`: O_PATH open of what a guest descriptor or /proc magic link leads to.
   - Checked: host is what the VFS resolved, or names a descriptor of a supervised task.
@@ -123,6 +139,10 @@ Every place where the supervisor uses a resource of the host that guests share, 
 - `pkg/ptrace/exec_linux.go`, `sameHostFile`: stat of the resolved loader.
   - Checked: resolved is what the VFS resolved.
   - Safe because: only metadata is read.
+
+- `pkg/ptrace/execmem_linux.go`, `holdsDescriptor`: stat of a descriptor of a supervised task through the host's /proc.
+  - Checked: the path is built from a supervised task ID and the number of a descriptor the supervisor gave that task.
+  - Safe because: nothing is read or changed, and the answer only decides whether the supervisor closes that descriptor.
 
 - `pkg/ptrace/fds_linux.go`, `supervisor.execFDs`: existence check in the host's /proc for a guest descriptor.
   - Checked: the path is built from a supervised PID and a tracked descriptor number.

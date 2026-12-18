@@ -34,18 +34,39 @@ type execPlan struct {
 	exec simulation.PendingExec
 
 	emulation *emulation // how to run the program in an emulator, if the kernel will not; nil where none applies
+
+	// run is the description of a file of memory that the kernel is to run in place of the path host, which is only the way the supervisor reads it by (nil where host is a file of the host's, or of the store's directory); the plan owns it until it hands it to the guest.
+	run *os.File
+	// memory are the files of memory that the plan has read programs from, by the path they were read by (the one that is run is moved to run).
+	memory map[string]*os.File
 }
 
-// materialize gives a regular file of an in-memory tree a host path to be run from, which is a copy of it that the supervisor keeps (backing_linux.go); any other file has its own.
-func (s *supervisor) materialize(r *vfs.Resolved) error {
+// release closes what the plan opened and did not hand on.
+func (p *execPlan) release() {
+	for _, f := range p.memory {
+		f.Close() //nolint:errcheck // only read
+	}
+	p.memory = nil
+	p.run.Close() //nolint:errcheck // nil if it was handed on
+	p.run = nil
+}
+
+// materialize gives a regular file of an in-memory tree a host path to be read from, and run from, which is a copy of it that the supervisor keeps (backing_linux.go): a file of memory, which is read by the supervisor's own descriptor of it and run through a description given to the guest, or a file of the store's directory (disk, or where the host will not run one of memory); any other file has its own.
+func (s *supervisor) materialize(r *vfs.Resolved, plan *execPlan, disk bool) error {
 	if r.Mem == nil || r.HostPath != "" || r.Magic || r.Mode&unix.S_IFMT != unix.S_IFREG {
 		return nil
 	}
-	p, err := s.backings.program(r.Mem, r.Rel)
+	host, f, err := s.backings.program(r.Mem, r.Rel, disk)
 	if err != nil {
 		return vfs.ErrnoOf(err)
 	}
-	r.HostPath = p
+	r.HostPath = host
+	if f != nil {
+		if plan.memory == nil {
+			plan.memory = map[string]*os.File{}
+		}
+		plan.memory[host] = f
+	}
 	return nil
 }
 
@@ -59,12 +80,12 @@ func (s *supervisor) planExec(target *vfs.Resolved, named, cwd string, argv0 exe
 		if err != nil {
 			return nil, fmt.Errorf("interpreter %s: %w", interp, vfs.ErrnoOf(err))
 		}
-		if err := s.materialize(r); err != nil {
+		if err := s.materialize(r, &plan, false); err != nil {
 			return nil, fmt.Errorf("interpreter %s: %w", interp, err)
 		}
 		return r, nil
 	}
-	if err := s.materialize(target); err != nil {
+	if err := s.materialize(target, &plan, false); err != nil {
 		return plan, err
 	}
 	var img image
@@ -80,6 +101,15 @@ func (s *supervisor) planExec(target *vfs.Resolved, named, cwd string, argv0 exe
 		var err error
 		if img, err = readImage(cur.HostPath); err != nil {
 			return plan, err
+		}
+		if f := plan.memory[cur.HostPath]; f != nil && img.emu != nil && !img.native {
+			// a program that the kernel does not run itself (not even as a 32-bit one) is run by an emulator that the kernel chooses (binfmt_misc) or that the supervisor runs it in, which is given its path to open: a descriptor is closed by the exec before the emulator could
+			delete(plan.memory, cur.HostPath)
+			f.Close() //nolint:errcheck // only read
+			cur.HostPath = ""
+			if err := s.materialize(cur, &plan, true); err != nil {
+				return plan, err
+			}
 		}
 		if !img.script {
 			break
@@ -129,11 +159,17 @@ func (s *supervisor) planExec(target *vfs.Resolved, named, cwd string, argv0 exe
 		}
 	}
 
+	if f := plan.memory[plan.host]; f != nil {
+		plan.run = f // what the kernel runs is a description of it, since the path is only for the supervisor
+		delete(plan.memory, plan.host)
+	}
+
 	plan.exec.Path = cur.VPath
 	if !cur.Magic && (loaded || cur.HostPath != cur.VPath) {
 		plan.exec.Exe = cur.VPath
 	}
-	if comm := path.Base(named); truncateComm(comm) != truncateComm(path.Base(plan.host)) {
+	// the kernel names a task from the path it runs, and from a descriptor that is its number
+	if comm := path.Base(named); plan.run != nil || truncateComm(comm) != truncateComm(path.Base(plan.host)) {
 		plan.exec.Comm = comm
 	}
 	return plan, nil
@@ -290,6 +326,7 @@ func (s *supervisor) handleExecve(ctx *simulation.SyscallCtx, regs *ptraceRegs) 
 		return
 	}
 	plan, err := s.planExec(target, named, ctx.Process.CWD(), argv0, resolveOpts(ctx.Process, true), held)
+	defer plan.release() // what the guest was not given
 	if err != nil {
 		s.intercept(ctx.Thread, regs, negErrno(vfs.ErrnoOf(err)))
 		return
@@ -300,6 +337,11 @@ func (s *supervisor) handleExecve(ctx *simulation.SyscallCtx, regs *ptraceRegs) 
 		return
 	}
 	if plan.argv != nil && !s.redirectArgv(ctx, regs, pathArg+1, plan.argv) {
+		return
+	}
+	if plan.run != nil {
+		ctx.Thread.Exec = plan.exec
+		s.runFromMemory(ctx, regs, pathArg, &plan)
 		return
 	}
 	if s.redirectPath(ctx, regs, pathArg, plan.host) {

@@ -97,6 +97,7 @@ func clearPending(thread *simulation.TracedThread) {
 	thread.SavedNr = 0
 	thread.PendingSentOne = 0
 	thread.OnExit = nil
+	thread.ProgramFD = nil // the exec closed it, or the task is gone
 }
 
 // restartsCall reports whether a result is one the kernel never shows a guest, that it answers an interrupted call with when the call is to run again.

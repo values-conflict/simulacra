@@ -262,6 +262,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"syscall"
 	"time"
 )
@@ -281,6 +282,14 @@ func want(n int, ok bool, what string) {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "child" {
+		// the guest's own copy, run from the tree
+		exe, err := os.Readlink("/proc/self/exe")
+		if err != nil || exe != "/mnt/self" || os.Args[0] != "/mnt/self" {
+			os.Exit(90)
+		}
+		os.Exit(0)
+	}
 	syscall.Umask(022)
 	f, err := os.OpenFile("/mnt/f", os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o666)
 	check(10, err)
@@ -371,6 +380,17 @@ func main() {
 	check(61, os.Remove("/mnt/d/h"))
 	check(62, os.Remove("/mnt/d"))
 	check(63, os.Remove("/mnt/l"))
+
+	// the guest's own program, made in the tree and run from it: the 32-bit execve (and execveat) that is run by a descriptor of a file of memory, which is given to this ABI's task
+	self, err := os.Open("/proc/self/exe")
+	check(80, err)
+	copied, err := os.OpenFile("/mnt/self", os.O_CREATE|os.O_WRONLY, 0o755)
+	check(81, err)
+	_, err = io.Copy(copied, self)
+	check(82, err)
+	check(83, copied.Close())
+	self.Close()
+	check(84, exec.Command("/mnt/self", "child").Run())
 }
 `
 
@@ -1166,6 +1186,7 @@ func TestMemTrailingSlash(t *testing.T) { runCGuestIn(t, tmpfsConfig(), memSlash
 // A program that is in a tmpfs runs: an ELF file the guest made by copying itself there, and a script it wrote, each as the kernel would run a file of its own, with the name the guest gave it for argv[0], /proc/self/exe and a script's $0; a changed file is run as it is now; and what the file's mode says is what decides whether it runs.
 const memExecGuest = `
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -1175,6 +1196,16 @@ const memExecGuest = `
 #include <unistd.h>
 
 #define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+
+// fds counts the descriptors the process has open (the one that counts them among them, as many times as it is asked)
+static int fds(void) {
+	DIR *d = opendir("/proc/self/fd");
+	int n = 0;
+	if (!d) return -1;
+	while (readdir(d)) n++;
+	closedir(d);
+	return n;
+}
 
 // run runs the program at path with the arguments, and returns its status, or 100 plus the errno of a failed exec
 static int run(const char *path, const char *arg) {
@@ -1196,6 +1227,16 @@ static int write_file(const char *path, const char *text, int mode) {
 }
 
 int main(int argc, char **argv) {
+	if (argc > 1 && strcmp(argv[1], "wait") == 0) {
+		// a program that is run, and then written over while it runs: it goes on as it was, since what it runs from cannot be written
+		char c = 'r';
+		if (write(1, &c, 1) != 1 || read(0, &c, 1) != 1) return 63; // it is running, and waits to be told that it has been written over
+		char exe[256];
+		ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+		if (n < 0) return 61;
+		exe[n] = 0;
+		return strcmp(exe, "/mnt/copy") == 0 ? 7 : 62;
+	}
 	if (argc > 1 && strcmp(argv[1], "child") == 0) {
 		char exe[256];
 		ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
@@ -1231,22 +1272,69 @@ int main(int argc, char **argv) {
 	CHECK(25, mkdir("/mnt/dir", 0755) == 0 && run("/mnt/dir", "x") == 100 + EACCES);
 	// and one that is not a program
 	CHECK(26, write_file("/mnt/text", "just text\n", 0755) == 0 && run("/mnt/text", "x") == 100 + ENOEXEC);
+
+	// an exec that fails has left nothing of itself in the descriptors
+	pid_t pid = fork();
+	if (pid == 0) {
+		int before = fds();
+		execl("/mnt/text", "/mnt/text", (char *)NULL);
+		int failed = errno;
+		_exit(failed == ENOEXEC && before > 0 && fds() == before ? 0 : 70);
+	}
+	int status;
+	CHECK(27, waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+	// several at once run the one program
+	pid_t kids[8];
+	for (int i = 0; i < 8; i++) {
+		if ((kids[i] = fork()) == 0) _exit(run("/mnt/copy", "child") == 7 ? 0 : 1);
+	}
+	int bad = 0;
+	for (int i = 0; i < 8; i++) bad += waitpid(kids[i], &status, 0) != kids[i] || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+	CHECK(30, bad == 0);
+
+	// a program that is written over while it runs goes on as it was
+	int gate[2], ready[2];
+	char c;
+	CHECK(31, pipe(gate) == 0 && pipe(ready) == 0);
+	pid = fork();
+	if (pid == 0) {
+		dup2(gate[0], 0);
+		dup2(ready[1], 1);
+		close(gate[0]);
+		close(gate[1]);
+		close(ready[0]);
+		close(ready[1]);
+		execl("/mnt/copy", "/mnt/copy", "wait", (char *)NULL);
+		_exit(100 + errno);
+	}
+	close(gate[0]);
+	close(ready[1]);
+	CHECK(37, read(ready[0], &c, 1) == 1); // it has been run
+	char junk[65536];
+	memset(junk, 'X', sizeof junk);
+	int w = open("/mnt/copy", O_WRONLY | O_TRUNC);
+	CHECK(32, w >= 0);
+	for (int i = 0; i < 20; i++) CHECK(33, write(w, junk, sizeof junk) == sizeof junk);
+	CHECK(34, close(w) == 0 && write(gate[1], "g", 1) == 1);
+	CHECK(35, waitpid(pid, &status, 0) == pid);
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 7) fprintf(stderr, "the program that was written over ended with status %#x\n", status);
+	CHECK(36, WIFEXITED(status) && WEXITSTATUS(status) == 7);
 	return 0;
 }
 `
 
+// The supervisor's directory is made unusable (its parent is not there), so that the guest's programs run only if they are run from memory: a copy on disk could not be made.
 func TestMemProgramsRun(t *testing.T) {
 	store := t.TempDir()
-	t.Setenv("TMPDIR", store)
+	t.Setenv("TMPDIR", store+"/nowhere")
 	runCGuestIn(t, tmpfsConfig(), memExecGuest)
 	entries, err := os.ReadDir(store)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "simulacra-") {
-			t.Errorf("the supervisor left %s behind", e.Name())
-		}
+	if len(entries) != 0 {
+		t.Errorf("the supervisor made %d things on the disk", len(entries))
 	}
 }
 
