@@ -4,23 +4,31 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/values-conflict/simulacra/pkg/vfs"
 	"github.com/values-conflict/simulacra/pkg/vfs/inode"
+	"github.com/values-conflict/simulacra/pkg/vfs/mem"
 	"github.com/values-conflict/simulacra/pkg/vfs/upper"
 )
 
 // BuildVFS constructs the per-Simulation virtual filesystem from cfg.Mounts:
 //
-//   - bind mounts only (tmpfs/MemBackend land in Phase 3); other types are a startup error
+//   - bind and tmpfs mounts; other types are a startup error.  A tmpfs is an in-memory layer (pkg/vfs/mem), with no host source and no Residual (its metadata is in its inodes)
 //   - the single non-overlay mount per destination is the base layer; ,overlay mounts stack on top (declaration order = layer order, last = topmost)
 //   - when no non-overlay dst=/ mount exists, an implicit type=bind,src=/,dst=/ passthrough base is added
+//   - Config.InMemory is a tmpfs overlay at / above every other layer, wherever in cfg.Mounts the others are declared
 //   - a synthetic devtmpfs is mounted at /dev unconditionally (layer-1 synthetic; guest-visible even when no layer carries a /dev entry)
 //
 // Each bind layer loads its Residual from <src>/.simulacra-residual.json when present; absent files load as in-memory Residuals (no persistence target).
 func BuildVFS(cfg Config) (*vfs.VirtualFS, error) {
 	v := vfs.New()
+
+	mounts := cfg.Mounts
+	if cfg.InMemory {
+		mounts = append(slices.Clone(mounts), TmpfsMount("/").AsOverlay())
+	}
 
 	type dstMounts struct {
 		base     *MountSpec
@@ -29,10 +37,13 @@ func BuildVFS(cfg Config) (*vfs.VirtualFS, error) {
 	byDst := map[string]*dstMounts{}
 	hasBaseRoot := false
 
-	for i := range cfg.Mounts {
-		ms := &cfg.Mounts[i]
-		if ms.Type != "bind" {
-			return nil, fmt.Errorf("mount type %q is not implemented in this phase (Phase 3)", ms.Type)
+	for i := range mounts {
+		ms := &mounts[i]
+		if ms.Type != "bind" && ms.Type != "tmpfs" {
+			return nil, fmt.Errorf("mount type %q is not implemented", ms.Type)
+		}
+		if err := checkMountOptions(ms); err != nil {
+			return nil, err
 		}
 		d, ok := byDst[ms.Destination]
 		if !ok {
@@ -82,16 +93,23 @@ func BuildVFS(cfg Config) (*vfs.VirtualFS, error) {
 		specs = append(specs, dm.base)
 		mount := &vfs.Mount{FSType: vfs.FSTypeBind, Target: dst, SupervisorOwned: true}
 		for _, ms := range specs {
-			if ms.NoAtime || ms.NoDirAtime || ms.Relatime {
-				return nil, fmt.Errorf("mount %s -> %s: access time options are for tmpfs mounts; a bind mount keeps the host's", ms.Source, dst)
-			}
 			// the flags of any layer restrict the mount they make up
 			mount.NoSUID, mount.NoExec, mount.NoDev = mount.NoSUID || ms.NoSUID, mount.NoExec || ms.NoExec, mount.NoDev || ms.NoDev
-			layer, err := buildBindLayer(ms, cfg.ReadOnly)
+			var layer vfs.Layer
+			var err error
+			if ms.Type == "tmpfs" {
+				layer, err = buildTmpfsLayer(ms, cfg.ReadOnly)
+			} else {
+				layer, err = buildBindLayer(ms, cfg.ReadOnly)
+			}
 			if err != nil {
+				v.Close() //nolint:errcheck // what the layers built so far hold
 				return nil, fmt.Errorf("mount %s -> %s: %w", ms.Source, dst, err)
 			}
 			mount.Layers = append(mount.Layers, layer)
+		}
+		if specs[len(specs)-1].Type == "tmpfs" && len(specs) == 1 {
+			mount.FSType = vfs.FSTypeTmpfs
 		}
 		v.AddMount(mount)
 	}
@@ -99,6 +117,52 @@ func BuildVFS(cfg Config) (*vfs.VirtualFS, error) {
 	// the synthetic /dev is always present (devtmpfs defaults + guest-state table)
 	v.AddMount(&vfs.Mount{FSType: vfs.FSTypeDevtmpfs, Target: "/dev", DevFS: vfs.NewDevFS()})
 	return v, nil
+}
+
+// checkMountOptions refuses the options a mount type does not take.
+func checkMountOptions(ms *MountSpec) error {
+	if ms.Type == "tmpfs" {
+		if ms.Source != "" {
+			return fmt.Errorf("mount at %s: src= is not valid for type=tmpfs; tmpfs mounts have no source path", ms.Destination)
+		}
+		if ms.Residual != ResidualModeDefault && ms.Residual != ResidualModeOff {
+			return fmt.Errorf("mount at %s: residual= on type=tmpfs may only be off: there is no source directory to keep a Residual in", ms.Destination)
+		}
+		if ms.Size < 0 {
+			return fmt.Errorf("mount at %s: size= is negative", ms.Destination)
+		}
+		return nil
+	}
+	if ms.NoAtime || ms.NoDirAtime || ms.Relatime {
+		return fmt.Errorf("mount %s -> %s: access time options are for tmpfs mounts; a bind mount keeps the host's", ms.Source, ms.Destination)
+	}
+	if ms.Size != 0 || ms.Mode != nil || ms.UID != nil || ms.GID != nil {
+		return fmt.Errorf("mount %s -> %s: size=, mode=, uid=, and gid= are for tmpfs mounts", ms.Source, ms.Destination)
+	}
+	return nil
+}
+
+// buildTmpfsLayer makes one tmpfs layer: an in-memory tree, with the limit and root directory the spec gives.  It is writable unless the mount is read-only, and has no Residual, since what a Residual records is in its inodes.
+func buildTmpfsLayer(ms *MountSpec, cfgReadOnly bool) (vfs.Layer, error) {
+	ro := cfgReadOnly
+	if ms.ReadOnly != nil {
+		ro = *ms.ReadOnly
+	}
+	opts := mem.Options{Limit: ms.Size}
+	if ms.Mode != nil {
+		opts.Mode = *ms.Mode & 0o7777
+	}
+	if ms.UID != nil {
+		opts.UID = *ms.UID
+	}
+	if ms.GID != nil {
+		opts.GID = *ms.GID
+	}
+	b, err := mem.New(opts)
+	if err != nil { // coverage exception: a negative limit is refused before this
+		return vfs.Layer{}, err
+	}
+	return vfs.Layer{Mem: b, Writable: !ro}, nil
 }
 
 // buildBindLayer opens one bind-mount layer: the os.Root-confined backend plus its Residual.  residual=off suppresses the Residual entirely (no load, no write target); a present file loads read-only for ro mounts and residual=ro; an absent file becomes an in-memory writable Residual only on writable mounts (writes land in Phase 4).

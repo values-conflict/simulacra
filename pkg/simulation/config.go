@@ -102,6 +102,11 @@ type MountSpec struct {
 	NoDirAtime bool
 	Relatime   bool
 
+	// Size, Mode, UID, and GID are the options of a tmpfs mount.  Size is the most bytes its regular files may hold together (`size=`; zero for no limit).  Mode is the permissions of its root directory (`mode=`; nil for 01777, as the kernel's tmpfs has it), and UID and GID its owner (`uid=` and `gid=`; nil for root).  They are for type=tmpfs and refused on any other type.
+	Size     int64
+	Mode     *uint32
+	UID, GID *uint32
+
 	// Extra holds plugin-specific options not consumed by the supervisor.  Bare flags from --mount (eg ",foo") map to {"foo": ""}; key=value options map to {"key": "value"}.  Ignored for type=bind and type=tmpfs.
 	Extra map[string]string
 }
@@ -115,6 +120,15 @@ func BindMount(src, dst string) MountSpec {
 func TmpfsMount(dst string) MountSpec {
 	return MountSpec{Type: "tmpfs", Destination: dst}
 }
+
+// WithSize returns a copy of m with the tmpfs size limit set to n bytes.
+func (m MountSpec) WithSize(n int64) MountSpec { m.Size = n; return m }
+
+// WithMode returns a copy of m with the tmpfs root directory's permissions set to mode.
+func (m MountSpec) WithMode(mode uint32) MountSpec { m.Mode = &mode; return m }
+
+// WithOwner returns a copy of m with the tmpfs root directory's owner set to uid and gid.
+func (m MountSpec) WithOwner(uid, gid uint32) MountSpec { m.UID, m.GID = &uid, &gid; return m }
 
 // AsOverlay returns a copy of m with Overlay set to true.
 func (m MountSpec) AsOverlay() MountSpec { m.Overlay = true; return m }
