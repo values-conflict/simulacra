@@ -136,6 +136,30 @@ import (
 	"unsafe"
 )
 
+// robustLockReleased makes a thread hold a robust lock, ends the thread, and reports whether the kernel released the lock (it sets FUTEX_OWNER_DIED in the word), as it does only for a thread whose ID the lock holds as the kernel knows it.  The list head is the 32-bit ABI's: three words of 4 bytes.
+func robustLockReleased(mem []byte) bool {
+	base := uintptr(unsafe.Pointer(&mem[0]))
+	put := func(off int, v uint32) { binary.LittleEndian.PutUint32(mem[off:], v) }
+	tid := make(chan uint32)
+	go func() {
+		runtime.LockOSThread() // never unlocked: the thread ends with this goroutine
+		id := uint32(syscall.Gettid())
+		// the head (the list, the offset of a lock word from its entry, and the one being taken), the entry that the list holds, and the lock word 4 bytes after it
+		put(0, uint32(base+16))
+		put(4, 4)
+		put(8, 0)
+		put(16, uint32(base))
+		put(20, id)
+		syscall.RawSyscall(syscall.SYS_SET_ROBUST_LIST, base, 12, 0)
+		tid <- id
+	}()
+	id := <-tid
+	for i := 0; i < 300 && binary.LittleEndian.Uint32(mem[20:]) == id; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	return binary.LittleEndian.Uint32(mem[20:])&0x40000000 != 0 // FUTEX_OWNER_DIED
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "child" {
 		// the same program run by itself: a new process, with a virtual ID of its own that it tells its parent by its status
@@ -197,31 +221,12 @@ func main() {
 	if wd, err := os.Getwd(); err != nil || wd != "/" {
 		os.Exit(21)
 	}
-	// a thread's robust list: the lock it holds, which it names by its virtual thread ID, is released by the kernel when the thread dies, and the kernel looks for the host's ID, which the supervisor must have put there
+	// a thread's robust list: the lock it holds, which it names by its virtual thread ID, is released by the kernel when the thread dies, and the kernel looks for the host's ID, which the supervisor must have put there.  An emulator keeps its own, and does not give the kernel the guest's, so a program the test says is emulated (by a file beside it) leaves it out.
 	mem, err := syscall.Mmap(-1, 0, 4096, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
 	if err != nil {
 		os.Exit(40)
 	}
-	base := uintptr(unsafe.Pointer(&mem[0]))
-	put := func(off int, v uint32) { binary.LittleEndian.PutUint32(mem[off:], v) }
-	tid := make(chan uint32)
-	go func() {
-		runtime.LockOSThread() // never unlocked: the thread ends with this goroutine
-		id := uint32(syscall.Gettid())
-		// the head (12 bytes: the list, the offset of a lock word from its entry, and the one being taken), the entry that the list holds, and the lock word 4 bytes after it
-		put(0, uint32(base+16))
-		put(4, 4)
-		put(8, 0)
-		put(16, uint32(base))
-		put(20, id)
-		syscall.RawSyscall(syscall.SYS_SET_ROBUST_LIST, base, 12, 0)
-		tid <- id
-	}()
-	id := <-tid
-	for i := 0; i < 300 && binary.LittleEndian.Uint32(mem[20:]) == id; i++ {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if binary.LittleEndian.Uint32(mem[20:])&0x40000000 == 0 { // FUTEX_OWNER_DIED
+	if _, err := os.Stat(filepath.Join(filepath.Dir(os.Args[0]), "emulated")); err != nil && !robustLockReleased(mem) {
 		os.Exit(41)
 	}
 	// what would change the tree is refused as it is for a 64-bit guest, by the same handler: the paths are the same in every ABI
@@ -289,15 +294,12 @@ func main() {
 }
 `
 
-// A real static 32-bit Go program runs: its runtime starts threads, installs a handler for every signal, reads files, and asks for its process ID, all through the 32-bit ABI's table and the handlers that serve it.
-func TestStaticGoProgram32(t *testing.T) {
+// buildGoGuest builds the Go guest for goarch in a directory of its own, with a script beside it whose interpreter it is, and returns its path.  The guest says what failed by its exit status: 10 the process ID, 11 the thread ID, 12 open, 13 read, 14 to 17 stat of a file, 18 and 19 a directory, 20 and 21 the working directory, 22 to 25 a child, and a script, that are run and waited for, 40 and 41 a robust lock released when its thread ends, 50 to 55 credentials sent through a socket, 60 to 65 a change of the tree, refused; others are the runtime itself.
+func buildGoGuest(t *testing.T, goarch string) string {
+	t.Helper()
 	goBin, err := exec.LookPath("go")
 	if err != nil {
 		t.Skip("no Go toolchain to build the guest with")
-	}
-	goarch, arch := "386", uint32(unix.AUDIT_ARCH_I386)
-	if runtime.GOARCH == "arm64" {
-		goarch, arch = "arm", unix.AUDIT_ARCH_ARM
 	}
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(goProgram), 0o600); err != nil {
@@ -311,13 +313,56 @@ func TestStaticGoProgram32(t *testing.T) {
 	build.Dir = dir
 	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+goarch, "GOARM=7", "GOFLAGS=-mod=mod", "GOTOOLCHAIN=local")
 	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("cannot build the guest: %v\n%s", err, out)
+		t.Fatalf("cannot build the guest for %s: %v\n%s", goarch, err, out)
 	}
-	script := filepath.Join(dir, "script")
-	if err := os.WriteFile(script, []byte("#!"+path+" child\n"), 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "script"), []byte("#!"+path+" child\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if got := runNarrow(t, path, arch); got != 0 {
-		t.Errorf("exit status %d, want 0 (10: process ID, 11: thread ID, 12: open, 13: read, 14 to 17: stat of a file, 18 and 19: a directory, 20 and 21: the working directory, 22 to 25: a child, and a script, that are run and waited for, 40 and 41: a robust lock released when its thread ends, 50 to 55: credentials sent through a socket, 60 to 65: a change of the tree, refused; others: the runtime itself)", got)
+	return path
+}
+
+// A real static 32-bit Go program runs: its runtime starts threads, installs a handler for every signal, reads files, and asks for its process ID, all through the 32-bit ABI's table and the handlers that serve it.
+func TestStaticGoProgram32(t *testing.T) {
+	goarch, arch := "386", uint32(unix.AUDIT_ARCH_I386)
+	if runtime.GOARCH == "arm64" {
+		goarch, arch = "arm", unix.AUDIT_ARCH_ARM
+	}
+	if got := runNarrow(t, buildGoGuest(t, goarch), arch); got != 0 {
+		t.Errorf("exit status %d, want 0 (see buildGoGuest for what each means)", got)
+	}
+}
+
+// hostAudit is the arch the host's own syscalls enter by: what a program run by an emulator makes them as, since the emulator is a native process.
+var hostAudit = map[string]uint32{"amd64": unix.AUDIT_ARCH_X86_64, "arm64": unix.AUDIT_ARCH_AARCH64}[runtime.GOARCH]
+
+// A program of another architecture, which the host runs through an emulator that binfmt_misc has for it, is supervised as the emulator it is to the kernel: a native process, whose syscalls are the host's and read through the host's table, with the guest's own memory and layouts translated by the emulator.  That needs nothing of the supervisor's, and the same guest passes every check it does as a native 64-bit one, bar the one the emulator cannot give the kernel (a robust list), which the test leaves out.  Each architecture whose programs the host does not run through an emulator is skipped, as is the whole test where none is.
+func TestStaticGoProgramEmulated(t *testing.T) {
+	ran := 0
+	for _, goarch := range []string{"arm", "arm64", "386", "amd64", "riscv64", "ppc64le"} {
+		if goarch == runtime.GOARCH {
+			continue
+		}
+		t.Run(goarch, func(t *testing.T) {
+			path := buildGoGuest(t, goarch)
+			if !hostEnters(t, path, hostAudit) {
+				t.Skip("this host does not run such programs through an emulator (natively, or not at all)")
+			}
+			if err := os.WriteFile(filepath.Join(filepath.Dir(path), "emulated"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ran++
+			rt := newRT()
+			defer rt.Close()
+			result, err := rt.Run(context.Background(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.ExitCode != 0 {
+				t.Errorf("exit status %d, want 0 (see buildGoGuest for what each means)", result.ExitCode)
+			}
+		})
+	}
+	if ran == 0 {
+		t.Skip("this host runs no program of another architecture through an emulator")
 	}
 }
