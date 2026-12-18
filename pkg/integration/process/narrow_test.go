@@ -1,4 +1,4 @@
-//go:build linux && (amd64 || arm64) && !posix_trap
+//go:build linux && !posix_trap
 
 package process_test
 
@@ -324,7 +324,7 @@ func buildGoGuest(t *testing.T, goarch string) string {
 // A real static 32-bit Go program runs: its runtime starts threads, installs a handler for every signal, reads files, and asks for its process ID, all through the 32-bit ABI's table and the handlers that serve it.
 func TestStaticGoProgram32(t *testing.T) {
 	goarch, arch := "386", uint32(unix.AUDIT_ARCH_I386)
-	if runtime.GOARCH == "arm64" {
+	if runtime.GOARCH == "arm64" || runtime.GOARCH == "arm" {
 		goarch, arch = "arm", unix.AUDIT_ARCH_ARM
 	}
 	if got := runNarrow(t, buildGoGuest(t, goarch), arch); got != 0 {
@@ -333,7 +333,7 @@ func TestStaticGoProgram32(t *testing.T) {
 }
 
 // hostAudit is the arch the host's own syscalls enter by: what a program run by an emulator makes them as, since the emulator is a native process.
-var hostAudit = map[string]uint32{"amd64": unix.AUDIT_ARCH_X86_64, "arm64": unix.AUDIT_ARCH_AARCH64}[runtime.GOARCH]
+var hostAudit = map[string]uint32{"amd64": unix.AUDIT_ARCH_X86_64, "arm64": unix.AUDIT_ARCH_AARCH64, "386": unix.AUDIT_ARCH_I386, "arm": unix.AUDIT_ARCH_ARM}[runtime.GOARCH]
 
 // A program of another architecture, which the host runs through an emulator that binfmt_misc has for it, is supervised as the emulator it is to the kernel: a native process, whose syscalls are the host's and read through the host's table, with the guest's own memory and layouts translated by the emulator.  That needs nothing of the supervisor's, and the same guest passes every check it does as a native 64-bit one, bar the one the emulator cannot give the kernel (a robust list), which the test leaves out.  Each architecture whose programs the host does not run through an emulator is skipped, as is the whole test where none is.
 func TestStaticGoProgramEmulated(t *testing.T) {
@@ -366,3 +366,6 @@ func TestStaticGoProgramEmulated(t *testing.T) {
 		t.Skip("this host runs no program of another architecture through an emulator")
 	}
 }
+
+// siginfoPID is where this build's siginfo_t holds si_pid: after the three ints of its header, at the next boundary a pointer is aligned to.
+var siginfoPID = int(unsafe.Sizeof(uintptr(0))) + 8

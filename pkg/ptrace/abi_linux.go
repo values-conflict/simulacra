@@ -182,10 +182,10 @@ var narrowRows = []narrowRow{
 	{"stat64", sysStat},
 	{"lstat64", sysLstat},
 	{"fstat64", unix.SYS_FSTAT},
-	{"fstatat64", unix.SYS_NEWFSTATAT},
+	{"fstatat64", sysNewfstatat},
 	{"statx", unix.SYS_STATX},
 
-	// the credentials, in their 32-bit forms (the 16-bit ones cannot hold a virtual ID)
+	// the credentials, in their 32-bit forms (the 16-bit ones cannot hold a virtual ID, and C libraries use the 32-bit ones; x/sys's Getresuid and Getresgid on 386 still do, and so are answered ENOSYS here, which a Go program built for 386 sees as IDs of 0)
 	{"getuid32", unix.SYS_GETUID},
 	{"geteuid32", unix.SYS_GETEUID},
 	{"getgid32", unix.SYS_GETGID},
@@ -246,7 +246,7 @@ var narrowRows = []narrowRow{
 	{"sched_getaffinity", unix.SYS_SCHED_GETAFFINITY},
 	{"sched_setaffinity", unix.SYS_SCHED_SETAFFINITY},
 	{"prlimit64", unix.SYS_PRLIMIT64},
-	{"ugetrlimit", unix.SYS_GETRLIMIT},
+	{"ugetrlimit", sysGetrlimit},
 	{"setrlimit", unix.SYS_SETRLIMIT},
 
 	// what the supervisor runs in a task itself when a new image starts (injection): a row gives the call its number and no more, so a guest that makes one of them is still refused until a handler is made to read it
@@ -304,6 +304,19 @@ var narrowRows = []narrowRow{
 	{"sched_get_priority_max", unix.SYS_SCHED_GET_PRIORITY_MAX},
 	{"sched_get_priority_min", unix.SYS_SCHED_GET_PRIORITY_MIN},
 	{"settimeofday", unix.SYS_SETTIMEOFDAY},
+	{"ptrace", unix.SYS_PTRACE},
+	{"process_vm_readv", unix.SYS_PROCESS_VM_READV},
+	{"process_vm_writev", unix.SYS_PROCESS_VM_WRITEV},
+	{"kcmp", unix.SYS_KCMP},
+	{"move_pages", unix.SYS_MOVE_PAGES},
+	{"migrate_pages", unix.SYS_MIGRATE_PAGES},
+	{"rt_sigqueueinfo", unix.SYS_RT_SIGQUEUEINFO},
+	{"rt_tgsigqueueinfo", unix.SYS_RT_TGSIGQUEUEINFO},
+	{"sched_setattr", unix.SYS_SCHED_SETATTR},
+	{"sched_getattr", unix.SYS_SCHED_GETATTR},
+	{"sched_rr_get_interval", unix.SYS_SCHED_RR_GET_INTERVAL},
+	{"sched_rr_get_interval_time64", unix.SYS_SCHED_RR_GET_INTERVAL},
+	{"clone3", unix.SYS_CLONE3},
 	{"poll", sysPoll},
 	{"ppoll", unix.SYS_PPOLL},
 	{"ppoll_time64", unix.SYS_PPOLL},
@@ -346,7 +359,7 @@ var narrowRows = []narrowRow{
 
 	// the allow list's: memory, thread plumbing, sleeping, signal returns, and exit
 	{"brk", unix.SYS_BRK},
-	{"mmap2", unix.SYS_MMAP},
+	{"mmap2", sysMmap},
 	{"mprotect", unix.SYS_MPROTECT},
 	{"munmap", unix.SYS_MUNMAP},
 	{"mremap", unix.SYS_MREMAP},

@@ -19,8 +19,8 @@ import (
 	"github.com/values-conflict/simulacra/pkg/vfs"
 )
 
-// atFDCWD is AT_FDCWD (-100) as an unsigned register value (0xffffffffffffff9c on amd64).
-const atFDCWD = uintptr(0xFFFFFFFFFFFFFF9C)
+// atFDCWD is AT_FDCWD (-100) as an unsigned register value (0xffffffffffffff9c on amd64, 0xffffff9c on a 32-bit build).
+const atFDCWD = ^uintptr(99)
 
 // pathMax bounds a guest path read (the kernel's NAME_MAX chain cap); longer paths are ENAMETOOLONG.
 const pathMax = 4096

@@ -1,4 +1,4 @@
-//go:build linux && amd64 && !posix_trap
+//go:build linux && (amd64 || 386) && !posix_trap
 
 package process_test
 
@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 
@@ -123,6 +124,9 @@ func TestI386VDSOIsHidden(t *testing.T) {
 
 // A process changes ABI at execve: a 64-bit program that runs a 32-bit one is read through the i386 table from its first syscall, and the guest is still the same process, PID 1.
 func TestExecFromNativeIntoI386(t *testing.T) {
+	if runtime.GOARCH == "386" {
+		t.Skip("a 386 build has no other ABI to change from")
+	}
 	cc, err := exec.LookPath("cc")
 	if err != nil {
 		t.Skip("no C compiler")

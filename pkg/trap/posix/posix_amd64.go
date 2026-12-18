@@ -2,14 +2,14 @@
 
 package posix
 
-// ucontext64 matches the Linux x86-64 kernel struct ucontext / mcontext_t.  The Mcontext field holds the gregs array; register indices are:
+// ucontext matches the Linux x86-64 kernel struct ucontext / mcontext_t.  The Mcontext field holds the gregs array; register indices are:
 //
 //	REG_R8=0, REG_R9=1, REG_R10=2, REG_RDI=8, REG_RSI=9, REG_RDX=12, REG_RAX=13, REG_RIP=16
 //
 // Byte offsets in Mcontext: index*8 (each register is 8 bytes).
-type ucontext64 struct {
+type ucontext struct {
 	Flags    uint64
-	Link     uintptr  // NOT *ucontext64 -- avoid GC scan of non-heap C pointer
+	Link     uintptr  // NOT *ucontext -- avoid GC scan of non-heap C pointer
 	Stack    [24]byte // stack_t: ss_sp(8)+ss_flags(4)+pad(4)+ss_size(8)
 	Mcontext [256]byte
 }
@@ -27,6 +27,8 @@ const (
 )
 
 // What the rest of the package asks of the layout.
+const regSize = 8 // each register of the Mcontext, in bytes
+
 const (
 	regNr     = regRAX // the syscall number, which the syscall instruction takes in RAX
 	regResult = regRAX

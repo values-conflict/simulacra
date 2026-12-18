@@ -1,4 +1,4 @@
-//go:build linux && amd64
+//go:build linux && (amd64 || 386)
 
 // The syscalls only some architectures have: x86-64 keeps the original, path-taking forms that later architectures dropped for their `*at` versions.  Handlers name them here, never as `unix.SYS_*`, so that a handler written for both compiles on both: on an architecture without one it is a number no syscall has, which no `case` or table lookup ever matches.
 
@@ -14,6 +14,7 @@ const (
 	sysDup2      = unix.SYS_DUP2
 	sysEpollWait = unix.SYS_EPOLL_WAIT
 	sysFork      = unix.SYS_FORK
+	sysGetrlimit = unix.SYS_GETRLIMIT // the old call on i386, which the call that has no limit of 32 bits (ugetrlimit) is not
 	sysFutimesat = unix.SYS_FUTIMESAT
 	sysGetdents  = unix.SYS_GETDENTS
 	sysGetpgrp   = unix.SYS_GETPGRP

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
 	"golang.org/x/sys/unix"
 )
 
@@ -39,6 +40,7 @@ func TestMain(m *testing.M) {
 // simulacra returns a command running this binary as simulacra, away from any terminal the tests have.
 func simulacra(t *testing.T, args ...string) *exec.Cmd {
 	t.Helper()
+	supervisable.Require(t, args[0])
 	cmd := exec.CommandContext(t.Context(), os.Args[0], append([]string{"run", "--unknown-syscall=passthrough"}, args...)...)
 	cmd.Env = append(os.Environ(), asSimulacra+"=1")
 	cmd.Stderr = os.Stderr

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"github.com/values-conflict/simulacra/pkg/supervisor"
 )
@@ -140,6 +141,7 @@ func compileC(t *testing.T, dir, binary, source string, flags ...string) {
 	if out, err := exec.Command(cc, append(flags, "-pthread", "-o", binary, src)...).CombinedOutput(); err != nil {
 		t.Fatalf("cannot compile the C guest: %v\n%s", err, out)
 	}
+	supervisable.Require(t, binary)
 }
 
 // runGuestProgram runs the guest's program at binary under cfg, expecting success.

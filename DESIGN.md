@@ -1405,7 +1405,8 @@ Every guest syscall is read through the ABI it entered the kernel by.  What the 
 1. **The host's native 64-bit ABI:** x86-64 today, and arm64 (Phase 2.5).
 2. **32-bit ABIs on hosts that run them:** i386 on x86-64, arm32 on arm64 (Phase 2.75).  Required.
 3. **32-bit on hosts that cannot run it** (a kernel without 32-bit emulation, a CPU that cannot run AArch32), through an emulator: if that proves achievable (Phase 2.75).
-4. **Foreign architectures** (arm64 programs on an x86-64 host, and the like), through `binfmt_misc` emulators such as qemu-user (§Foreign architecture binaries), in Phase 2.75 with the 32-bit ABIs, since both need the exec path to change; . **Native 32-bit builds** (`GOARCH=386` and `arm`): a supervisor whose own ABI is the 32-bit one, for a 32-bit container on a 64-bit kernel or a 32-bit one (Phase 2.875).  It supervises 32-bit programs only, since a 32-bit tracer cannot trace a 64-bit task (checked on x86-64: its `PTRACE_GETREGS` fails EINVAL), and so it refuses 64-bit images at the exec path.  It also keeps the handlers honest about width, which a 64-bit supervisor serving 32-bit guests does not.
+4. **Foreign architectures** (arm64 programs on an x86-64 host, and the like), through `binfmt_misc` emulators such as qemu-user (§Foreign architecture binaries), in Phase 2.75 with the 32-bit ABIs, since both need the exec path to change.
+5. **Native 32-bit builds** (`GOARCH=386` and `arm`): a supervisor whose own ABI is the 32-bit one, for a 32-bit container on a 64-bit kernel or a 32-bit one (Phase 2.875).  It supervises 32-bit programs only, since a 32-bit tracer cannot trace a 64-bit task (checked on x86-64: its `PTRACE_GETREGS` fails EINVAL), and so it refuses 64-bit images at the exec path.  It also keeps the handlers honest about width, which a 64-bit supervisor serving 32-bit guests does not.  The integration tests that run a program of the machine they are on (its shell, or what its C compiler built) ask first whether the build can supervise it (`pkg/integration/supervisable`) and skip if not, so a 386 build on a 64-bit userland runs what it can; the whole suite needs a 32-bit userland, which is a 32-bit container.
 
 **Why a table belongs to an ABI.**  A number names a different call in each ABI, so one ABI's number read in another's table is the supervisor taking one call for another and letting the kernel act on the host (i386 `mount` is 21; 21 is `access` on x86-64).  arm64 uses the generic table, which has no `open`, `stat`, `fork`, or `dup2`, only their `*at` and `clone` forms; i386 numbers everything differently again and multiplexes some calls (`socketcall`, `ipc`).
 
@@ -7360,9 +7361,9 @@ Handler receives `ucontext_t *` as third argument.  Cast via `unsafe.Pointer`.  
 
 ```go
 // Linux x86-64 -- matches kernel struct ucontext / mcontext_t / sigcontext
-type ucontext64 struct {
+type ucontext struct {
     Flags   uint64
-    Link    uintptr     // NOT *ucontext64 -- Go GC would panic on non-heap C pointer
+    Link    uintptr     // NOT *ucontext -- Go GC would panic on non-heap C pointer
     Stack   [24]byte    // stack_t: ss_sp(8)+ss_flags(4)+pad(4)+ss_size(8)
     Mcontext [256]byte  // sigcontext at offset 40; only needs 8-byte alignment
     // REG_RAX index within Mcontext: 13*8 = 104 bytes from Mcontext start

@@ -151,7 +151,7 @@ func init() {
 		ctx.Thread.PendingRax = negErrno(syscall.ENOSYS)
 	}, unix.SYS_CLONE3)
 
-	serve(allABIs, (*supervisor).handleGetrlimit, unix.SYS_GETRLIMIT)
+	serve(allABIs, (*supervisor).handleGetrlimit, sysGetrlimit)
 	serve(allABIs, (*supervisor).handleSetrlimit, unix.SYS_SETRLIMIT)
 	serve(allABIs, (*supervisor).handlePrlimit64, unix.SYS_PRLIMIT64)
 
@@ -164,7 +164,7 @@ func init() {
 		unix.SYS_SETRESUID, unix.SYS_SETRESGID, unix.SYS_SETFSUID, unix.SYS_SETFSGID)
 	serve(allABIs, (*supervisor).handleSetgroups, unix.SYS_SETGROUPS)
 
-	serve(allABIs, (*supervisor).handleNewfstatat, unix.SYS_NEWFSTATAT)
+	serve(allABIs, (*supervisor).handleNewfstatat, sysNewfstatat)
 	serve(allABIs, (*supervisor).handleStatx, unix.SYS_STATX)
 	serve(allABIs, (*supervisor).handleStatLegacy, sysStat, sysLstat)
 	serve(allABIs, (*supervisor).handleFstat, unix.SYS_FSTAT)
@@ -200,7 +200,7 @@ func init() {
 	}, unix.SYS_INOTIFY_ADD_WATCH)
 
 	serve(allABIs, (*supervisor).handleIoctl, unix.SYS_IOCTL) // whatever the command's encoding, a file of the tree answers none it does not list, and a filesystem's are refused by type
-	serve(allABIs, (*supervisor).handleMmap, unix.SYS_MMAP)   // only the protection, flags, and descriptor matter to it, in the same places
+	serve(allABIs, (*supervisor).handleMmap, sysMmap)         // only the protection, flags, and descriptor matter to it, in the same places
 	serve(allABIs, (*supervisor).handleAccess, sysAccess, unix.SYS_FACCESSAT, unix.SYS_FACCESSAT2)
 	serve(allABIs, (*supervisor).handleChdir, unix.SYS_CHDIR, unix.SYS_FCHDIR)
 	serve(allABIs, (*supervisor).handleGetcwd, unix.SYS_GETCWD)

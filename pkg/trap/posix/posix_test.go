@@ -7,13 +7,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"unsafe"
 )
 
-// regOffset is where register reg sits in a ucontext64, as this package computes it.
-func regOffset(uc *ucontext64, reg int) uintptr { return unsafe.Offsetof(uc.Mcontext) + uintptr(reg)*8 }
+// regOffset is where register reg sits in a ucontext, as this package computes it.
+func regOffset(uc *ucontext, reg int) uintptr {
+	return unsafe.Offsetof(uc.Mcontext) + uintptr(reg)*regSize
+}
 
 // The register indices and the struct's layout are what the kernel puts on a signal handler's stack, so the C library's own ucontext_t is the reference: every register the package reads or writes must be where the C library says it is, as must the mcontext it all sits in.  layoutProgram and layoutRegs, which say how to ask, are the architecture's.
 func TestUcontextLayoutMatchesTheCLibrary(t *testing.T) {
@@ -27,7 +30,10 @@ func TestUcontextLayoutMatchesTheCLibrary(t *testing.T) {
 		t.Fatal(err)
 	}
 	binary := filepath.Join(dir, "layout")
-	if out, err := exec.Command(cc, "-o", binary, source).CombinedOutput(); err != nil {
+	if out, err := exec.Command(cc, append(slices.Clone(layoutFlags), "-o", binary, source)...).CombinedOutput(); err != nil {
+		if len(layoutFlags) > 0 {
+			t.Skipf("this machine's C compiler cannot build a program of this architecture (it needs %v, and the headers of its C library): %v\n%s", layoutFlags, err, out)
+		}
 		t.Fatalf("cannot compile the layout program: %v\n%s", err, out)
 	}
 	out, err := exec.Command(binary).Output()
@@ -44,7 +50,10 @@ func TestUcontextLayoutMatchesTheCLibrary(t *testing.T) {
 		c[name] = value
 	}
 
-	var uc ucontext64
+	if got, want := unsafe.Sizeof(uintptr(0)), c["pointer"]; got != want {
+		t.Skipf("the C compiler here builds programs with %d-byte pointers, and this is a %d-byte build, so it cannot say what the C library's ucontext_t is", want, got)
+	}
+	var uc ucontext
 	if got := unsafe.Offsetof(uc.Mcontext); got != c["mcontext"] {
 		t.Errorf("uc_mcontext is at %d here, %d in the C library", got, c["mcontext"])
 	}
@@ -60,7 +69,7 @@ func TestUcontextLayoutMatchesTheCLibrary(t *testing.T) {
 
 // The six arguments come from the registers regArgs names, in that order, and the number from regNr.
 func TestSyscallRegisters(t *testing.T) {
-	var uc ucontext64
+	var uc ucontext
 	for i, reg := range regArgs {
 		mcontextSetReg(&uc, reg, uint64(100+i))
 	}
@@ -76,7 +85,7 @@ func TestSyscallRegisters(t *testing.T) {
 
 // Finishing a syscall puts the result in its register and steps over the instruction that stood in for the syscall instruction.
 func TestSetSyscallReturnSkipsTheTrappingInstruction(t *testing.T) {
-	var uc ucontext64
+	var uc ucontext
 	mcontextSetReg(&uc, regPC, 0x400000)
 	mcontextSetReg(&uc, regNr, 39)
 

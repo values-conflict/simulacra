@@ -35,7 +35,7 @@ Practical rules learned while splitting:
 
 ### ~~Phase 1: Basic ptrace interception~~
 
-`pkg/ptrace`: three-goroutine `PTRACE_SYSCALL` supervisor (T_ptrace/waitCollect/B_pid); startup invariants (umask, `RLIMIT_NOFILE`); virtual PID table + VirtualFD table (inherited 0/1/2); `prctl(pdeathsig)`, signal routing, `clone` namespace rejection; cobra CLI; `posix_trap` ucontext64 skeleton.
+`pkg/ptrace`: three-goroutine `PTRACE_SYSCALL` supervisor (T_ptrace/waitCollect/B_pid); startup invariants (umask, `RLIMIT_NOFILE`); virtual PID table + VirtualFD table (inherited 0/1/2); `prctl(pdeathsig)`, signal routing, `clone` namespace rejection; cobra CLI; `posix_trap` ucontext skeleton.
 
 **Deviation from spec:** `PTRACE_SYSEMU` for bootstrap then `PTRACE_SYSCALL` for passthrough fails on Linux 6.6 (`PTRACE_SYSCALL` from a `PTRACE_SYSEMU` stop does not execute the syscall; see `kernel/entry/common.c`).  Phase 1 uses `PTRACE_SYSCALL` throughout; intercepted syscalls redirect `ORIG_RAX` to `SYS_GETPID` at entry and rewrite `RAX` at exit.  Phase 5 switches to seccomp-unotify.
 
@@ -47,7 +47,7 @@ Practical rules learned while splitting:
 
 **Known gaps, found by review:**
 - A host PID is in guest memory for the instant between the kernel's write and the supervisor's rewrite (the `siginfo_t` of `waitid`, the credentials `recvmsg` returns, the `fcntl` lock and owner structures), visible to a sibling thread or a process sharing that memory.  The kernel can write only where the guest can, so a buffer the guest cannot see does not exist; `/proc` shows the same IDs (`/proc/self/status`) until Phase 6, so closing the window protects nothing before then.
-- `posix_trap` is a skeleton: the `ucontext64` layout and register helpers (unit-tested against the C library's own), a `SIGILL` handler that does nothing, and a `runSim` that returns "not yet implemented"; `pkg/loader` is empty and no `PtraceEngine` exists, so its CI job only proves it compiles.
+- `posix_trap` is a skeleton: the `ucontext` layout and register helpers (unit-tested against the C library's own), a `SIGILL` handler that does nothing, and a `runSim` that returns "not yet implemented"; `pkg/loader` is empty and no `PtraceEngine` exists, so its CI job only proves it compiles.
 - The VirtualFD table holds the inherited descriptors 0, 1, and 2 and follows `clone` flags; nothing adds to it or reads it until Phase 2 tracks descriptors, so no guest-observable behaviour proves it.
 - The watchdog sees only thread-group leaders, because other threads are not in the process table: a stalled thread's goroutine goes unnoticed.
 - No test makes the tracer panic, so recovery to exit status 1 is untested; the watchdog's exit status 2 is covered by unit tests with injected timestamps only.
@@ -181,7 +181,7 @@ Implementation -- see DESIGN.md §Architectures and ABIs:
 
 ### Phase 2.875: Native 32-bit builds
 
-**Status:** not started.
+**Status:** in progress: `GOARCH=386` and `GOARCH=arm` build, vet, and pass their unit tests (`pkg/ptrace` included) as the 32-bit programs they are, on this x86-64 machine and on the emulated arm64 one.  The static Go guest of Phase 2.75 passes under the 386 build, and a static busybox of each architecture runs a wide set of applets under its own build (386 here, arm on the emulated machine) with nothing refused: the shell falls back to reading the host's 64-bit `printenv` as a script, which is the ENOEXEC the build owes it.  A 32-bit build serves its own architecture's programs through the same rows as a 64-bit build serves them by (its native ABI is the table that is `abiNarrow` there), reads its registers by the build's own set (`regs_386.go`, `regs_arm.go`), and refuses a 64-bit image at the exec path (ENOEXEC); the allow list of `pkg/seccomp` and the `posix_trap` layouts have both (i386's checked against the kernel's header, arm's against the Go runtime's own definition, since no 32-bit ARM C toolchain is at hand; their layout test compares with the C library's `ucontext_t` wherever a compiler for the word size exists, and skips where not).  What is left is the CI decision below, and a pass over the supervisor for the width of what it computes with, which so far is what the compiler and the tests have found (a guest address in a `uint64` where a `uintptr` was meant, `AT_FDCWD`, the `si_pid` offset in test guests, the old `getrlimit`, the 16-bit calls that x/sys's `Getresuid` makes).  The integration tests run a program only if the build can supervise it, and skip by that capability otherwise (`pkg/integration/supervisable`): on a machine whose userland is 64-bit, as this one's is, a 386 build runs about two thirds of them and skips the rest, so the whole suite, as the 64-bit builds run it, needs a 32-bit userland, which is a container (`--platform linux/386`) in CI.
 
 Numbered 2.875 for the same reason as 2.5 and 2.75.
 

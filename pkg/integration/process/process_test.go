@@ -18,13 +18,17 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"github.com/values-conflict/simulacra/pkg/supervisor"
 	"golang.org/x/sys/unix"
 )
 
-// rlimitBuf mirrors the 16-byte on-the-wire struct rlimit {Cur, Max uint64} used by getrlimit/setrlimit/prlimit64 -- avoids depending on golang.org/x/sys/unix.Rlimit's field layout from guest-side test code.
+// rlimitBuf mirrors the 16-byte on-the-wire struct rlimit {Cur, Max uint64} that prlimit64 takes on every architecture -- avoids depending on golang.org/x/sys/unix.Rlimit's field layout from guest-side test code.
 type rlimitBuf struct{ Cur, Max uint64 }
+
+// rlimitWords is the struct rlimit that getrlimit and setrlimit take: two unsigned longs, which are 8 bytes each on a 64-bit machine and 4 bytes each on a 32-bit one.
+type rlimitWords struct{ Cur, Max uintptr }
 
 const rlimitNofile = 7 // matches unix.RLIMIT_NOFILE on linux/amd64
 
@@ -403,8 +407,8 @@ var fnTkillBadTidESRCH = supervisor.RegisterFunc("proc/tkill_bad_tid_esrch", fun
 
 // fnGetrlimitInvalidResourceEINVAL verifies getrlimit rejects an out-of-range resource number.
 var fnGetrlimitInvalidResourceEINVAL = supervisor.RegisterFunc("proc/getrlimit_invalid_resource_einval", func() error {
-	var rl rlimitBuf
-	_, _, errno := syscall.RawSyscall(syscall.SYS_GETRLIMIT, 999, uintptr(unsafe.Pointer(&rl)), 0)
+	var rl rlimitWords
+	_, _, errno := syscall.RawSyscall(sysGetrlimitWords, 999, uintptr(unsafe.Pointer(&rl)), 0)
 	if errno != syscall.EINVAL {
 		return fmt.Errorf("expected EINVAL, got %v", errno)
 	}
@@ -414,18 +418,18 @@ var fnGetrlimitInvalidResourceEINVAL = supervisor.RegisterFunc("proc/getrlimit_i
 // fnRlimitRoundTrip verifies setrlimit(RLIMIT_NOFILE) followed by getrlimit(RLIMIT_NOFILE) observes the value just set.
 // Raises the soft limit to the existing hard limit -- always permitted, no elevated privilege required -- so this is safe to run unconditionally.
 var fnRlimitRoundTrip = supervisor.RegisterFunc("proc/rlimit_round_trip", func() error {
-	var before rlimitBuf
-	if _, _, errno := syscall.RawSyscall(syscall.SYS_GETRLIMIT, rlimitNofile, uintptr(unsafe.Pointer(&before)), 0); errno != 0 {
+	var before rlimitWords
+	if _, _, errno := syscall.RawSyscall(sysGetrlimitWords, rlimitNofile, uintptr(unsafe.Pointer(&before)), 0); errno != 0 {
 		return fmt.Errorf("getrlimit (before): %v", errno)
 	}
 
-	want := rlimitBuf{Cur: before.Max, Max: before.Max}
-	if _, _, errno := syscall.RawSyscall(syscall.SYS_SETRLIMIT, rlimitNofile, uintptr(unsafe.Pointer(&want)), 0); errno != 0 {
+	want := rlimitWords{Cur: before.Max, Max: before.Max}
+	if _, _, errno := syscall.RawSyscall(sysSetrlimitWords, rlimitNofile, uintptr(unsafe.Pointer(&want)), 0); errno != 0 {
 		return fmt.Errorf("setrlimit: %v", errno)
 	}
 
-	var after rlimitBuf
-	if _, _, errno := syscall.RawSyscall(syscall.SYS_GETRLIMIT, rlimitNofile, uintptr(unsafe.Pointer(&after)), 0); errno != 0 {
+	var after rlimitWords
+	if _, _, errno := syscall.RawSyscall(sysGetrlimitWords, rlimitNofile, uintptr(unsafe.Pointer(&after)), 0); errno != 0 {
 		return fmt.Errorf("getrlimit (after): %v", errno)
 	}
 	if after.Cur != want.Cur {
@@ -745,6 +749,7 @@ func TestDumpableRoundTrip(t *testing.T) {
 func TestRunEchoHello(t *testing.T) {
 	rt := newRT()
 	defer rt.Close()
+	supervisable.Require(t, "echo")
 	result, err := rt.Run(context.Background(), "echo", "hello")
 	if err != nil {
 		t.Fatal(err)

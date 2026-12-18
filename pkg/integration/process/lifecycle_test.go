@@ -15,6 +15,7 @@ import (
 	"unsafe"
 
 	"github.com/values-conflict/simulacra/pkg/envs"
+	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"github.com/values-conflict/simulacra/pkg/supervisor"
 	"golang.org/x/sys/unix"
@@ -187,7 +188,7 @@ var fnCollectedSignalSender = supervisor.RegisterFunc("proc/collected_signal_sen
 	if _, _, e := syscall.Syscall6(syscall.SYS_RT_SIGTIMEDWAIT, uintptr(unsafe.Pointer(&set)), uintptr(unsafe.Pointer(&info[0])), 0, 8, 0, 0); e != 0 {
 		return fmt.Errorf("rt_sigtimedwait: %v", e)
 	}
-	if sender := *(*int32)(unsafe.Pointer(&info[16])); sender != 1 {
+	if sender := *(*int32)(unsafe.Pointer(&info[siginfoPID])); sender != 1 {
 		return fmt.Errorf("si_pid = %d, want virtual PID 1", sender)
 	}
 	return nil
@@ -419,6 +420,7 @@ func TestInitialUlimit(t *testing.T) {
 }
 
 func TestUlimitBeyondPrivilegeFailsStartup(t *testing.T) {
+	supervisable.Require(t, "/bin/true")
 	rt := supervisor.New(simulation.Config{Ulimits: []simulation.UlimitEntry{{Resource: simulation.RLIMIT_NOFILE, Soft: 1 << 40, Hard: 1 << 40}}})
 	defer rt.Close()
 	if result, err := rt.Run(context.Background(), "/bin/true"); err == nil {
@@ -447,6 +449,7 @@ func TestInitialProcessStatus(t *testing.T) {
 			rt := newRT()
 			defer rt.Close()
 			start := time.Now()
+			supervisable.Require(t, "/bin/sh")
 			result, err := rt.Run(ctx, "/bin/sh", "-c", tt.script)
 			if err != nil {
 				t.Fatal(err)

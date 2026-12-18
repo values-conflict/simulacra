@@ -2,10 +2,10 @@
 
 package posix
 
-// ucontext64 matches the Linux arm64 kernel struct ucontext, whose uc_mcontext is a struct sigcontext: the fault address, then x0 to x30, sp, pc and pstate, each 8 bytes, then the reserved space for extension records.
-type ucontext64 struct {
+// ucontext matches the Linux arm64 kernel struct ucontext, whose uc_mcontext is a struct sigcontext: the fault address, then x0 to x30, sp, pc and pstate, each 8 bytes, then the reserved space for extension records.
+type ucontext struct {
 	Flags    uint64
-	Link     uintptr  // NOT *ucontext64 -- avoid GC scan of non-heap C pointer
+	Link     uintptr  // NOT *ucontext -- avoid GC scan of non-heap C pointer
 	Stack    [24]byte // stack_t: ss_sp(8)+ss_flags(4)+pad(4)+ss_size(8)
 	Sigmask  [128]byte
 	_        [8]byte // uc_mcontext is aligned to 16 bytes
@@ -25,6 +25,8 @@ const (
 )
 
 // What the rest of the package asks of the layout.
+const regSize = 8 // each register of the Mcontext, in bytes
+
 const (
 	regNr     = regX8 // the syscall number, which the svc instruction takes in x8
 	regResult = regX0

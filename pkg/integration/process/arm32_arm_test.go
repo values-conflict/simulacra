@@ -1,4 +1,4 @@
-//go:build linux && arm64 && !posix_trap
+//go:build linux && (arm64 || arm) && !posix_trap
 
 package process_test
 
@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 
@@ -154,6 +155,9 @@ func TestArm32VDSOIsHidden(t *testing.T) {
 
 // A process changes ABI at execve: a 64-bit program that runs a 32-bit one is read through the arm32 table from its first syscall, and the guest is still the same process, PID 1.
 func TestExecFromNativeIntoArm32(t *testing.T) {
+	if runtime.GOARCH == "arm" {
+		t.Skip("an arm build has no other ABI to change from")
+	}
 	cc, err := exec.LookPath("cc")
 	if err != nil {
 		t.Skip("no C compiler")

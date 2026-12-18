@@ -7,23 +7,30 @@ import (
 	"unsafe"
 )
 
-// mcontextReg reads a register value from the Mcontext area.
-func mcontextReg(uc *ucontext64, reg int) uint64 {
-	off := reg * 8
-	return *(*uint64)(unsafe.Pointer(&uc.Mcontext[off]))
+// mcontextReg reads a register value from the Mcontext area, which holds them regSize bytes each.
+func mcontextReg(uc *ucontext, reg int) uint64 {
+	p := unsafe.Pointer(&uc.Mcontext[reg*regSize])
+	if regSize == 4 {
+		return uint64(*(*uint32)(p))
+	}
+	return *(*uint64)(p)
 }
 
-// mcontextSetReg writes a register value into the Mcontext area.
-func mcontextSetReg(uc *ucontext64, reg int, val uint64) {
-	off := reg * 8
-	*(*uint64)(unsafe.Pointer(&uc.Mcontext[off])) = val
+// mcontextSetReg writes a register value into the Mcontext area (the low 32 bits of it, on a 32-bit architecture).
+func mcontextSetReg(uc *ucontext, reg int, val uint64) {
+	p := unsafe.Pointer(&uc.Mcontext[reg*regSize])
+	if regSize == 4 {
+		*(*uint32)(p) = uint32(val)
+		return
+	}
+	*(*uint64)(p) = val
 }
 
 // syscallNr extracts the syscall number, which the syscall instruction takes in a register of its architecture's choosing.
-func syscallNr(uc *ucontext64) uint64 { return mcontextReg(uc, regNr) }
+func syscallNr(uc *ucontext) uint64 { return mcontextReg(uc, regNr) }
 
 // syscallArgs returns the six syscall arguments from the ucontext registers.
-func syscallArgs(uc *ucontext64) (args [6]uint64) {
+func syscallArgs(uc *ucontext) (args [6]uint64) {
 	for i, reg := range regArgs {
 		args[i] = mcontextReg(uc, reg)
 	}
@@ -31,7 +38,7 @@ func syscallArgs(uc *ucontext64) (args [6]uint64) {
 }
 
 // setSyscallReturn writes the syscall return value to the result register and advances the program counter past the instruction that trapped, so execution continues normally.
-func setSyscallReturn(uc *ucontext64, retval uint64) {
+func setSyscallReturn(uc *ucontext, retval uint64) {
 	mcontextSetReg(uc, regResult, retval)
 	mcontextSetReg(uc, regPC, mcontextReg(uc, regPC)+trapLen)
 }

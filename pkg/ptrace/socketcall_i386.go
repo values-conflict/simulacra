@@ -1,4 +1,4 @@
-//go:build linux && amd64
+//go:build linux && (amd64 || 386)
 
 // socketcall(2), the one call i386 has long used for the whole of the socket API: its first argument names the call, and its second is the address of the arguments, as an array of 32-bit words in the guest's memory.  Every handler reads a socket call's arguments from registers, so the supervisor unpacks the call into the one it carries, and has the kernel run that instead: the direct calls exist on every kernel the supervisor supports (4.3 and later), and the arguments the guest left in its registers are put back at the exit stop, as for any call whose arguments the supervisor rewrites.
 

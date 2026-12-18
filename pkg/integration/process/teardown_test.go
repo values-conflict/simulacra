@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"github.com/values-conflict/simulacra/pkg/supervisor"
 )
@@ -50,6 +51,7 @@ func tracedByThisProcess(t *testing.T) []string {
 
 // Cancelling a simulation ends it: its guests die, and nothing of it is left running or waiting.  This is the smoke test for the whole path, and it can fail on a goroutine that leaks when the tracer goes.  It cannot reach the worse case, a tracer on the process's main thread where Go parks the thread instead of ending it, because an init function in process_test.go pins the main thread, so that no other goroutine runs there; that case is pinned down deterministically in pkg/ptrace (killing what is left and detaching it, and answering requests to a tracer that is gone).
 func TestCancelledSimulationLeavesNothingBehind(t *testing.T) {
+	supervisable.Require(t, "/bin/sleep")
 	before := runtime.NumGoroutine()
 	for i := range 10 {
 		// cancelled at different moments in the guest's startup, which is when the tracer is busiest

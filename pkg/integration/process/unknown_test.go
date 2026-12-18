@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"github.com/values-conflict/simulacra/pkg/supervisor"
 )
@@ -30,6 +31,7 @@ func captureLog(t *testing.T) *bytes.Buffer {
 
 // a virtual PID means little once its process has exited, so each line names the program as well
 func TestUnknownSyscallsNameTheProgram(t *testing.T) {
+	supervisable.Require(t, "/bin/sh")
 	logged := captureLog(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -69,6 +71,7 @@ func TestUnknownSyscallPolicy(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			supervisable.Require(t, "/bin/true")
 			logged := captureLog(t)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()

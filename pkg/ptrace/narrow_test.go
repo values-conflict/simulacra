@@ -50,6 +50,9 @@ func TestNarrowNumbers(t *testing.T) {
 		t.Errorf("number 1000 is call %d, want none", call)
 	}
 
+	if ^uintptr(0)>>32 == 0 {
+		return // a 32-bit build has no other ABI, and serves every call by its rows
+	}
 	n := ptraceRegs{}
 	n.setSyscall(unix.SYS_MOUNT)
 	if call, ok := n.call(); !ok || call != unix.SYS_MOUNT {

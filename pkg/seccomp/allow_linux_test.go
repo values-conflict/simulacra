@@ -18,8 +18,8 @@ func TestAllowed(t *testing.T) {
 	}{
 		{"unconditional entry", unix.SYS_BRK, [6]uintptr{}, true},
 		{"unlisted syscall", unix.SYS_OPENAT, [6]uintptr{}, false},
-		{"anonymous mmap", unix.SYS_MMAP, [6]uintptr{3: unix.MAP_PRIVATE | unix.MAP_ANONYMOUS}, true},
-		{"file-backed mmap", unix.SYS_MMAP, [6]uintptr{3: unix.MAP_PRIVATE}, false},
+		{"anonymous mmap", MmapNR, [6]uintptr{3: unix.MAP_PRIVATE | unix.MAP_ANONYMOUS}, true},
+		{"file-backed mmap", MmapNR, [6]uintptr{3: unix.MAP_PRIVATE}, false},
 		{"private futex wait", unix.SYS_FUTEX, [6]uintptr{1: futexPrivate}, true}, // FUTEX_WAIT is command 0
 		{"priority-inheritance futex lock", unix.SYS_FUTEX, [6]uintptr{1: futexPrivate | futexLockPI}, false},
 		{"priority-inheritance futex lock 2", unix.SYS_FUTEX, [6]uintptr{1: futexLockPI2}, false},

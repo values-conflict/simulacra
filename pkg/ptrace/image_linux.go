@@ -78,8 +78,9 @@ func parseELF(r io.ReaderAt, head []byte) (image, syscall.Errno) {
 		phdrSize, table, offset = phdr64Size, int(le.Uint16(head[56:])), int64(le.Uint64(head[32:]))
 	case isNarrowMachine(machine) && le.Uint16(head[42:]) == phdr32Size:
 		phdrSize, table, offset = phdr32Size, int(le.Uint16(head[44:])), int64(le.Uint32(head[28:]))
-	case isRefusedNarrowMachine(machine) && le.Uint16(head[42:]) == phdr32Size:
-		return image{}, syscall.ENOEXEC // an ABI with no table: its syscalls would all be refused
+	case isRefusedNarrowMachine(machine) && le.Uint16(head[42:]) == phdr32Size,
+		isRefusedWideMachine(machine) && le.Uint16(head[54:]) == phdr64Size:
+		return image{}, syscall.ENOEXEC // an ABI with no table, or one that this build cannot trace: its syscalls would all be refused, or none seen
 	default:
 		return image{}, 0
 	}

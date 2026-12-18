@@ -59,6 +59,14 @@ jobs:
       - name: staticcheck
         run: go -C .go-tools tool staticcheck ../...
 
+      - name: go vet, for every architecture the supervisor is built for
+        # a file that only one of them builds, or a constant that does not fit a 32-bit word, is a break the legs of the other architectures cannot see: they test their own
+        run: |
+          for arch in amd64 arm64 386 arm; do
+            GOARCH="$arch" go vet ./...
+            GOARCH="$arch" go vet -tags posix_trap ./...
+          done
+
       # make sure fmt, tidy, generate, etc didn't leave any uncommitted changes behind
       - run: 'git diff --exit-code' # local: git diff (`--exit-code` is CI-only; locally you just want to see the diff)
 
@@ -127,6 +135,11 @@ jobs:
         # TODO: revisit whether all six matrix entries are necessary once tests grow;
         # this exercises load-bearing platform code that can vary by Go version.
         run: go test -tags posix_trap -coverpkg=./... -race -count=1 ./... -args -test.gocoverdir="$GOCOVERDIR"
+
+      - name: go test (386)
+        # the 32-bit build, run natively on an x86-64 machine (no emulator): what it can supervise of the runner's 64-bit userland it does, and the tests skip the programs it cannot (it refuses a 64-bit image, as it must).  The same tests run whole in a 32-bit container, once there is a leg for that.  No -race: the race detector is 64-bit only, and the docker legs test what the runner's own leg tests.
+        if: ${{ matrix.arch == 'amd64' && !startsWith(matrix.go, 'docker-') }}
+        run: GOARCH=386 CGO_ENABLED=0 go test -count=1 ./...
 
       # All smoke steps below are intentionally minimal: they test the simplest observable correctness properties so they run fast and have no external dependencies.
       # As more features land, add trivial new assertions to whichever step is the right home -- keep them one-liners that are obviously correct and obviously catch a real regression.

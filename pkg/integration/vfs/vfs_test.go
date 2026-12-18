@@ -19,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -204,8 +205,11 @@ var fnVFSNonRoot = supervisor.RegisterFunc("vfs/nonroot", func() error {
 	}
 
 	// the virtual identity itself
-	uid, euid, suid := unix.Getresuid()
-	out("resuid", fmt.Sprintf("%d/%d/%d", uid, euid, suid))
+	var ids [3]uint32
+	if _, _, errno := syscall.RawSyscall(sysGetresuid, uintptr(unsafe.Pointer(&ids[0])), uintptr(unsafe.Pointer(&ids[1])), uintptr(unsafe.Pointer(&ids[2]))); errno != 0 {
+		out("resuid-err", errno)
+	}
+	out("resuid", fmt.Sprintf("%d/%d/%d", ids[0], ids[1], ids[2]))
 	groups, _ := unix.Getgroups()
 	out("groups", fmt.Sprintf("%v", groups))
 

@@ -19,10 +19,9 @@ var abiRows = []abiRow{
 // foreignMachine is a machine that is not this build's, whose programs binfmt_misc gives to an emulator.
 const foreignMachine = elf.EM_AARCH64
 
-// narrowImageRows are the 32-bit programs: those of the ABIs this build supervises have a loader to read, and the others are refused.
-var narrowImageRows = []imageRow{
-	{"i386 loader", elfWithLoader(elf.EM_386, phdr32Size, "/lib/ld-linux.so.2\x00"), image{native: true, interp: "/lib/ld-linux.so.2"}, 0},
-	{"i386 under its other machine", elfWithLoader(elf.EM_486, phdr32Size, "/lib/ld.so\x00"), image{native: true, interp: "/lib/ld.so"}, 0},
-	{"unterminated i386 loader name", elfWithLoader(elf.EM_386, phdr32Size, "/lib/ld.so"), image{}, syscall.ENOEXEC},
-	{"x32", elfWithLoader(elf.EM_X86_64, phdr32Size, ""), image{}, syscall.ENOEXEC},
+// nativeImageRows are the programs of this build's own ABI.
+var nativeImageRows = []imageRow{
+	{"loader", elfWithLoader(nativeMachine, phdr64Size, "/lib/ld.so\x00"), image{native: true, interp: "/lib/ld.so"}, 0},
+	{"loader name ends at its first NUL", elfWithLoader(nativeMachine, phdr64Size, "/a\x00/b\x00"), image{native: true, interp: "/a"}, 0},
+	{"unterminated loader name", elfWithLoader(nativeMachine, phdr64Size, "/lib/ld.so"), image{}, syscall.ENOEXEC},
 }

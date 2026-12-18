@@ -10,6 +10,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
 	"github.com/values-conflict/simulacra/pkg/supervisor"
 	"golang.org/x/sys/unix"
 )
@@ -118,7 +119,7 @@ var fnWaitidVirtualPID = supervisor.RegisterFunc("proc/waitid_virtual_pid", func
 		if errno != 0 {
 			return fmt.Errorf("waitid %s: %v", s.name, errno)
 		}
-		if got := int(int32(binary.LittleEndian.Uint32(info[16:20]))); got != child {
+		if got := int(int32(binary.LittleEndian.Uint32(info[siginfoPID : siginfoPID+4]))); got != child {
 			return fmt.Errorf("waitid %s: si_pid = %d, want %d", s.name, got, child)
 		}
 	}
@@ -131,17 +132,17 @@ var fnWaitidVirtualPID = supervisor.RegisterFunc("proc/waitid_virtual_pid", func
 
 // fnForkIsolatesRlimits verifies that a child's setrlimit does not change its parent's limits.
 var fnForkIsolatesRlimits = supervisor.RegisterFunc("proc/fork_isolates_rlimits", func() error {
-	var before, after, lowered rlimitBuf
-	if _, _, e := syscall.RawSyscall(syscall.SYS_GETRLIMIT, rlimitNofile, uintptr(unsafe.Pointer(&before)), 0); e != 0 {
+	var before, after, lowered rlimitWords
+	if _, _, e := syscall.RawSyscall(sysGetrlimitWords, rlimitNofile, uintptr(unsafe.Pointer(&before)), 0); e != 0 {
 		return fmt.Errorf("getrlimit: %v", e)
 	}
-	lowered = rlimitBuf{Cur: 64, Max: before.Max}
+	lowered = rlimitWords{Cur: 64, Max: before.Max}
 	pid, _, errno := rawFork()
 	if errno != 0 {
 		return fmt.Errorf("fork: %v", errno)
 	}
 	if pid == 0 {
-		_, _, e := syscall.RawSyscall(syscall.SYS_SETRLIMIT, rlimitNofile, uintptr(unsafe.Pointer(&lowered)), 0)
+		_, _, e := syscall.RawSyscall(sysSetrlimitWords, rlimitNofile, uintptr(unsafe.Pointer(&lowered)), 0)
 		syscall.RawSyscall(syscall.SYS_EXIT_GROUP, uintptr(e), 0, 0)
 	}
 	var ws syscall.WaitStatus
@@ -151,7 +152,7 @@ var fnForkIsolatesRlimits = supervisor.RegisterFunc("proc/fork_isolates_rlimits"
 	if ws.ExitStatus() != 0 {
 		return fmt.Errorf("child setrlimit failed with errno %d", ws.ExitStatus())
 	}
-	if _, _, e := syscall.RawSyscall(syscall.SYS_GETRLIMIT, rlimitNofile, uintptr(unsafe.Pointer(&after)), 0); e != 0 {
+	if _, _, e := syscall.RawSyscall(sysGetrlimitWords, rlimitNofile, uintptr(unsafe.Pointer(&after)), 0); e != 0 {
 		return fmt.Errorf("getrlimit: %v", e)
 	}
 	if after != before {
@@ -191,6 +192,7 @@ func TestShellExitStatus(t *testing.T) {
 		t.Run(s.name, func(t *testing.T) {
 			rt := newRT()
 			defer rt.Close()
+			supervisable.Require(t, "/bin/sh")
 			result, err := rt.Run(context.Background(), "/bin/sh", "-c", s.script)
 			if err != nil {
 				t.Fatal(err)

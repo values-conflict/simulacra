@@ -7,12 +7,15 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
 )
 
 // simulations sharing a host process must each see only their own tasks' events
 func TestConcurrentSimulations(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	supervisable.Require(t, "/bin/sh")
 	var wg sync.WaitGroup
 	for i := range 8 {
 		wg.Add(1)

@@ -159,7 +159,7 @@ func (s *supervisor) scratchCalls(hostPID int, proc *simulation.Process) []injec
 			if arena == nil {
 				return 0, [6]uint64{}, false
 			}
-			return unix.SYS_MMAP, [6]uint64{0, scratchSize, unix.PROT_READ, unix.MAP_SHARED, uint64(fd), 0}, true
+			return sysMmap, [6]uint64{0, scratchSize, unix.PROT_READ, unix.MAP_SHARED, uint64(fd), 0}, true
 		},
 		finish: func(result int64) {
 			if result < 0 && result > -4096 {
@@ -271,7 +271,7 @@ func (s *supervisor) guardScratch(ctx *simulation.SyscallCtx, regs *ptraceRegs) 
 	a, args := v.(*scratchArena), ctx.Args
 	var hit bool
 	switch ctx.Nr {
-	case unix.SYS_MMAP:
+	case sysMmap:
 		hit = args[3]&unix.MAP_FIXED != 0 && a.overlaps(args[0], args[1])
 	case unix.SYS_MUNMAP, unix.SYS_REMAP_FILE_PAGES:
 		hit = a.overlaps(args[0], args[1])

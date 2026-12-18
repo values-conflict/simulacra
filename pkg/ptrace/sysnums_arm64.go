@@ -4,6 +4,11 @@
 
 package ptrace
 
+import "golang.org/x/sys/unix"
+
+// sysGetrlimit is the call that reads a resource limit.
+const sysGetrlimit = unix.SYS_GETRLIMIT
+
 // absent is where the numbers that name a call this architecture lacks begin, far above any real syscall number and clear of the x32 bit.
 const absent = 0x7fff0000
 

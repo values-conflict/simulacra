@@ -53,13 +53,11 @@ func TestParseImage(t *testing.T) {
 		{"long argument is cut off", []byte("#!/bin/sh " + strings.Repeat("a", 300)), image{script: true, interp: "/bin/sh", arg: strings.Repeat("a", 245)}, 0},
 		{"interpreter name may be cut off", []byte("#!/" + strings.Repeat("a", 300)), image{}, syscall.ENOEXEC},
 		{"no interpreter", []byte("#!  \n/bin/sh\n"), image{}, syscall.ENOEXEC},
-		{"loader", elfWithLoader(nativeMachine, phdr64Size, "/lib/ld.so\x00"), image{native: true, interp: "/lib/ld.so"}, 0},
-		{"loader name ends at its first NUL", elfWithLoader(nativeMachine, phdr64Size, "/a\x00/b\x00"), image{native: true, interp: "/a"}, 0},
-		{"unterminated loader name", elfWithLoader(nativeMachine, phdr64Size, "/lib/ld.so"), image{}, syscall.ENOEXEC},
 		{"another architecture is binfmt_misc's", elfWithLoader(foreignMachine, phdr64Size, "/lib/ld.so\x00"), image{}, 0},
 		{"neither", []byte("text"), image{}, 0},
 		{"empty", nil, image{}, 0},
 	}
+	tests = append(tests, nativeImageRows...)
 	tests = append(tests, narrowImageRows...)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

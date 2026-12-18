@@ -24,7 +24,7 @@ var allow = map[uintptr]func(args [6]uintptr) bool{
 	unix.SYS_MLOCK:         nil,
 	unix.SYS_MLOCK2:        nil,
 	unix.SYS_MLOCKALL:      nil,
-	unix.SYS_MMAP:          isAnonymousMmap, // file-backed mappings are in the interception set
+	MmapNR:                 isAnonymousMmap, // file-backed mappings are in the interception set
 	unix.SYS_MPROTECT:      nil,
 	unix.SYS_MREMAP:        nil,
 	unix.SYS_MSYNC:         nil,

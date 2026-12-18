@@ -2,6 +2,9 @@
 
 package posix
 
+// layoutFlags are what the C compiler needs to build a program of this architecture: nothing, where the machine's own compiler is one for it.
+var layoutFlags []string
+
 const layoutProgram = `
 #define _GNU_SOURCE
 #include <stddef.h>
@@ -9,6 +12,7 @@ const layoutProgram = `
 #include <ucontext.h>
 #define SHOW(name, n) printf(name " %zu\n", offsetof(ucontext_t, uc_mcontext.regs[n]))
 int main(void) {
+	printf("pointer %zu\n", sizeof(void *));
 	printf("mcontext %zu\n", offsetof(ucontext_t, uc_mcontext));
 	printf("size %zu\n", sizeof(((ucontext_t *)0)->uc_mcontext));
 	SHOW("x0", 0); SHOW("x1", 1); SHOW("x2", 2); SHOW("x3", 3); SHOW("x4", 4); SHOW("x5", 5); SHOW("x8", 8);
