@@ -115,12 +115,16 @@ func (s *supervisor) finishPID(hostPID int, ns *simulation.PIDNamespace, pending
 	}
 }
 
-// offsets within struct sigevent (amd64), and the notification flag that names a thread
-const (
-	sigeventNotify   = 12
-	sigeventThreadID = 16
-	sigevThreadID    = 4 // SIGEV_THREAD_ID
-)
+// sigevThreadID is the notification flag that names a thread (SIGEV_THREAD_ID)
+const sigevThreadID = 4
+
+// sigeventOffsets returns where struct sigevent of the ABI holds the notification method and the thread ID that SIGEV_THREAD_ID names: after the value (a pointer wide) and the signal number, and a union that starts after those.
+func sigeventOffsets(a abi) (notify, threadID uintptr) {
+	if a == abiNarrow {
+		return 8, 12
+	}
+	return 12, 16
+}
 
 // handleTimerCreate translates the thread ID in the struct sigevent of timer_create(2) for the kernel, which looks it up as a host thread: without it, the C library's SIGEV_THREAD (its helper thread's ID is a virtual one) and SIGEV_THREAD_ID fail EINVAL.  An ID that names no thread of the caller's is EINVAL, as the kernel reports it.  The guest's structure is put back at the exit stop.
 func (s *supervisor) handleTimerCreate(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
@@ -128,14 +132,15 @@ func (s *supervisor) handleTimerCreate(ctx *simulation.SyscallCtx, regs *ptraceR
 	if sevp == 0 {
 		return
 	}
-	var event [sigeventThreadID + 4]byte
-	if ctx.ReadMem(sevp, event[:]) != nil {
+	notify, threadID := sigeventOffsets(abi(ctx.Thread.ABI))
+	var event [20]byte
+	if ctx.ReadMem(sevp, event[:threadID+4]) != nil {
 		return // the kernel reports EFAULT
 	}
-	if int32(binary.LittleEndian.Uint32(event[sigeventNotify:]))&sigevThreadID == 0 {
+	if int32(binary.LittleEndian.Uint32(event[notify:]))&sigevThreadID == 0 {
 		return
 	}
-	id := int32(binary.LittleEndian.Uint32(event[sigeventThreadID:]))
+	id := int32(binary.LittleEndian.Uint32(event[threadID:]))
 	hostID, ok := s.targetTask(simulation.VirtualPID(id))
 	if id <= 0 || !ok {
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
@@ -144,7 +149,7 @@ func (s *supervisor) handleTimerCreate(ctx *simulation.SyscallCtx, regs *ptraceR
 	// ISOLATION: native syscall naming a thread by host ID.
 	// Checked against: the isolation invariant -- a timer signals only a thread of the caller's own process.
 	// Safe because: only IDs of supervised tasks resolve, and the kernel requires the thread to be in the caller's thread group.
-	if err := rewriteMem(ctx, sevp+sigeventThreadID, binary.LittleEndian.AppendUint32(nil, uint32(hostID))); err != nil {
+	if err := rewriteMem(ctx, sevp+threadID, binary.LittleEndian.AppendUint32(nil, uint32(hostID))); err != nil {
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT))
 	}
 }

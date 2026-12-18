@@ -812,7 +812,7 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 	if addr := thread.PendingSiginfo; addr != 0 {
 		thread.PendingSiginfo = 0
 		if int64(regs.result()) > 0 { // the signal number collected
-			s.translateCollected(hostPID, proc, addr)
+			s.translateCollected(hostPID, proc, addr, regs.abi)
 		}
 	}
 

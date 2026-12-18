@@ -23,9 +23,12 @@ const (
 	sysMkdir     = unix.SYS_MKDIR
 	sysMknod     = unix.SYS_MKNOD
 	sysOpen      = unix.SYS_OPEN
+	sysPause     = unix.SYS_PAUSE
+	sysPoll      = unix.SYS_POLL
 	sysReadlink  = unix.SYS_READLINK
 	sysRename    = unix.SYS_RENAME
 	sysRmdir     = unix.SYS_RMDIR
+	sysSelect    = unix.SYS_SELECT
 	sysStat      = unix.SYS_STAT
 	sysSymlink   = unix.SYS_SYMLINK
 	sysUnlink    = unix.SYS_UNLINK

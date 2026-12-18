@@ -43,6 +43,9 @@ var archNarrowRows = []narrowRow{
 	{"set_thread_area", callSetThreadArea},
 	{"get_thread_area", callGetThreadArea},
 	{"socketcall", callSocketcall},
+	{"utime", sysUtime}, // arm32 has only utimes
+	{"alarm", unix.SYS_ALARM},
+	{"time", unix.SYS_TIME},
 }
 
 // archNumberedRows are calls with a number and no name in the tables.

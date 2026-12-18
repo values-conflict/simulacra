@@ -100,15 +100,15 @@ func (s *supervisor) translateSender(hostPID int, proc *simulation.Process, sig 
 	}
 }
 
-// translateCollected is translateSender for a signal the guest collected synchronously into the siginfo_t at addr.
-func (s *supervisor) translateCollected(hostPID int, proc *simulation.Process, addr uintptr) {
+// translateCollected is translateSender for a signal the guest collected synchronously into the siginfo_t of the ABI a at addr.
+func (s *supervisor) translateCollected(hostPID int, proc *simulation.Process, addr uintptr, a abi) {
 	var raw [siginfoHeader]byte
 	if err := s.readMem(hostPID, addr, raw[:]); err != nil {
 		return
 	}
 	sig := syscall.Signal(binary.LittleEndian.Uint32(raw[0:4]))
 	code := int32(binary.LittleEndian.Uint32(raw[8:12]))
-	if s.rewriteSender(proc, sig, code, raw[siginfoPIDOffset(abiNative):]) {
+	if s.rewriteSender(proc, sig, code, raw[siginfoPIDOffset(a):]) {
 		if err := s.writeMem(hostPID, addr, raw[:]); err != nil {
 			slog.Debug("rewrite collected siginfo", "pid", hostPID, "err", err)
 		}

@@ -24,9 +24,12 @@ const (
 	sysMkdir
 	sysMknod
 	sysOpen
+	sysPause
+	sysPoll
 	sysReadlink
 	sysRename
 	sysRmdir
+	sysSelect
 	sysStat
 	sysSymlink
 	sysUnlink

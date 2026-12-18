@@ -60,11 +60,11 @@ func init() {
 	}, unix.SYS_SET_ROBUST_LIST)
 	serve(allABIs, (*supervisor).handleKill, unix.SYS_KILL)
 
-	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		ctx.Thread.PendingSiginfo = ctx.Args[1] // collected signals never reach a delivery stop
-	}, unix.SYS_RT_SIGTIMEDWAIT)
+	}, unix.SYS_RT_SIGTIMEDWAIT) // the siginfo it fills is read at the exit stop in the ABI's layout
 
-	serve(nativeOnly, (*supervisor).handleCapability, unix.SYS_CAPGET, unix.SYS_CAPSET)
+	serve(allABIs, (*supervisor).handleCapability, unix.SYS_CAPGET, unix.SYS_CAPSET) // the header and data structures have one layout
 
 	// the socket calls read their addresses and message headers through the ABI (msgLayout), and a 32-bit socketcall is unpacked into them
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
@@ -96,26 +96,27 @@ func init() {
 		}
 	}, unix.SYS_FUTEX)
 
-	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	// task IDs, as plain arguments and results
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		s.handlePriority(ctx, regs, prioSelectors)
 	}, unix.SYS_GETPRIORITY, unix.SYS_SETPRIORITY)
 
-	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		s.handlePriority(ctx, regs, ioprioSelectors)
 	}, unix.SYS_IOPRIO_GET, unix.SYS_IOPRIO_SET)
 
-	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		ctx.Thread.PendingPID = &simulation.PendingPID{Group: true}
 	}, sysGetpgrp, unix.SYS_SETSID)
 
-	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		s.translatePIDs(ctx, regs, firstArg)
 		ctx.Thread.PendingPID = &simulation.PendingPID{Group: true}
 	}, unix.SYS_GETPGID, unix.SYS_GETSID)
 
-	serve(nativeOnly, (*supervisor).handleTimerCreate, unix.SYS_TIMER_CREATE)
+	serve(allABIs, (*supervisor).handleTimerCreate, unix.SYS_TIMER_CREATE)
 
-	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		// pid -1 with a CPU watches every process on it, the host's included; with PERF_FLAG_PID_CGROUP the "PID" is a file descriptor for a cgroup, which is the host's.  Neither names a task, so no translation can confine them
 		if int32(ctx.Args[1]) == -1 || ctx.Args[4]&unix.PERF_FLAG_PID_CGROUP != 0 {
 			s.intercept(ctx.Thread, regs, negErrno(syscall.EACCES))
@@ -141,8 +142,8 @@ func init() {
 
 	serve(allABIs, (*supervisor).handleWait, unix.SYS_WAIT4, unix.SYS_WAITID) // the kernel writes the status, rusage and siginfo; only the PIDs are the supervisor's, and where one is in a siginfo is the ABI's
 	serve(allABIs, (*supervisor).handleClone, unix.SYS_CLONE)
-	serve(nativeOnly, (*supervisor).handleUnshare, unix.SYS_UNSHARE)
-	serve(nativeOnly, (*supervisor).handleSetns, unix.SYS_SETNS)
+	serve(allABIs, (*supervisor).handleUnshare, unix.SYS_UNSHARE)
+	serve(allABIs, (*supervisor).handleSetns, unix.SYS_SETNS)
 
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		s.redirectHarmless(regs)
@@ -158,10 +159,10 @@ func init() {
 	serve(allABIs, (*supervisor).handleGetID, unix.SYS_GETUID, unix.SYS_GETEUID, unix.SYS_GETGID, unix.SYS_GETEGID)
 	serve(allABIs, (*supervisor).handleGetres, unix.SYS_GETRESUID, unix.SYS_GETRESGID)
 	serve(allABIs, (*supervisor).handleGetgroups, unix.SYS_GETGROUPS)
-	serve(nativeOnly, (*supervisor).handleSetID,
+	serve(allABIs, (*supervisor).handleSetID,
 		unix.SYS_SETUID, unix.SYS_SETGID, unix.SYS_SETREUID, unix.SYS_SETREGID,
 		unix.SYS_SETRESUID, unix.SYS_SETRESGID, unix.SYS_SETFSUID, unix.SYS_SETFSGID)
-	serve(nativeOnly, (*supervisor).handleSetgroups, unix.SYS_SETGROUPS)
+	serve(allABIs, (*supervisor).handleSetgroups, unix.SYS_SETGROUPS)
 
 	serve(allABIs, (*supervisor).handleNewfstatat, unix.SYS_NEWFSTATAT)
 	serve(allABIs, (*supervisor).handleStatx, unix.SYS_STATX)
@@ -170,7 +171,7 @@ func init() {
 	serve(allABIs, (*supervisor).handleReadlink, sysReadlink, unix.SYS_READLINKAT)
 	serve(allABIs, (*supervisor).handleOpen, sysOpen)
 	serve(allABIs, (*supervisor).handleOpenat, unix.SYS_OPENAT)
-	serve(nativeOnly, (*supervisor).handleOpenat2, unix.SYS_OPENAT2)
+	serve(allABIs, (*supervisor).handleOpenat2, unix.SYS_OPENAT2) // open_how has one layout, and its flags are checked to fit the registers they go in
 	serve(allABIs, (*supervisor).handleGetdents, unix.SYS_GETDENTS64)
 	serve(nativeOnly, (*supervisor).handleGetdents, sysGetdents) // its entries hold the C library's long, which a 32-bit program's is half the width of
 	serve(allABIs, (*supervisor).handleLseek, unix.SYS_LSEEK)
@@ -194,7 +195,7 @@ func init() {
 		s.substituteHostPath(ctx, regs, atFDCWD, 0, true, false) // the kernel writes the structure
 	}, unix.SYS_STATFS)
 
-	serve(nativeOnly, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		s.substituteHostPath(ctx, regs, atFDCWD, 1, ctx.Args[2]&unix.IN_DONT_FOLLOW == 0, false)
 	}, unix.SYS_INOTIFY_ADD_WATCH)
 
@@ -230,22 +231,14 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *ptraceReg
 		return
 	}
 	if m, ok := mutations[ctx.Nr]; ok {
-		if narrow {
-			s.refuseNarrow(ctx, regs)
-			return
-		}
-		s.handleMutation(ctx, regs, m) // phase 2: read-only VFS
+		s.handleMutation(ctx, regs, m) // phase 2: read-only VFS; it reads only paths, and plain arguments
 		return
 	}
 	if errno, ok := refused[ctx.Nr]; ok {
 		s.intercept(ctx.Thread, regs, negErrno(errno)) // reads nothing of the guest's memory, so it serves every ABI
 		return
 	}
-	if narrow && isXattrCall(ctx.Nr) {
-		s.refuseNarrow(ctx, regs)
-		return
-	}
-	if !narrow && s.handleXattr(ctx, regs) {
+	if s.handleXattr(ctx, regs) { // its structures (xattr_args) have one layout, and the rest are names, values, and sizes
 		return
 	}
 	if which, ok := pidSyscalls[ctx.Nr]; ok {

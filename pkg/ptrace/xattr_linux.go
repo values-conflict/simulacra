@@ -208,12 +208,3 @@ func (s *supervisor) answerXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs, c
 		}
 	}
 }
-
-// isXattrCall reports whether nr is a call xattrArguments decodes.
-func isXattrCall(nr uintptr) bool {
-	switch nr {
-	case unix.SYS_GETXATTR, unix.SYS_LGETXATTR, unix.SYS_LISTXATTR, unix.SYS_LLISTXATTR, unix.SYS_FGETXATTR, unix.SYS_FLISTXATTR, sysGetxattrat, sysListxattrat:
-		return true
-	}
-	return false
-}

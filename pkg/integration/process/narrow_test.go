@@ -125,6 +125,7 @@ const goProgram = `package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -223,6 +224,21 @@ func main() {
 	if binary.LittleEndian.Uint32(mem[20:])&0x40000000 == 0 { // FUTEX_OWNER_DIED
 		os.Exit(41)
 	}
+	// what would change the tree is refused as it is for a 64-bit guest, by the same handler: the paths are the same in every ABI
+	program := os.Args[0]
+	for i, err := range []error{
+		os.Mkdir(filepath.Join(filepath.Dir(program), "new"), 0o755),
+		os.Chmod(program, 0o600),
+		os.Truncate(program, 0),
+		os.Remove(program),
+		os.Chtimes(program, time.Now(), time.Now()),
+		os.Rename(program, program+"2"),
+	} {
+		if !errors.Is(err, syscall.EROFS) {
+			println("change", i, "answered", err.Error())
+			os.Exit(60 + i)
+		}
+	}
 	// sockets, whose message header and control messages are laid out as the ABI does: the credentials sent are the guest's own, virtual, and arrive as such, though the kernel was given and reports the real ones
 	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
 	if err != nil {
@@ -302,6 +318,6 @@ func TestStaticGoProgram32(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := runNarrow(t, path, arch); got != 0 {
-		t.Errorf("exit status %d, want 0 (10: process ID, 11: thread ID, 12: open, 13: read, 14 to 17: stat of a file, 18 and 19: a directory, 20 and 21: the working directory, 22 to 25: a child, and a script, that are run and waited for, 40 and 41: a robust lock released when its thread ends, 50 to 55: credentials sent through a socket; others: the runtime itself)", got)
+		t.Errorf("exit status %d, want 0 (10: process ID, 11: thread ID, 12: open, 13: read, 14 to 17: stat of a file, 18 and 19: a directory, 20 and 21: the working directory, 22 to 25: a child, and a script, that are run and waited for, 40 and 41: a robust lock released when its thread ends, 50 to 55: credentials sent through a socket, 60 to 65: a change of the tree, refused; others: the runtime itself)", got)
 	}
 }
