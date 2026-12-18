@@ -1334,3 +1334,29 @@ int main(void) {
 `
 
 func TestMemSocketNames(t *testing.T) { runCGuestIn(t, tmpfsConfig(), memSockNameGuest) }
+
+// A watch of what is in a tmpfs is refused, since nothing that happens to it is something the kernel could tell the watcher of; a watch of the host's files is the kernel's.
+const memInotifyGuest = `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/inotify.h>
+#include <unistd.h>
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+
+int main(void) {
+	int fd = inotify_init1(IN_NONBLOCK);
+	CHECK(10, fd >= 0);
+	CHECK(11, creat("/mnt/f", 0600) >= 0);
+	CHECK(12, inotify_add_watch(fd, "/mnt", IN_CREATE) < 0 && errno == ENOSPC); // a directory of the tree
+	CHECK(13, inotify_add_watch(fd, "/mnt/f", IN_MODIFY) < 0 && errno == ENOSPC); // a file of it
+	CHECK(14, inotify_add_watch(fd, "/mnt/missing", IN_MODIFY) < 0 && errno == ENOENT);
+	CHECK(15, inotify_add_watch(fd, "/usr", IN_CREATE) >= 0); // the host's
+	return 0;
+}
+`
+
+func TestMemInotifyIsRefused(t *testing.T) { runCGuestIn(t, tmpfsConfig(), memInotifyGuest) }

@@ -208,9 +208,7 @@ func init() {
 	serve(allABIs, (*supervisor).handleStatfs, unix.SYS_STATFS)   // the host's files are answered by the kernel, which writes the structure; those of a tmpfs by the supervisor, in the ABI's (statfs and statfs64 of a 32-bit task)
 	serve(allABIs, (*supervisor).handleFstatfs, unix.SYS_FSTATFS) // likewise
 
-	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
-		s.substituteHostPath(ctx, regs, atFDCWD, 1, ctx.Args[2]&unix.IN_DONT_FOLLOW == 0, false)
-	}, unix.SYS_INOTIFY_ADD_WATCH)
+	serve(allABIs, (*supervisor).handleInotifyAddWatch, unix.SYS_INOTIFY_ADD_WATCH)
 
 	serve(allABIs, (*supervisor).handleIoctl, unix.SYS_IOCTL) // whatever the command's encoding, a file of the tree answers none it does not list, and a filesystem's are refused by type
 	serve(allABIs, (*supervisor).handleMmap, sysMmap)         // only the protection, flags, and descriptor matter to it, in the same places

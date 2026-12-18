@@ -104,6 +104,22 @@ func (s *supervisor) resolve(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath
 	return r, true
 }
 
+// handleInotifyAddWatch passes the watch of a host file to the kernel, with the host path.  A file of an in-memory tree is ENOSPC, the answer that a program takes to mean that it cannot watch and has to poll: the kernel would see nothing happen to it, since what a guest does to one by its descriptor is the kernel's to do on the supervisor's anonymous file, and what it does by name is the supervisor's, neither of which the kernel's watch can see; and the host path of one of its directories is the host's root, which a watch on it would be, in silence.
+func (s *supervisor) handleInotifyAddWatch(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	vpath, byFD, ok := s.virtualPath(ctx, regs, atFDCWD, ctx.Args[1], false)
+	if !ok || byFD {
+		return
+	}
+	r, ok := s.resolve(ctx, regs, vpath, ctx.Args[2]&unix.IN_DONT_FOLLOW == 0)
+	switch {
+	case !ok:
+	case r.Mem != nil:
+		s.intercept(ctx.Thread, regs, negErrno(syscall.ENOSPC))
+	default:
+		s.redirectPath(ctx, regs, 1, r.HostPath)
+	}
+}
+
 // substituteHostPath passes a syscall that only reads through to the kernel with the host path of what the guest named.
 func (s *supervisor) substituteHostPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, dirfd uintptr, pathArg int, follow, emptyPath bool) {
 	vpath, byFD, ok := s.virtualPath(ctx, regs, dirfd, ctx.Args[pathArg], emptyPath)
