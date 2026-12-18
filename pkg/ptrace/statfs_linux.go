@@ -177,15 +177,15 @@ func (s *supervisor) handleFstatfs(ctx *simulation.SyscallCtx, regs *ptraceRegs)
 	if !ok {
 		return
 	}
-	tree, m, layer := e.MemTree, (*vfs.Mount)(nil), -1
-	if e.VFSPath != "" {
-		// the path it was opened as is where the mount's flags are found, if the name is still there
-		if r, err := ctx.Sim.VFS.Resolve(e.VFSPath, resolveOpts(ctx.Process, false)); err == nil && r.Mem != nil && (tree == nil || r.Mem == tree) {
-			tree, m, layer = r.Mem, r.Mount, r.Layer
-		}
-	}
-	if tree == nil {
+	if e.Hold != nil { // the file itself, with the mount it was opened in, whatever it is called now
+		s.serveTmpfsStatfs(ctx, regs, e.Hold.Tree, e.Hold.Mount, e.Hold.Layer)
 		return
 	}
-	s.serveTmpfsStatfs(ctx, regs, tree, m, layer)
+	if e.VFSPath == "" {
+		return
+	}
+	// a directory, or some other file of a tree
+	if r, err := ctx.Sim.VFS.Resolve(e.VFSPath, resolveOpts(ctx.Process, false)); err == nil && r.Mem != nil {
+		s.serveTmpfsStatfs(ctx, regs, r.Mem, r.Mount, r.Layer)
+	}
 }

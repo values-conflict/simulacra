@@ -987,3 +987,58 @@ func TestInodes(t *testing.T) {
 		t.Errorf("Inodes = %d with a whiteout, want 3", n)
 	}
 }
+
+// what a handle changes is the file, whatever name it has: none, once it is unlinked, or another one's, once it is moved and the name made again for something else
+func TestHandleChangesTheFileItHolds(t *testing.T) {
+	b := newBackend(t, Options{})
+	h := create(t, b, "/f")
+	defer h.Close()
+	write(t, h, 0, "hello")
+	ok(t, b.Unlink("/f"))
+	other := create(t, b, "/f") // another file, with the name
+	defer other.Close()
+	before, err := b.Lstat("/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ok(t, h.Chmod(0o640))
+	ok(t, h.Chown(5, 6))
+	atime, mtime := time.Unix(1_000_000_000, 0), time.Unix(1_100_000_000, 0)
+	ok(t, h.Utimens(&atime, &mtime))
+	ok(t, h.Setxattr("user.k", []byte("v"), 0))
+
+	info, err := h.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode&0o7777 != 0o640 || info.UID != 5 || info.GID != 6 || !info.Atime.Equal(atime) || !info.Mtime.Equal(mtime) || info.Nlink != 0 || info.Size != 5 {
+		t.Errorf("the held file: %+v", info)
+	}
+	if v, err := h.Getxattr("user.k"); err != nil || string(v) != "v" {
+		t.Errorf("Getxattr = %q, %v", v, err)
+	}
+	if names, err := h.Listxattr(); err != nil || len(names) != 1 || names[0] != "user.k" {
+		t.Errorf("Listxattr = %v, %v", names, err)
+	}
+	// the file that has the name has none of it
+	if i, err := b.Lstat("/f"); err != nil || i.Mode != before.Mode || i.UID != before.UID || i.GID != before.GID || i.Size != 0 || !i.Mtime.Equal(before.Mtime) {
+		t.Errorf("the file that has the name was changed: %+v, %v (was %+v)", i, err, before)
+	}
+	if _, err := b.Getxattr("/f", "user.k"); err != syscall.ENODATA {
+		t.Errorf("Getxattr of the other file = %v, want ENODATA", err)
+	}
+	ok(t, h.Removexattr("user.k"))
+	if err := h.Removexattr("user.k"); err != syscall.ENODATA {
+		t.Errorf("Removexattr of what is not there = %v, want ENODATA", err)
+	}
+	// once it is closed, a handle changes nothing
+	h2, err := b.Open("/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2.Close()
+	if err := h2.Chmod(0o600); err != syscall.EBADF {
+		t.Errorf("Chmod by a closed handle = %v, want EBADF", err)
+	}
+}

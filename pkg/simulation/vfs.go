@@ -321,13 +321,16 @@ func (s *Simulation) DirCursorRef(key uint64) bool {
 	}
 }
 
-// RetainDirCursors takes a reference on every listing cursor in child's fd table when that table is a copy of forker's: each copied descriptor refers to the same open file, and will be released on its own.
-func (s *Simulation) RetainDirCursors(child, forker *Process) {
+// RetainFDs takes a reference on every listing cursor, and every hold on a file of an in-memory tree, in child's fd table when that table is a copy of forker's: each copied descriptor refers to the same open file, and will be released on its own.
+func (s *Simulation) RetainFDs(child, forker *Process) {
 	if child.fds == forker.fds {
 		return // CLONE_FILES: one table, one set of references
 	}
 	for _, key := range child.fds.cursorKeys() {
 		s.DirCursorRef(key)
+	}
+	for _, hold := range child.fds.holds() {
+		hold.retain()
 	}
 }
 

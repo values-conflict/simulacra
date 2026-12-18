@@ -71,7 +71,7 @@ func (s *supervisor) handleForkClone(ctx context.Context, parentHostPID int, pro
 		child = simulation.NewChildProcess(childHostPID, proc, vid, flags)
 		s.sim.AddProcess(childHostPID, child)
 	}
-	s.sim.RetainDirCursors(child, proc)
+	s.sim.RetainFDs(child, proc)
 	s.inheritArena(parentHostPID, childHostPID) // before the child can run
 
 	// the kernel stored host TIDs where the guest asked for the new task's: the parent's copy is already written, the child's is written before its first stop

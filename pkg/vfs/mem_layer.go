@@ -164,3 +164,8 @@ func (l Layer) isOpaque(rel string) bool {
 	rec := l.Residual.Get(rel)
 	return rec != nil && rec.Opaque
 }
+
+// HeldResolved is what a file of an in-memory tree says of itself as a resolution of its name would, for what is answered by a descriptor of it, whatever name it has now or if it has none: the metadata and the stat, and nothing of where it is.
+func HeldResolved(info mem.Info) *Resolved {
+	return &Resolved{Info: memInfo{info: info}, Mode: info.Mode, UID: info.UID, GID: info.GID}
+}

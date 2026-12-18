@@ -89,6 +89,13 @@ func (s *supervisor) handleXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs) b
 	}
 	if byFD {
 		e, found := ctx.Process.GetFD(simulation.VirtualFD(int32(c.dirfd)))
+		if found && e.Hold != nil { // the file of an in-memory tree, whatever it is called now
+			h := e.Hold.Handle()
+			if info, err := h.Info(); err == nil {
+				s.memXattr(ctx, regs, vfs.HeldResolved(info), c, h.Listxattr, h.Getxattr)
+				return true
+			}
+		}
 		if !found || e.VFSPath == "" {
 			return true // inherited and anonymous descriptors: the kernel's answer is the right one
 		}
@@ -108,7 +115,9 @@ func (s *supervisor) handleXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs) b
 	case r.Synthetic:
 		real()
 	case r.Mem != nil:
-		s.memXattr(ctx, regs, r, c)
+		s.memXattr(ctx, regs, r, c,
+			func() ([]string, error) { return r.Mem.Listxattr(r.Rel) },
+			func(name string) ([]byte, error) { return r.Mem.Getxattr(r.Rel, name) })
 	case c.list:
 		s.listXattrs(ctx, regs, r, c)
 	default:

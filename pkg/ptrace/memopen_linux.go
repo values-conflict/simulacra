@@ -85,7 +85,7 @@ func (s *supervisor) createInMemory(ctx *simulation.SyscallCtx, regs *ptraceRegs
 	if err != nil {
 		return fail(vfs.ErrnoOf(err))
 	}
-	s.handOver(ctx, regs, path.Join(target.Parent.VPath, path.Base(vpath)), flags, h, target.Mem, target.Rel)
+	s.handOver(ctx, regs, path.Join(target.Parent.VPath, path.Base(vpath)), flags, h, target.Mem, target.Mount, target.Layer)
 	return true
 }
 
@@ -115,11 +115,11 @@ func (s *supervisor) openMemFile(ctx *simulation.SyscallCtx, regs *ptraceRegs, r
 		fail(vfs.ErrnoOf(err))
 		return
 	}
-	s.handOver(ctx, regs, r.VPath, flags, h, r.Mem, r.Rel)
+	s.handOver(ctx, regs, r.VPath, flags, h, r.Mem, r.Mount, r.Layer)
 }
 
-// handOver arranges for the guest to be given the file h in answer to its open of vpath: the open is not run, but answered with the number of the descriptor that the calls queued to run before it deliver.  It takes the handle.
-func (s *supervisor) handOver(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string, flags int32, h *mem.Handle, tree *mem.Backend, rel string) {
+// handOver arranges for the guest to be given the file h in answer to its open of vpath: the open is not run, but answered with the number of the descriptor that the calls queued to run before it deliver.  It takes the handle, into the hold that the descriptor will have on the file (the tree is the one of the mount m, as its layer), which lets go of it when no descriptor has the file any longer, or when the open fails.
+func (s *supervisor) handOver(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string, flags int32, h *mem.Handle, tree *mem.Backend, m *vfs.Mount, layer int) {
 	fd, err := h.Fd() // the file is made if it has none yet
 	if err == nil && flags&unix.O_TRUNC != 0 {
 		err = h.Truncate(0)
@@ -133,7 +133,7 @@ func (s *supervisor) handOver(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 	s.intercept(ctx.Thread, regs, 0)
 	ctx.Thread.PendingOpenRecord = true
 	ctx.Thread.PendingOpenVFSPath = vpath
-	ctx.Thread.PendingOpenMem, ctx.Thread.PendingOpenMemRel = tree, rel
+	ctx.Thread.PendingOpenHold = simulation.NewMemHold(h, tree, m, layer)
 
 	tgid, l := ctx.Process.HostTGID(), msgLayoutOf(abi(ctx.Thread.ABI))
 	s.queueInjection(ctx.HostPID, func(in *injection) []injectedCall {
@@ -147,9 +147,7 @@ func (s *supervisor) handOverCalls(in *injection, h *mem.Handle, memfd uintptr, 
 		page   uintptr
 		sock   = int32(-1) // the guest's socket
 		failed bool
-		once   sync.Once
 	)
-	done := func() { once.Do(func() { h.Close() }) } //nolint:errcheck // the guest has its own file description by now
 	die := func(errno syscall.Errno) {
 		if !failed {
 			failed = true
@@ -174,7 +172,7 @@ func (s *supervisor) handOverCalls(in *injection, h *mem.Handle, memfd uintptr, 
 			finish:  func(int64) {},
 		}, {
 			prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) { return 0, [6]uint64{}, false },
-			finish:  func(int64) { die(syscall.EIO); done() },
+			finish:  func(int64) { die(syscall.EIO) },
 		}}
 	}
 	addrLen := 2 + 1 + len(name) // the family, and an abstract name: a NUL, then the name
@@ -291,7 +289,7 @@ func (s *supervisor) handOverCalls(in *injection, h *mem.Handle, memfd uintptr, 
 		prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) {
 			return unix.SYS_MUNMAP, [6]uint64{uint64(page), memPage}, page != 0
 		},
-		finish: func(int64) { done() },
+		finish: func(int64) {},
 	}}
 }
 

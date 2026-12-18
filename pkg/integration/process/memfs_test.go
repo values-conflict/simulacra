@@ -632,3 +632,83 @@ func TestMemStatfs(t *testing.T) {
 	cfg := simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/small").WithSize(8192), simulation.TmpfsMount("/big"), locked}}
 	runCGuestIn(t, cfg, memStatfsGuest)
 }
+
+// A file of a tmpfs that a guest has open is the guest's whatever its name: it is stat and changed by its descriptor after it is unlinked (the way a temporary file is made and used) or moved to another name, it is held by every descriptor that is a copy of the first by dup or by fork, and the bytes it holds count against the size limit until the last of them is closed.
+const memHeldGuest = `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+#define FAILS(n, call, want) CHECK(n, (call) < 0 && errno == (want))
+
+int main(void) {
+	struct stat st;
+	char buf[16];
+
+	// made, written, and unlinked: a file still, which has no name
+	int fd = open("/mnt/t", O_CREAT | O_EXCL | O_RDWR, 0600);
+	CHECK(10, fd >= 0 && write(fd, "hello", 5) == 5);
+	CHECK(11, unlink("/mnt/t") == 0);
+	CHECK(12, fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 5 && st.st_nlink == 0 && (st.st_mode & 07777) == 0600);
+	CHECK(13, fchmod(fd, 0640) == 0 && fstat(fd, &st) == 0 && (st.st_mode & 07777) == 0640);
+	CHECK(14, fchown(fd, 5, 6) == 0 && fstat(fd, &st) == 0 && st.st_uid == 5 && st.st_gid == 6);
+	struct timespec ts[2] = {{1000000000, 0}, {1100000000, 0}};
+	CHECK(15, futimens(fd, ts) == 0 && fstat(fd, &st) == 0 && st.st_atime == 1000000000 && st.st_mtime == 1100000000);
+	CHECK(16, fsetxattr(fd, "user.k", "v", 1, 0) == 0 && fgetxattr(fd, "user.k", buf, sizeof buf) == 1 && buf[0] == 'v' && flistxattr(fd, buf, sizeof buf) == 7);
+	CHECK(17, fremovexattr(fd, "user.k") == 0 && fgetxattr(fd, "user.k", buf, sizeof buf) < 0 && errno == ENODATA);
+	CHECK(18, ftruncate(fd, 4096) == 0 && fstat(fd, &st) == 0 && st.st_size == 4096);
+	void *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(19, m != MAP_FAILED && memcmp(m, "hello", 5) == 0);
+
+	// its name is free to be made again, for another file
+	int g = open("/mnt/t", O_CREAT | O_EXCL | O_RDWR, 0600);
+	CHECK(20, g >= 0 && write(g, "0123456789", 10) == 10 && fstat(g, &st) == 0 && st.st_size == 10 && st.st_nlink == 1);
+	// and moving it is not losing it, nor does the name it had mean it, which the other file has now
+	CHECK(21, rename("/mnt/t", "/mnt/u") == 0 && fstat(g, &st) == 0 && st.st_size == 10 && st.st_nlink == 1);
+	CHECK(22, fchmod(g, 0604) == 0 && stat("/mnt/u", &st) == 0 && (st.st_mode & 07777) == 0604);
+	CHECK(23, fstat(fd, &st) == 0 && st.st_size == 4096 && st.st_nlink == 0);
+
+	// a copy of the descriptor holds the file when the first is closed, and so does a child's, when the parent's are
+	int d = dup(fd);
+	CHECK(30, d >= 0 && close(fd) == 0 && fstat(d, &st) == 0 && st.st_size == 4096);
+	int sync[2];
+	CHECK(31, pipe(sync) == 0);
+	pid_t pid = fork();
+	CHECK(32, pid >= 0);
+	if (pid == 0) {
+		char c;
+		if (read(sync[0], &c, 1) != 1) _exit(60);
+		_exit(fstat(d, &st) == 0 && st.st_size == 4096 && st.st_nlink == 0 && fchmod(d, 0600) == 0 ? 0 : 61);
+	}
+	CHECK(33, close(d) == 0 && write(sync[1], "x", 1) == 1);
+	int status;
+	CHECK(34, waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+	// the bytes of a file with no name count until the last descriptor of it is closed
+	char block[100];
+	memset(block, 'x', sizeof block);
+	int a = open("/small/a", O_CREAT | O_RDWR, 0600);
+	CHECK(40, a >= 0 && write(a, block, 100) == 100 && unlink("/small/a") == 0);
+	int b = open("/small/b", O_CREAT | O_RDWR, 0600);
+	CHECK(41, b >= 0);
+	FAILS(42, write(b, block, 1), ENOSPC);
+	int a2 = dup(a);
+	CHECK(43, close(a) == 0);
+	FAILS(44, write(b, block, 1), ENOSPC); // the copy has it
+	CHECK(45, close(a2) == 0 && write(b, block, 100) == 100);
+	return 0;
+}
+`
+
+func TestMemFileOutlivesItsName(t *testing.T) {
+	cfg := simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/mnt"), simulation.TmpfsMount("/small").WithSize(100)}}
+	runCGuestIn(t, cfg, memHeldGuest)
+}

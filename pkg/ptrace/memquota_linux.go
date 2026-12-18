@@ -12,7 +12,6 @@ import (
 	"syscall"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
-	"github.com/values-conflict/simulacra/pkg/vfs/mem"
 	"golang.org/x/sys/unix"
 )
 
@@ -20,15 +19,16 @@ import (
 func (s *supervisor) handleMemWrite(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	fd := int32(ctx.Args[0])
 	e, ok := ctx.Process.GetFD(simulation.VirtualFD(fd))
-	if !ok || e.MemTree == nil || !e.MemTree.Limited() {
+	if !ok || e.Hold == nil || !e.Hold.Tree.Limited() {
 		return
 	}
-	size, found := e.MemTree.SyncPath(e.MemRel)
-	if !found {
+	info, err := e.Hold.Handle().Info() // which brings the tree up to date with the file
+	if err != nil {
 		return
 	}
-	ctx.Thread.MemSync, ctx.Thread.MemSyncRel = e.MemTree, e.MemRel // asked again when the call is done
-	room := e.MemTree.Headroom()
+	size := info.Size
+	ctx.Thread.MemSyncHold = e.Hold // asked again when the call is done
+	room := e.Hold.Tree.Headroom()
 
 	if ctx.Nr == unix.SYS_FALLOCATE {
 		// mode 0 makes the file at least offset+length long
@@ -103,15 +103,16 @@ func guestOffset(tgid int, fd int32, size int64) (int64, bool) {
 }
 
 // limitTruncate fails ftruncate with ENOSPC where it would make a file of a tree that has a size limit longer than the limit has room for, and reports whether it did.  Otherwise the kernel truncates the guest's descriptor, and the size it was made is taken when the call is done.
-func (s *supervisor) limitTruncate(ctx *simulation.SyscallCtx, regs *ptraceRegs, tree *mem.Backend, rel string) bool {
-	if tree == nil || !tree.Limited() || narrowIs(regs, "ftruncate64") { // a 64-bit length in two registers is not read
+func (s *supervisor) limitTruncate(ctx *simulation.SyscallCtx, regs *ptraceRegs, hold *simulation.MemHold) bool {
+	if hold == nil || !hold.Tree.Limited() || narrowIs(regs, "ftruncate64") { // a 64-bit length in two registers is not read
 		return false
 	}
-	size, found := tree.SyncPath(rel)
-	if !found {
+	info, err := hold.Handle().Info()
+	if err != nil {
 		return false
 	}
-	ctx.Thread.MemSync, ctx.Thread.MemSyncRel = tree, rel
+	size, tree := info.Size, hold.Tree
+	ctx.Thread.MemSyncHold = hold
 	length := int64(ctx.Args[1])
 	if isNarrow(ctx) {
 		length = int64(int32(ctx.Args[1]))

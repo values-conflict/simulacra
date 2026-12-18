@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
+	"github.com/values-conflict/simulacra/pkg/vfs"
 	"golang.org/x/sys/unix"
 )
 
@@ -238,14 +239,16 @@ func (s *supervisor) timesOp(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath
 	return op, argsRead
 }
 
-// mutateMemByDescriptor serves the change that a syscall makes to the file open as fd, if that is a file of an in-memory layer that still has its name: the by-descriptor syscalls take the arguments of the by-path ones with the descriptor in the place of the path.  ftruncate is the kernel's, since the guest holds the file.
+// mutateMemByDescriptor serves the change that a syscall makes to the file open as fd, if that is a file of an in-memory layer: the by-descriptor syscalls take the arguments of the by-path ones with the descriptor in the place of the path.  A file the supervisor holds for the descriptor is changed as it is, whatever it is called now, or if it is called nothing; any other, a directory, by the name it was opened by, if it still has it.  ftruncate is the kernel's, since the guest holds the file.
 func (s *supervisor) mutateMemByDescriptor(ctx *simulation.SyscallCtx, regs *ptraceRegs, fd uintptr) bool {
 	e, ok := ctx.Process.GetFD(simulation.VirtualFD(int32(fd)))
-	if !ok || e.VFSPath == "" {
+	if !ok || e.Hold == nil && e.VFSPath == "" {
 		return false
 	}
-	if r, err := ctx.Sim.VFS.Resolve(e.VFSPath, resolveOpts(ctx.Process, true)); err != nil || r.Mem == nil {
-		return false
+	if e.Hold == nil {
+		if r, err := ctx.Sim.VFS.Resolve(e.VFSPath, resolveOpts(ctx.Process, true)); err != nil || r.Mem == nil {
+			return false
+		}
 	}
 	nr := ctx.Nr
 	switch nr {
@@ -258,7 +261,7 @@ func (s *supervisor) mutateMemByDescriptor(ctx *simulation.SyscallCtx, regs *ptr
 	case unix.SYS_FREMOVEXATTR:
 		nr = unix.SYS_REMOVEXATTR
 	case unix.SYS_FTRUNCATE:
-		return s.limitTruncate(ctx, regs, e.MemTree, e.MemRel) // the kernel does it, if the file may be that long
+		return s.limitTruncate(ctx, regs, e.Hold) // the kernel does it, if the file may be that long
 	}
 	op, state := s.memOpOf(ctx, regs, nr, e.VFSPath)
 	switch state {
@@ -268,7 +271,21 @@ func (s *supervisor) mutateMemByDescriptor(ctx *simulation.SyscallCtx, regs *ptr
 		return false
 	}
 	op.follow = true
-	handled, errno := serveMemOp(ctx.Sim.VFS, resolveOpts(ctx.Process, true), guestUmask(ctx.Process.HostTGID()), op)
+	opts := resolveOpts(ctx.Process, true)
+	var (
+		handled bool
+		errno   syscall.Errno
+	)
+	if e.Hold != nil {
+		h := e.Hold.Handle()
+		info, err := h.Info()
+		if err != nil {
+			return false // it is closed: not this descriptor's any longer
+		}
+		errno, handled = changeAttributes(opts.Creds, vfs.HeldResolved(info), h, func() syscall.Errno { return 0 }, op)
+	} else {
+		handled, errno = serveMemOp(ctx.Sim.VFS, opts, guestUmask(ctx.Process.HostTGID()), op)
+	}
 	if handled {
 		s.intercept(ctx.Thread, regs, negErrno(errno))
 	}

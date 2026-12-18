@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 	"syscall"
 
-	"github.com/values-conflict/simulacra/pkg/vfs/mem"
 	"golang.org/x/sys/unix"
 )
 
@@ -48,9 +47,8 @@ type FDEntry struct {
 	Kind         FDKind
 	VFSPath      string
 	DirCursorKey uint64
-	// MemTree and MemRel say which in-memory tree the file open as this descriptor is of, and where in it (at the time it was opened), when it is one: the descriptor the guest holds is of the tree's anonymous file, which it writes through, and the tree is asked for the size it has grown to.
-	MemTree *mem.Backend
-	MemRel  string
+	// Hold is the supervisor's hold on the file of an in-memory tree that the descriptor is of, when it is one: the descriptor the guest holds is of the tree's anonymous file, which it writes through, and the tree is asked for the size it has grown to.
+	Hold *MemHold
 }
 
 // NewPassthroughFDEntry constructs the fd-table entry for a passthrough open (VirtualFD == guest kernel fd): the VFS-resolved path for fstat re-resolution and, when the directory needs a merged or synthetic listing, its cursor key.
@@ -90,6 +88,19 @@ func (t *virtualFDTable) clone() *virtualFDTable {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return &virtualFDTable{entries: maps.Clone(t.entries), refCount: 1}
+}
+
+// holds returns the hold of every entry that has one, once for each entry.
+func (t *virtualFDTable) holds() []*MemHold {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var holds []*MemHold
+	for _, e := range t.entries {
+		if e.Hold != nil {
+			holds = append(holds, e.Hold)
+		}
+	}
+	return holds
 }
 
 // cursorKeys returns the listing cursor of every entry that has one.
@@ -301,8 +312,7 @@ type TracedThread struct {
 
 	// PendingOpen: when PendingOpenRecord is set, a successful exit-stop RAX (>= 0) records a passthrough VirtualFD in the process fd table.  VFSPath is the resolved guest virtual path (fstat re-resolution source); DirCursor marks a merged/synthetic directory cursor.
 	PendingOpenRecord    bool
-	PendingOpenMem       *mem.Backend // the tree the file being opened is of, if it is of one
-	PendingOpenMemRel    string
+	PendingOpenHold      *MemHold // the hold on the file being opened, if it is one of an in-memory tree: the descriptor's once the open is done, and let go of if it fails
 	PendingOpenVFSPath   string
 	PendingOpenDirCursor uint64
 
@@ -315,8 +325,7 @@ type TracedThread struct {
 	HasSavedNumberReg bool
 
 	// MemSync is the file of an in-memory tree that the syscall in flight may change the size of through a descriptor, which is asked what size it is when the syscall is done (nil if there is none).
-	MemSync    *mem.Backend
-	MemSyncRel string
+	MemSyncHold *MemHold
 
 	// Exec describes the image of the execve in flight; consumed at PTRACE_EVENT_EXEC.
 	Exec PendingExec
@@ -372,7 +381,8 @@ func (t *TracedThread) ClearPendingOpenState() {
 	t.PendingOpenRecord = false
 	t.PendingOpenVFSPath = ""
 	t.PendingOpenDirCursor = 0
-	t.PendingOpenMem, t.PendingOpenMemRel = nil, ""
+	t.PendingOpenHold.Release()
+	t.PendingOpenHold = nil
 }
 
 // StageWrite queues one (addr, data) guest-memory write for the syscall exit stop.

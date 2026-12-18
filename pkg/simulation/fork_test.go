@@ -91,7 +91,7 @@ func TestForkRetainsDirCursors(t *testing.T) {
 			sim, parent := newTestParent(t)
 			key := sim.AllocateDirCursor(nil)
 			parent.SetFD(7, NewPassthroughFDEntry(7, "/x", key))
-			sim.RetainDirCursors(childProcess(parent, tt.flags), parent)
+			sim.RetainFDs(childProcess(parent, tt.flags), parent)
 
 			for range tt.references {
 				if sim.DirCursorFor(key) == nil {

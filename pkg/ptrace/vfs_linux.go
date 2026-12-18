@@ -218,6 +218,10 @@ func (s *supervisor) serveStatAt(ctx *simulation.SyscallCtx, regs *ptraceRegs, d
 	follow := flags&unix.AT_SYMLINK_NOFOLLOW == 0
 	if byFD {
 		e, found := ctx.Process.GetFD(simulation.VirtualFD(int32(dirfd)))
+		if found && e.Hold != nil {
+			s.serveHeldStat(ctx, regs, e.Hold, buf, statx)
+			return
+		}
 		if !found || e.VFSPath == "" {
 			return // inherited and anonymous descriptors: the kernel's answer is the right one
 		}
@@ -228,9 +232,22 @@ func (s *supervisor) serveStatAt(ctx *simulation.SyscallCtx, regs *ptraceRegs, d
 	}
 }
 
-// handleFstat re-resolves the fd's recorded VFS path so the guest sees virtual metadata (uid/gid/mode/ino) rather than the host file's.  Fds without a VFS path (inherited 0/1/2) pass through: their host metadata is what the guest expects.
+// serveHeldStat answers a stat of a file of an in-memory tree by what the supervisor holds of it, which is the file itself: a name it had when it was opened may be another's now, or none.
+func (s *supervisor) serveHeldStat(ctx *simulation.SyscallCtx, regs *ptraceRegs, hold *simulation.MemHold, guestAddr uintptr, statx bool) {
+	info, err := hold.Handle().Info()
+	if err != nil {
+		return // it is closed: the kernel's to answer
+	}
+	s.serveResolvedStat(ctx.Thread, regs, vfs.HeldResolved(info), guestAddr, statx)
+}
+
+// handleFstat re-resolves the fd's recorded VFS path so the guest sees virtual metadata (uid/gid/mode/ino) rather than the host file's, or for a file of an in-memory tree asks the file.  Fds without a VFS path (inherited 0/1/2) pass through: their host metadata is what the guest expects.
 func (s *supervisor) handleFstat(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	e, ok := ctx.Process.GetFD(simulation.VirtualFD(int32(ctx.Args[0])))
+	if ok && e.Hold != nil {
+		s.serveHeldStat(ctx, regs, e.Hold, ctx.Args[1], false)
+		return
+	}
 	if !ok || e.VFSPath == "" {
 		return
 	}

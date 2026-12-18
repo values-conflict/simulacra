@@ -76,84 +76,116 @@ func serveMemOp(v *vfs.VirtualFS, opts vfs.ResolveOpts, umask uint32, op memOp) 
 	if err != nil {
 		return err != syscall.EROFS, errnoOf(err)
 	}
-	r := e.Entry
-	owner := creds.EUID == 0 || creds.EUID == r.UID
 	// the entry is the tree's own before it is changed: a copy is made of one that is a layer's below
 	own := func() syscall.Errno { return errnoOf(v.CopyUpToTree(e)) }
+	errno, handled = changeAttributes(creds, e.Entry, pathTarget{e.Mem, e.Rel}, own, op)
+	return handled, errno
+}
+
+// attributeTarget is what an attribute of a file of a tree is changed on: an entry found by its name, or a file a handle holds.
+type attributeTarget interface {
+	Chmod(perm uint32) error
+	Chown(uid, gid uint32) error
+	Utimens(atime, mtime *time.Time) error
+	Truncate(size int64) error
+	Setxattr(name string, value []byte, flags int) error
+	Removexattr(name string) error
+}
+
+// pathTarget is the entry at rel of a tree.
+type pathTarget struct {
+	tree *mem.Backend
+	rel  string
+}
+
+func (t pathTarget) Chmod(perm uint32) error     { return t.tree.Chmod(t.rel, perm) }
+func (t pathTarget) Chown(uid, gid uint32) error { return t.tree.Chown(t.rel, uid, gid) }
+func (t pathTarget) Utimens(atime, mtime *time.Time) error {
+	return t.tree.Utimens(t.rel, atime, mtime)
+}
+func (t pathTarget) Truncate(size int64) error     { return t.tree.Truncate(t.rel, size) }
+func (t pathTarget) Removexattr(name string) error { return t.tree.Removexattr(t.rel, name) }
+func (t pathTarget) Setxattr(name string, v []byte, f int) error {
+	return t.tree.Setxattr(t.rel, name, v, f)
+}
+
+// changeAttributes does the op that changes what a file is (its mode, owner, times, size or extended attributes) as the rules say it may be, for a guest with credentials creds: r says what the file is now, t is where the change is made, and own makes the file the tree's own first, if it is one of a layer's below (nothing to do for a file a handle holds).  handled is false for an op that is not one of those.
+func changeAttributes(creds *vfs.Creds, r *vfs.Resolved, t attributeTarget, own func() syscall.Errno, op memOp) (errno syscall.Errno, handled bool) {
+	owner := creds.EUID == 0 || creds.EUID == r.UID
 	switch op.kind {
 	case opChmod:
 		if !owner {
-			return true, syscall.EPERM
+			return syscall.EPERM, true
 		}
 		if r.Mode&unix.S_IFMT == unix.S_IFLNK { // a link has no mode of its own to change
-			return true, syscall.EOPNOTSUPP
+			return syscall.EOPNOTSUPP, true
 		}
 		mode := op.mode & 0o7777
 		if creds.EUID != 0 && creds.EGID != r.GID && !inGroups(creds, r.GID) {
 			mode &^= unix.S_ISGID // a group the caller is not in does not get its bit
 		}
 		if errno := own(); errno != 0 {
-			return true, errno
+			return errno, true
 		}
-		return true, errnoOf(e.Mem.Chmod(e.Rel, mode))
+		return errnoOf(t.Chmod(mode)), true
 	case opChown:
 		if errno := mayChown(creds, r, op.uid, op.gid); errno != 0 {
-			return true, errno
+			return errno, true
 		}
 		if errno := own(); errno != 0 {
-			return true, errno
+			return errno, true
 		}
-		if err := e.Mem.Chown(e.Rel, op.uid, op.gid); err != nil { // coverage exception: the entry was found a moment ago
-			return true, errnoOf(err)
+		if err := t.Chown(op.uid, op.gid); err != nil { // coverage exception: the entry was found a moment ago
+			return errnoOf(err), true
 		}
 		if r.Mode&unix.S_IFMT == unix.S_IFREG && r.Mode&(unix.S_ISUID|unix.S_ISGID) != 0 && (op.uid != ^uint32(0) || op.gid != ^uint32(0)) {
-			return true, errnoOf(e.Mem.Chmod(e.Rel, r.Mode&0o7777&^(unix.S_ISUID|unix.S_ISGID))) // a change of owner takes the setuid and setgid bits away
+			return errnoOf(t.Chmod(r.Mode & 0o7777 &^ (unix.S_ISUID | unix.S_ISGID))), true // a change of owner takes the setuid and setgid bits away
 		}
-		return true, 0
+		return 0, true
 	case opUtimens:
 		now := op.times == nil || op.times[0] == nil && op.times[1] == nil && !op.omit[0] && !op.omit[1]
 		explicit := op.times != nil && (op.times[0] != nil || op.times[1] != nil)
 		switch {
 		case explicit && !owner:
-			return true, syscall.EPERM
+			return syscall.EPERM, true
 		case now && !owner && !r.HasAccessPerm(creds, 0o222):
-			return true, syscall.EACCES
+			return syscall.EACCES, true
 		}
 		if errno := own(); errno != 0 {
-			return true, errno
+			return errno, true
 		}
-		return true, errnoOf(utimens(e, op))
+		return errnoOf(utimens(t, op)), true
 	case opTruncate:
 		switch r.Mode & unix.S_IFMT {
 		case unix.S_IFDIR:
-			return true, syscall.EISDIR
+			return syscall.EISDIR, true
 		case unix.S_IFREG:
 		default:
-			return true, syscall.EINVAL
+			return syscall.EINVAL, true
 		}
 		if !r.HasAccessPerm(creds, 0o222) {
-			return true, syscall.EACCES
+			return syscall.EACCES, true
 		}
 		if op.length < 0 {
-			return true, syscall.EINVAL
+			return syscall.EINVAL, true
 		}
 		if errno := own(); errno != 0 {
-			return true, errno
+			return errno, true
 		}
-		return true, errnoOf(e.Mem.Truncate(e.Rel, op.length))
+		return errnoOf(t.Truncate(op.length)), true
 	case opSetxattr, opRemovexattr:
 		if errno := mayChangeXattr(creds, r, op.name); errno != 0 {
-			return true, errno
+			return errno, true
 		}
 		if errno := own(); errno != 0 {
-			return true, errno
+			return errno, true
 		}
 		if op.kind == opRemovexattr {
-			return true, errnoOf(e.Mem.Removexattr(e.Rel, op.name))
+			return errnoOf(t.Removexattr(op.name)), true
 		}
-		return true, errnoOf(e.Mem.Setxattr(e.Rel, op.name, op.value, int(op.flags)))
+		return errnoOf(t.Setxattr(op.name, op.value, int(op.flags))), true
 	}
-	return false, 0 // coverage exception: every kind is handled above
+	return 0, false // coverage exception: every kind that is not for a name is handled above
 }
 
 // errnoOf is the errno of an error of the tree, or of the virtual filesystem.
@@ -222,8 +254,8 @@ func mayChangeXattr(creds *vfs.Creds, r *vfs.Resolved, name string) syscall.Errn
 	return syscall.EOPNOTSUPP
 }
 
-// utimens sets the times of e as op says: now, the times given, or what is not to be changed.
-func utimens(e *vfs.MemEntry, op memOp) error {
+// utimens sets the times of t as op says: now, the times given, or what is not to be changed.
+func utimens(t attributeTarget, op memOp) error {
 	var atime, mtime *time.Time
 	if op.times == nil {
 		now := time.Now()
@@ -237,7 +269,7 @@ func utimens(e *vfs.MemEntry, op memOp) error {
 	if op.omit[1] {
 		mtime = nil
 	}
-	return e.Mem.Utimens(e.Rel, atime, mtime)
+	return t.Utimens(atime, mtime)
 }
 
 // makeEntry makes a directory, a special file or a symbolic link at op.path, in the directory it names.
@@ -444,15 +476,15 @@ func renameEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscal
 	return true, 0
 }
 
-// memXattr answers a read of the extended attributes of an entry of an in-memory layer, which has no file of the host to ask: the user attributes of what the caller may read, and the rest for root alone.
-func (s *supervisor) memXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *vfs.Resolved, c xattrCall) {
+// memXattr answers a read of the extended attributes of an entry of an in-memory layer, which has no file of the host to ask: the user attributes of what the caller may read, and the rest for root alone.  r says what the file is, and list and get ask the tree for its attributes.
+func (s *supervisor) memXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *vfs.Resolved, c xattrCall, list func() ([]string, error), get func(name string) ([]byte, error)) {
 	creds := toVFSCreds(ctx.Process.Creds())
 	fail := func(errno syscall.Errno) { s.intercept(ctx.Thread, regs, negErrno(errno)) }
 	visible := func(name string) bool {
 		return strings.HasPrefix(name, "user.") && r.HasAccessPerm(creds, 0o444) || creds.EUID == 0
 	}
 	if c.list {
-		names, err := r.Mem.Listxattr(r.Rel)
+		names, err := list()
 		if err != nil {
 			fail(errnoOf(err))
 			return
@@ -481,7 +513,7 @@ func (s *supervisor) memXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *v
 		fail(syscall.ENODATA)
 		return
 	}
-	value, err := r.Mem.Getxattr(r.Rel, name)
+	value, err := get(name)
 	if err != nil {
 		fail(errnoOf(err))
 		return

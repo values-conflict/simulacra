@@ -82,7 +82,7 @@ func clearPending(thread *simulation.TracedThread) {
 	thread.HasPendingRaxRewrite = false
 	thread.PendingWrites = nil
 	thread.ClearPendingOpenState()
-	thread.MemSync, thread.MemSyncRel = nil, ""
+	thread.MemSyncHold = nil
 	thread.HasSavedNumberReg = false
 	releaseScratch(thread)
 	thread.PendingDupIsNew = false

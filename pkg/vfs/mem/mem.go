@@ -630,27 +630,34 @@ func (b *Backend) reparent(oldDir, newDir, a, c *node) {
 	}
 }
 
-// Chmod sets the permission bits (and the setuid, setgid and sticky bits) of the node at p.
-func (b *Backend) Chmod(p string, perm uint32) error {
+// onPath runs f on the node at p, under the backend's lock.
+func (b *Backend) onPath(p string, f func(n *node) error) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	n, err := b.lookup(p)
 	if err != nil {
 		return err
 	}
+	return f(n)
+}
+
+// on runs f on the node the handle holds, under the backend's lock: whatever name it has now, or none.
+func (h *Handle) on(f func(n *node) error) error {
+	h.b.mu.Lock()
+	defer h.b.mu.Unlock()
+	if err := h.live(); err != nil {
+		return err
+	}
+	return f(h.n)
+}
+
+func (b *Backend) chmod(n *node, perm uint32) error {
 	n.mode = n.mode&unix.S_IFMT | perm&0o7777
 	b.touch(n, false)
 	return nil
 }
 
-// Chown sets the owner and group of the node at p; ^uint32(0) leaves the one it is given for as it was.
-func (b *Backend) Chown(p string, uid, gid uint32) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	n, err := b.lookup(p)
-	if err != nil {
-		return err
-	}
+func (b *Backend) chown(n *node, uid, gid uint32) error {
 	if uid != ^uint32(0) {
 		n.uid = uid
 	}
@@ -661,14 +668,7 @@ func (b *Backend) Chown(p string, uid, gid uint32) error {
 	return nil
 }
 
-// Utimens sets the access and modification times of the node at p; a nil time is left as it was.
-func (b *Backend) Utimens(p string, atime, mtime *time.Time) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	n, err := b.lookup(p)
-	if err != nil {
-		return err
-	}
+func (b *Backend) utimens(n *node, atime, mtime *time.Time) error {
 	b.sync(n) // what the file has had done to it so far is before this
 	if atime != nil {
 		n.atime = *atime
@@ -680,25 +680,12 @@ func (b *Backend) Utimens(p string, atime, mtime *time.Time) error {
 	return nil
 }
 
-// Setxattr flags, as setxattr(2) has them.
-const (
-	XattrCreate  = 1
-	XattrReplace = 2
-)
-
-// Setxattr sets the extended attribute name of the node at p.
-func (b *Backend) Setxattr(p, name string, value []byte, flags int) error {
+func (b *Backend) setxattr(n *node, name string, value []byte, flags int) error {
 	if name == "" || len(name) > xattrNameMax {
 		return syscall.ERANGE
 	}
 	if len(value) > xattrSizeMax {
 		return syscall.E2BIG
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	n, err := b.lookup(p)
-	if err != nil {
-		return err
 	}
 	_, had := n.xattrs[name]
 	switch {
@@ -715,14 +702,16 @@ func (b *Backend) Setxattr(p, name string, value []byte, flags int) error {
 	return nil
 }
 
-// Getxattr is the value of the extended attribute name of the node at p.
-func (b *Backend) Getxattr(p, name string) ([]byte, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	n, err := b.lookup(p)
-	if err != nil {
-		return nil, err
+func (b *Backend) removexattr(n *node, name string) error {
+	if _, ok := n.xattrs[name]; !ok {
+		return syscall.ENODATA
 	}
+	delete(n.xattrs, name)
+	b.touch(n, false)
+	return nil
+}
+
+func getxattr(n *node, name string) ([]byte, error) {
 	v, ok := n.xattrs[name]
 	if !ok {
 		return nil, syscall.ENODATA
@@ -730,36 +719,93 @@ func (b *Backend) Getxattr(p, name string) ([]byte, error) {
 	return append([]byte(nil), v...), nil
 }
 
-// Listxattr is the names of the extended attributes of the node at p, in order.
-func (b *Backend) Listxattr(p string) ([]string, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	n, err := b.lookup(p)
-	if err != nil {
-		return nil, err
-	}
+func listxattr(n *node) []string {
 	names := make([]string, 0, len(n.xattrs))
 	for name := range n.xattrs {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	return names, nil
+	return names
+}
+
+// Setxattr flags, as setxattr(2) has them.
+const (
+	XattrCreate  = 1
+	XattrReplace = 2
+)
+
+// Chmod sets the permission bits (and the setuid, setgid and sticky bits) of the node at p.
+func (b *Backend) Chmod(p string, perm uint32) error {
+	return b.onPath(p, func(n *node) error { return b.chmod(n, perm) })
+}
+
+// Chown sets the owner and group of the node at p; ^uint32(0) leaves the one it is given for as it was.
+func (b *Backend) Chown(p string, uid, gid uint32) error {
+	return b.onPath(p, func(n *node) error { return b.chown(n, uid, gid) })
+}
+
+// Utimens sets the access and modification times of the node at p; a nil time is left as it was.
+func (b *Backend) Utimens(p string, atime, mtime *time.Time) error {
+	return b.onPath(p, func(n *node) error { return b.utimens(n, atime, mtime) })
+}
+
+// Setxattr sets the extended attribute name of the node at p.
+func (b *Backend) Setxattr(p, name string, value []byte, flags int) error {
+	return b.onPath(p, func(n *node) error { return b.setxattr(n, name, value, flags) })
+}
+
+// Getxattr is the value of the extended attribute name of the node at p.
+func (b *Backend) Getxattr(p, name string) (v []byte, err error) {
+	err = b.onPath(p, func(n *node) (err error) { v, err = getxattr(n, name); return })
+	return v, err
+}
+
+// Listxattr is the names of the extended attributes of the node at p, in order.
+func (b *Backend) Listxattr(p string) (names []string, err error) {
+	err = b.onPath(p, func(n *node) error { names = listxattr(n); return nil })
+	return names, err
 }
 
 // Removexattr removes the extended attribute name from the node at p.
 func (b *Backend) Removexattr(p, name string) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	n, err := b.lookup(p)
-	if err != nil {
-		return err
-	}
-	if _, ok := n.xattrs[name]; !ok {
-		return syscall.ENODATA
-	}
-	delete(n.xattrs, name)
-	b.touch(n, false)
-	return nil
+	return b.onPath(p, func(n *node) error { return b.removexattr(n, name) })
+}
+
+// Chmod is Backend.Chmod of the file the handle holds, whatever name it has now, or none.
+func (h *Handle) Chmod(perm uint32) error {
+	return h.on(func(n *node) error { return h.b.chmod(n, perm) })
+}
+
+// Chown is Backend.Chown of the file the handle holds.
+func (h *Handle) Chown(uid, gid uint32) error {
+	return h.on(func(n *node) error { return h.b.chown(n, uid, gid) })
+}
+
+// Utimens is Backend.Utimens of the file the handle holds.
+func (h *Handle) Utimens(atime, mtime *time.Time) error {
+	return h.on(func(n *node) error { return h.b.utimens(n, atime, mtime) })
+}
+
+// Setxattr is Backend.Setxattr of the file the handle holds.
+func (h *Handle) Setxattr(name string, value []byte, flags int) error {
+	return h.on(func(n *node) error { return h.b.setxattr(n, name, value, flags) })
+}
+
+// Getxattr is Backend.Getxattr of the file the handle holds.
+func (h *Handle) Getxattr(name string) (v []byte, err error) {
+	err = h.on(func(n *node) (err error) { v, err = getxattr(n, name); return })
+	return v, err
+}
+
+// Listxattr is Backend.Listxattr of the file the handle holds.
+func (h *Handle) Listxattr() (names []string, err error) {
+	err = h.on(func(n *node) error { names = listxattr(n); return nil })
+	return names, err
+}
+
+// Removexattr is Backend.Removexattr of the file the handle holds.
+func (h *Handle) Removexattr(name string) error {
+	return h.on(func(n *node) error { return h.b.removexattr(n, name) })
 }
 
 // Usage is the bytes the regular files hold, and the limit they may (zero for none).  A file a guest has open and writes through is asked what size it is now.

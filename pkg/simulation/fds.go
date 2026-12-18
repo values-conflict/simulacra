@@ -1,11 +1,17 @@
 package simulation
 
-// Operations on a process's descriptor table, which keep the reference counts of directory listing cursors.
+// Operations on a process's descriptor table, which keep the reference counts of what its entries refer to: directory listing cursors, and holds on the files of in-memory trees.
+
+// ReleaseEntry lets go of what the descriptor of e refers to, which is to say that it is gone.
+func (s *Simulation) ReleaseEntry(e FDEntry) {
+	s.ReleaseDirCursor(e.DirCursorKey)
+	e.Hold.Release()
+}
 
 // CloseFD forgets the descriptor fd.
 func (s *Simulation) CloseFD(p *Process, fd VirtualFD) {
 	if e, ok := p.GetFD(fd); ok {
-		s.ReleaseDirCursor(e.DirCursorKey)
+		s.ReleaseEntry(e)
 		p.DeleteFD(fd)
 	}
 }
@@ -37,6 +43,9 @@ func (s *Simulation) CopyFD(p *Process, src, dst VirtualFD) {
 	if ok && e.DirCursorKey != 0 && !s.DirCursorRef(e.DirCursorKey) {
 		e.DirCursorKey = 0
 	}
+	if ok {
+		e.Hold.retain()
+	}
 	s.CloseFD(p, dst)
 	if ok {
 		e.HostFD = int(dst)
@@ -51,6 +60,9 @@ func (s *Simulation) UnshareFDs(p *Process) {
 		for _, key := range own.cursorKeys() {
 			s.DirCursorRef(key)
 		}
+		for _, hold := range own.holds() {
+			hold.retain()
+		}
 	}
 }
 
@@ -59,6 +71,9 @@ func (s *Simulation) ReleaseFDs(p *Process) {
 	if p.fds.drop() {
 		for _, key := range p.fds.cursorKeys() {
 			s.ReleaseDirCursor(key)
+		}
+		for _, hold := range p.fds.holds() {
+			hold.Release()
 		}
 	}
 }
