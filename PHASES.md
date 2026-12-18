@@ -212,9 +212,7 @@ Implementation -- see DESIGN.md §Architectures and ABIs:
 
 **Goal:** `simulacra run --in-memory sh -c 'echo hi > /out; cat /out'` round-trips entirely in RAM -- reads still fall through to the host lower, and nothing is written to host disk.
 
-**Blocking decisions (must be settled before implementing this phase; each is tracked in TODO.md as its canonical open question):**
-
-1. **Descriptors the supervisor holds.**  How the guest gets one before descriptor injection (Phase 8) exists.
+**Settled decision (Tianon, 2026-12-18): descriptors the supervisor holds.**  Having the guest's kernel open the supervisor's `memfd` through `/proc` was tried first and does not work: the supervisor makes itself non-dumpable (so that a guest cannot reach its memory through `/proc/PID/mem`), and that makes `/proc/PID/fd/N` answer EACCES to the guest too (checked: the same open succeeds when the holder is dumpable, and fails when it is not).  So injection comes forward, in the form the ptrace frontend has: the supervisor runs calls in the guest at an entry stop (`inject_linux.go`) that give it the descriptor over a socket (`socket`, `connect` to one of the supervisor's own, `recvmsg` with `SCM_RIGHTS`), where `SECCOMP_IOCTL_NOTIF_ADDFD` does it for the unotify frontend (Phase 8).  The data-I/O slow path below needs none of this: a guest's `read` and `write` on an in-memory file are served by the supervisor, and the descriptor is only for what needs the kernel to hold the file (`mmap`, `sendfile`).
 
 Implementation -- see DESIGN.md for full specification:
 

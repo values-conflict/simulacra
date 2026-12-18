@@ -33,9 +33,9 @@
 
 - (Phase 4) the Residual is JSON, so it cannot record a path or attribute name that is not UTF-8, and such writes fail EILSEQ -- keep refusing them, or define an encoding for them (a format version bump)?
 
-- (Phase 3, 5) only `SECCOMP_IOCTL_NOTIF_ADDFD` hands a guest a descriptor that the supervisor holds, and it is scheduled for Phase 8, yet Phase 3 serves in-memory files from such descriptors, and Phase 5 cannot substitute the path of an `open` under `FLAG_CONTINUE` -- bring injection forward to the phase that first needs it, or avoid needing it: for Phase 3, by having the guest's kernel open the supervisor's `memfd` through `/proc` (untried), and for Phase 5, by keeping a `ptrace` stop on syscalls whose paths are substituted?
+- (Phase 5) `SECCOMP_IOCTL_NOTIF_ADDFD` cannot substitute the path of an `open` under `FLAG_CONTINUE` -- keep a `ptrace` stop on syscalls whose paths are substituted?  (The Phase 3 half of this, how a guest gets a descriptor the supervisor holds, is settled: see PHASES.md, Phase 3.)
   - injection could not serve `chdir`, `statfs`, or the extended attribute calls, whose paths are substituted too
-  - see PHASES.md, Phase 3 and Phase 5 → "Blocking decisions"
+  - see PHASES.md, Phase 5 → "Blocking decisions"
 
 - (Phase 5) under `--root` and `--overlay`, a guest can still get the host's ELF loader or `#!` interpreter run by rewriting a `memfd` between the supervisor reading it and the kernel executing it -- leave that to the Landlock backstop planned for this phase, check what was mapped after the `exec` and kill on a mismatch, or refuse to execute files the guest can write?
   - see PHASES.md, Phase 5 → "Blocking decisions"
