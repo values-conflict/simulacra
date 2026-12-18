@@ -1279,6 +1279,13 @@ int main(void) {
 	len = sizeof got;
 	CHECK(11, getsockname(srv, (struct sockaddr *)&got, &len) == 0 && named(&got, len, "/mnt/srv"));
 
+	// a buffer that is too small is filled as far as it goes, and the length is that of the whole
+	char small[8];
+	memset(small, 'Z', sizeof small);
+	len = 5;
+	CHECK(30, getsockname(srv, (struct sockaddr *)small, &len) == 0 && len == offsetof(struct sockaddr_un, sun_path) + strlen("/mnt/srv") + 1);
+	CHECK(31, memcmp(small + 2, "/mn", 3) == 0 && small[5] == 'Z');
+
 	// a name that is relative is told as it was given
 	CHECK(12, chdir("/mnt") == 0);
 	struct sockaddr_un rel = addr("rel.sock");
@@ -1301,14 +1308,13 @@ int main(void) {
 	len = sizeof got;
 	CHECK(24, getsockname(s, (struct sockaddr *)&got, &len) == 0 && named(&got, len, "/mnt/srv"));
 
-	// a buffer that is too small is filled as far as it goes, and the length is that of the whole
-	char small[8];
+	// with another socket bound, the beginning of a path that is cut short is not which of them it is, and is not left as the host's
 	memset(small, 'Z', sizeof small);
 	len = 5;
-	CHECK(30, getsockname(srv, (struct sockaddr *)small, &len) == 0 && len == offsetof(struct sockaddr_un, sun_path) + strlen("/mnt/srv") + 1);
-	CHECK(31, memcmp(small + 2, "/mn", 3) == 0 && small[5] == 'Z');
+	CHECK(33, getsockname(srv, (struct sockaddr *)small, &len) == 0 && memchr(small + 2, 'Z', 3) == NULL && memcmp(small + 2, "/tm", 3) != 0 && small[5] == 'Z');
+	memset(small, 'Z', sizeof small);
 	len = 0;
-	CHECK(32, getsockname(srv, (struct sockaddr *)small, &len) == 0 && small[2] == '/' && small[5] == 'Z'); // room for nothing: nothing is written (and the length is the kernel's, since there is no address to tell it by)
+	CHECK(32, getsockname(srv, (struct sockaddr *)small, &len) == 0 && small[2] == 'Z' && small[5] == 'Z'); // room for nothing: nothing is written (and the length is the kernel's, since there is no address to tell it by)
 
 	// datagrams say who sent them, by recvfrom and by recvmsg
 	struct sockaddr_un da = addr("/mnt/dgram"), sa = addr("/mnt/sender");

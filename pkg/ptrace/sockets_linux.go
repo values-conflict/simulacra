@@ -170,7 +170,12 @@ func (s *supervisor) fixName(hostPID int, addr, lenAddr uintptr, capacity int) {
 	if !ok {
 		return
 	}
-	name, ok := s.backings.virtual(real, told > got)
+	name, ok, ambiguous := s.backings.virtual(real, told > got)
+	if ambiguous {
+		// a beginning of a path of the supervisor's that cannot be told from another's is not left in the guest's buffer, which it would be a host path in
+		s.writeMem(hostPID, addr+familySize, make([]byte, got-familySize)) //nolint:errcheck // a guest that can no longer be written to is gone
+		return
+	}
 	if !ok {
 		return
 	}

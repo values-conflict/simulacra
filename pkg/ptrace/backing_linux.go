@@ -49,21 +49,29 @@ func (b *backingStore) name(host, name string) {
 	b.names[host] = name
 }
 
-// virtual is the name the guest bound the real socket at the host path by.  A path that has been cut short (a guest's buffer was too small for it) is the one it is the beginning of, if one is.
-func (b *backingStore) virtual(host string, truncated bool) (string, bool) {
+// virtual is the name the guest bound the real socket at the host path by.  A path that has been cut short (a guest's buffer was too small for it) is the one it is the beginning of, if there is exactly one: with several that begin so (the beginning is the same directory for all of them) it is not known which, and ambiguous says so.
+func (b *backingStore) virtual(host string, truncated bool) (name string, found, ambiguous bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if name, ok := b.names[host]; ok {
-		return name, true
+		return name, true, false
 	}
 	if truncated {
-		for real, name := range b.names {
+		matches := 0
+		for real, n := range b.names {
 			if len(real) > len(host) && real[:len(host)] == host {
-				return name, true
+				name, matches = n, matches+1
 			}
 		}
+		switch matches {
+		case 0:
+		case 1:
+			return name, true, false
+		default:
+			return "", false, true
+		}
 	}
-	return "", false
+	return "", false, false
 }
 
 // path is a new, short host path in the store (a unix socket address holds 107 bytes), in a directory that is made if this is the first.
@@ -93,7 +101,7 @@ func (b *backingStore) fifo() (string, error) {
 	// ISOLATION: mkfifo of a name the supervisor chose, in its own directory.
 	// Checked against: the supervisor file access rule -- the name is the store's own counter, not the guest's.
 	// Safe because: a FIFO holds no data, and it is only opened by a guest that the tree's permissions let open it.
-	if err := unix.Mkfifo(p, 0o600); err != nil {
+	if err := unix.Mkfifo(p, 0o600); err != nil { // coverage exception: a name the store just made is free, so only the disk can fail it
 		return "", err
 	}
 	return p, nil
@@ -125,13 +133,13 @@ func (b *backingStore) program(tree *mem.Backend, rel string) (string, error) {
 	// Checked against: the supervisor file access rule -- the name is the store's own counter, and what is copied into it is a file of the tree that the guest was allowed to run.
 	// Safe because: it is made with mode 0700 in a directory of mode 0700 that holds only what the supervisor made, and it goes with the supervisor, which removes the directory.
 	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o700)
-	if err != nil {
+	if err != nil { // coverage exception: as for the FIFO's
 		return "", err
 	}
 	buf := make([]byte, 128<<10)
 	for off := int64(0); ; {
 		n, rerr := h.ReadAt(buf, off)
-		if _, werr := f.Write(buf[:n]); werr != nil {
+		if _, werr := f.Write(buf[:n]); werr != nil { // coverage exception: a full disk, which no test is to fill
 			f.Close()    //nolint:errcheck // the copy failed
 			os.Remove(p) //nolint:errcheck // and is not left
 			return "", werr
