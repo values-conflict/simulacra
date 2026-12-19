@@ -23,7 +23,7 @@ e par-ln-s sh -c 'seq 1 200 | xargs -P8 -I{} ln -s g{} s{} && cat s7 s199 | tr "
 e par-rm sh -c 'ls g* | xargs -P8 rm && ls | grep -c "^g"; stat -c %h h1'
 e par-create-same-name sh -c 'for i in 1 2 3 4 5 6 7 8; do (set -C; { echo $i > one; } 2>/dev/null) & done; wait; wc -l < one'
 e par-rename-same-target sh -c 'for i in 1 2 3 4 5 6 7 8; do echo $i > t$i; done; for i in 1 2 3 4 5 6 7 8; do mv t$i target 2>/dev/null & done; wait; wc -l < target; ls t* 2>/dev/null | wc -l'
-e par-unlink-and-create sh -c 'for i in 1 2 3 4; do (j=0; while [ $j -lt 30 ]; do echo x > churn; rm -f churn; j=$((j+1)); done) & done; wait; ls churn 2>/dev/null | wc -l'
+e par-unlink-and-create sh -c 'for i in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 300 ]; do echo x > churn; rm -f churn; j=$((j+1)); done) & done; wait; ls churn 2>/dev/null | wc -l'
 e par-flock sh -c 'echo 0 > counter; for i in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 25 ]; do flock counter.lock sh -c "n=\$(cat counter); echo \$((n+1)) > counter"; j=$((j+1)); done) & done; wait; cat counter'
 e par-fifo sh -c 'mkfifo ff; exec 9<>ff; (for i in 1 2 3 4 5 6 7 8; do (seq 1 50 | sed "s/^/p$i-/" > ff) & done; wait) & head -n 400 ff | wc -l; wait'
 e par-pipelines sh -c 'for i in 1 2 3 4 5 6 7 8; do (seq 1 500 | sort -rn | head -1 > out$i) & done; wait; cat out* | sort | uniq -c | tr -s " " | tr "\n" ","'

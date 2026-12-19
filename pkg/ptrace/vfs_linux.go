@@ -351,12 +351,18 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 		if handled := s.createInMemory(ctx, regs, vpath, flags, mode, opts.Creds, opts); handled {
 			return false, guestFlags
 		}
-		var createErrno syscall.Errno
-		if made, createErrno = s.createOnHost(ctx, vpath, flags, mode, opts); createErrno != 0 {
-			return fail(createErrno)
-		}
-		if r, err = ctx.Sim.VFS.Resolve(vpath, opts); err != nil { // coverage exception: it was made a moment ago
-			return fail(vfs.ErrnoOf(err))
+		// the kernel's own make and open are one step, so a task that removes the name between this open's making it and its looking at it does not make this one fail: the name is made again (one that is removed as often as that is a few tries, and not a loop to be in for ever)
+		for attempt := 0; ; attempt++ {
+			var createErrno syscall.Errno
+			if made, createErrno = s.createOnHost(ctx, vpath, flags, mode, opts); createErrno != 0 {
+				return fail(createErrno)
+			}
+			if r, err = ctx.Sim.VFS.Resolve(vpath, opts); err == nil {
+				break
+			}
+			if errno := vfs.ErrnoOf(err); errno != syscall.ENOENT || attempt >= 50 {
+				return fail(errno)
+			}
 		}
 		if made {
 			flags &^= unix.O_EXCL // the kernel opens what is there; it is still asked to make it, which it does only if another task has removed it since (as the kernel's own make and open are one step, nothing can be between them)
