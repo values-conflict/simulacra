@@ -2,7 +2,7 @@
 
 Every place where the supervisor uses a resource of the host that guests share, or that a guest's choice could reach, carries an `// ISOLATION:` comment next to it, which says what it uses, which invariant of [DESIGN.md](DESIGN.md)'s "The Isolation Invariant" it was checked against, and why it is safe.  This file is generated from those comments by `go generate` (`gen_isolation.go`): do not edit it, change the comment.  A comment that is missing a part, or cites an invariant that DESIGN.md does not have, makes the generation fail.
 
-53 places.
+54 places.
 
 ## the isolation invariant
 
@@ -187,6 +187,10 @@ Every place where the supervisor uses a resource of the host that guests share, 
 - `pkg/ptrace/process_linux.go`, `taskGone`: read of the host's /proc for one task.
   - Checked: the path is built from the supervisor's own task table, not from guest input.
   - Safe because: nothing is modified, and nothing read reaches the guest.
+
+- `pkg/ptrace/process_linux.go`, `tracedByUs`: read of the host's /proc for one task.
+  - Checked: the path is built from a task ID that a ptrace event gave.
+  - Safe because: nothing is modified, and what is read, who traces the task, decides only whether the event is taken for a new task of the simulation.
 
 - `pkg/ptrace/proxy_linux.go`, `terminalSent`: ioctl on the supervisor's own controlling terminal.
   - Checked: the path is a constant, not guest input.

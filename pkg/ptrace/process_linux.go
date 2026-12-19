@@ -29,6 +29,31 @@ func cloneArgs(regs *ptraceRegs) (flags uint64, parentTID, childTID uintptr) {
 	return *regs.arg(0), uintptr(*regs.arg(2)), uintptr(*regs.arg(regs.cloneChildTIDArg()))
 }
 
+// tracedByUs reports whether the kernel says that a thread of this process traces the task hostTID, as every child of a traced task is from the moment it is made (TracerPid is the tracer's thread, which is a thread of this process if /proc/self/task has it).  It is true where that cannot be told (the task is gone, or /proc cannot be read), so that only a task known to be another's is refused.
+func tracedByUs(hostTID int) bool {
+	// ISOLATION: read of the host's /proc for one task.
+	// Checked against: the supervisor file access rule -- the path is built from a task ID that a ptrace event gave.
+	// Safe because: nothing is modified, and what is read, who traces the task, decides only whether the event is taken for a new task of the simulation.
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(hostTID) + "/status")
+	if err != nil {
+		return true
+	}
+	for line := range strings.Lines(string(data)) {
+		if rest, ok := strings.CutPrefix(line, "TracerPid:"); ok {
+			tracer := strings.TrimSpace(rest)
+			if _, err := strconv.Atoi(tracer); err != nil {
+				return true
+			}
+			if tracer == "0" {
+				return false
+			}
+			_, err := os.Stat("/proc/self/task/" + tracer)
+			return err == nil
+		}
+	}
+	return true
+}
+
 func tidBytes(tid simulation.VirtualPID) []byte {
 	return binary.LittleEndian.AppendUint32(nil, uint32(tid))
 }
@@ -45,6 +70,12 @@ func (s *supervisor) handleForkClone(ctx context.Context, parentHostPID int, pro
 	if childHostPID <= 0 {
 		// a task that no process is to be made for: it has no ID to be traced or waited for by, and the goroutine that would be made for it would never end, which would keep the simulation from ever being done
 		slog.Error("fork event with no child", "pid", parentHostPID, "child", childHostPID)
+		s.ptraceSyscall(parentHostPID, 0) //nolint:errcheck
+		return
+	}
+	if !tracedByUs(childHostPID) {
+		// the message of an event is the kernel's to keep for the task, and a task that is killed while it waits to be looked at (a thread that execs kills the others) reports another event, whose message this is: a task that is no child, which no event would ever end
+		slog.Error("fork event names a task that this supervisor does not trace", "pid", parentHostPID, "child", childHostPID)
 		s.ptraceSyscall(parentHostPID, 0) //nolint:errcheck
 		return
 	}
