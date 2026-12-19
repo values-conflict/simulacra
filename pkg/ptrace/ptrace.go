@@ -701,6 +701,11 @@ func (s *supervisor) handlePtraceEvent(ctx context.Context, hostPID int, proc *s
 
 	case unix.PTRACE_EVENT_EXIT:
 		s.releaseRobustOnExit(hostPID, proc, thread)
+		// A task that is killed while the supervisor is dealing with one stop goes on to its exit event without waiting to be resumed, and the resume of that stop then resumes this one: the resume here would be of whatever stop comes next, and where a thread that execs has killed the leader and taken its ID, that is the thread's, at the stop of its exec event, which it then runs on from before the supervisor has dealt with it (the exec event's message was ESRCH, the stops after it were out of step, and a thread ran on with the registers of a call that the supervisor had set for another: TestExecFromThread, now and then).  So this resumes the task only if it is, just now, in the stop of an exit event.
+		if info, err := s.ptraceGetSiginfo(hostPID); errors.Is(err, syscall.ESRCH) || err == nil && int(info.Code)>>8 != unix.PTRACE_EVENT_EXIT {
+			slog.Debug("not resuming a task that is not at its exit event", "pid", hostPID, "err", err)
+			return
+		}
 		s.ptraceCont(hostPID, 0) //nolint:errcheck
 
 	case unix.PTRACE_EVENT_VFORK_DONE:
