@@ -131,7 +131,7 @@ func (s *supervisor) openTemp(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *v
 }
 
 // openMemFile opens the regular file r of an in-memory layer as the guest's open asks, and deals with the syscall.
-func (s *supervisor) openMemFile(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *vfs.Resolved, flags int32, exclusive bool, creds *vfs.Creds) {
+func (s *supervisor) openMemFile(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *vfs.Resolved, flags int32, mode uint32, exclusive bool, creds *vfs.Creds, opts vfs.ResolveOpts) {
 	fail := func(errno syscall.Errno) {
 		s.intercept(ctx.Thread, regs, negErrno(errno))
 	}
@@ -158,6 +158,9 @@ func (s *supervisor) openMemFile(ctx *simulation.SyscallCtx, regs *ptraceRegs, r
 		dropSetID(ctx.Sim.VFS, resolveOpts(ctx.Process, true), r)
 	}
 	h, err := r.Mem.Open(r.Rel)
+	if errors.Is(err, syscall.ENOENT) && flags&unix.O_CREAT != 0 && s.createInMemory(ctx, regs, r.VPath, flags, mode, creds, opts) {
+		return // another task removed the file between the lookup and the open: an open that may make the file makes it, as the kernel's, which is one step, would
+	}
 	if err != nil {
 		fail(vfs.ErrnoOf(err))
 		return

@@ -353,7 +353,7 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 			return fail(vfs.ErrnoOf(err))
 		}
 		if made {
-			flags &^= unix.O_CREAT | unix.O_EXCL // the kernel opens what is there
+			flags &^= unix.O_EXCL // the kernel opens what is there; it is still asked to make it, which it does only if another task has removed it since (as the kernel's own make and open are one step, nothing can be between them)
 			exclusive = false
 		}
 	}
@@ -372,7 +372,7 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 		r = copied
 	}
 	if r.Mem != nil && !pathOnly && r.Mode&unix.S_IFMT == unix.S_IFREG {
-		s.openMemFile(ctx, regs, r, flags, exclusive, opts.Creds)
+		s.openMemFile(ctx, regs, r, flags, mode, exclusive, opts.Creds, opts)
 		return false, guestFlags
 	}
 	if kind := r.Mode & unix.S_IFMT; r.Synthetic && r.HostPath == "" && !pathOnly && !r.IsSymlink && kind != unix.S_IFDIR {

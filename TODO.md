@@ -91,3 +91,15 @@
   - possible future work: a synthetic `sudo`, or an injected permissive `/etc/sudoers`, via a shorthand flag
   - synthetic commands might be a good new plugin use case, especially ones that change permissions/privileges before executing, so `sudo` could be fully implemented in terms of a plugin and automatically shadow any in-`PATH` version
   - it would also be interesting if "permissive mode" were a plugin instead, so it doesn't even exist in the core binary's codepaths (feels safer for the security model)
+
+- (Phase 4) a file of a directory layer that a guest holds open and that has lost its name keeps the host's owner and mode (the guest's were recorded by name); a hold on the file by its host inode that keeps them while it is open, as a tree's file has, would do it -- worth building, or is a temporary file's owner never looked at?
+  - see DESIGN.md §Virtual Filesystem → Writes to a directory layer, and `pkg/ptrace/heldname_linux.go`
+
+- (Phase 4) a file that the host user may not read (`/etc/shadow`, `0000`) cannot be changed in an in-memory tree, since the supervisor cannot copy it (the kernel's overlayfs copies with its own rights), which `useradd` and `passwd` run into; a directory layer records the change and opens the host's file, which the host user may not open either -- is a tree that has a file that is only a record (no data) the way, or is it root's to give (Phase 6 capabilities, a helper that is setuid)?
+  - see the `layers` program of the compat test, `unreadable`
+
+- (Phase 4) `O_TMPFILE` in a directory layer is `EOPNOTSUPP`, which the libraries that ask for it (glibc's `tmpfile`, Python's `TemporaryFile`) take as the cue to make a named file and remove it; serve it from the layer when a program is found that does not fall back
+  - see DESIGN.md §Virtual Filesystem → Writes to a directory layer
+
+- (Phase 5, the first with a behavior that differs by kernel version) the UML jobs of the Tier 3 backends, which DESIGN.md names as 5.15 and 6.6: kernel.org publishes UML as source only (`make ARCH=um`, which is also how the kernel's own KUnit tests run), and 5.15 and 5.10 are end of life as of 2026-12 (the longterm kernels are 6.1, 6.6, 6.12 and 6.18); Debian has `user-mode-linux` as one deb of 36 to 41 MB, with its SHA256 in the `Packages` index (6.1 in bookworm, 6.12 in trixie), which CI could fetch and check, as it does Phase 2.875's busybox, with no kernel build, while 6.6 and 6.18 would have to be built (and cached by version).  A UML kernel is an unprivileged process whose root is a disk image or, through hostfs, a host directory (not checked: whether Debian's has hostfs built in).  Which versions, and may CI fetch them from Debian?  Recommended: nothing until a phase has a behavior to compare across versions, then Debian's 6.1 and 6.12 for free, and a built 6.6 only if something falls between them; 5.15 is end of life, so the design's name for it wants replacing
+  - see DESIGN.md §Testing Strategy → Backend implementations, and the CI backends lines of PHASES.md

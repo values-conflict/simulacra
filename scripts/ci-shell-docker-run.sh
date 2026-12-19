@@ -42,8 +42,10 @@ set -Eeuo pipefail
 #                        SIMULACRA_CI_UID and SIMULACRA_CI_GID set them to
 #                        reproduce a run
 #
-# Future levels (not yet runnable in CI): "Maximal simulation lockdown"
-# needs `simulacra operator seccomp-profile` (Phase 5); `docker-unconfined`
+# Future levels (not yet runnable in CI): `docker-max-simulation`, SECURITY.md's
+# "Maximal simulation lockdown" (--cap-add SYS_ADMIN --cap-add NET_RAW, as root:
+# Phase 4.5's tier 1 needs the capability, and the seccomp profile of
+# `simulacra operator seccomp-profile` comes with Phase 5); `docker-unconfined`
 # (--security-opt seccomp=unconfined) is trivial to add when it earns it.
 
 mode="${1:?usage: ci-shell-docker-run.sh <docker-...> [step script]}"

@@ -40,6 +40,12 @@ var toolsSource string
 //go:embed testdata/dev.sh
 var devSource string
 
+//go:embed testdata/par.sh
+var parSource string
+
+//go:embed testdata/pkg.sh
+var pkgSource string
+
 //go:embed testdata/walk.c
 var walkSource string
 
@@ -56,15 +62,23 @@ var knownDifferences = map[string]map[string]map[string]string{
 	},
 	// what a layer over another is, which a copy of the tree on the host is not: these are the ways that an overlay differs from the filesystem it is over, and the ones of the supervisor not being the host's root
 	"layers": {
-		"in-memory": merge(overlayDifferences(), map[string]string{
+		"in-memory": merge(overlayDifferences(), unlessRoot(map[string]string{
 			"chmod-lower-no-access": unreadable,
 			"open-after-chmod":      unreadable,
 			"after ./mode0":         unreadable,
-		}),
-		"directory-layer": merge(overlayDifferences(), map[string]string{
+		})),
+		"directory-layer": merge(overlayDifferences(), unlessRoot(map[string]string{
 			"open-after-chmod": "the guest's record gives the file a mode that its user may read, and the host's file is still one that the host user may not: the kernel is asked to open the host's",
-		}),
+		})),
 	},
+}
+
+// unlessRoot is the differences that only a user who is not root has: root reads every file, and so does a supervisor that is root (the docker-default leg of CI runs the test as root, which is also what compares virtual root with a real one).
+func unlessRoot(m map[string]string) map[string]string {
+	if os.Getuid() == 0 {
+		return nil
+	}
+	return m
 }
 
 func initHasNoParent() map[string]string {
@@ -315,6 +329,7 @@ func TestProcesses(t *testing.T) {
 // The tools script runs what people run to work with files (cp, mv, ln, rm, tar, find, install, touch, chmod, sed, the shell itself), and says what each did: the tools of the host, under simulacra, see what the kernel they were made for would show them.
 func TestTools(t *testing.T) {
 	dir := t.TempDir()
+	supervisable.Require(t, "sh") // a script is run by the host's shell, which a 32-bit build cannot supervise
 	script := filepath.Join(dir, "tools")
 	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+toolsSource), 0o755); err != nil {
 		t.Fatal(err)
@@ -324,7 +339,11 @@ func TestTools(t *testing.T) {
 
 // The dev script runs what a developer runs: git (a repository made, changed, branched, merged, packed and cloned), a C compiler by hand and under make, and perl and gzip on what they made.
 func TestDeveloperTools(t *testing.T) {
+	if testing.Short() {
+		t.Skip("git, a compiler and make take minutes on the emulated machine: run without -short")
+	}
 	dir := t.TempDir()
+	supervisable.Require(t, "sh") // a script is run by the host's shell, which a 32-bit build cannot supervise
 	script := filepath.Join(dir, "dev")
 	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+devSource), 0o755); err != nil {
 		t.Fatal(err)
@@ -335,6 +354,41 @@ func TestDeveloperTools(t *testing.T) {
 		}
 	}
 	compare(t, "dev", script, simulacraCommand(t, dir), "")
+}
+
+// The par script has several tasks work in one directory at the same time: make, append to, move, link and remove files, make the same directory, take a lock, pass lines through a FIFO, read a tree, and build thirty files with make -j8.  What is printed is what has to be so, whatever the order they ran in.
+func TestParallelWork(t *testing.T) {
+	if testing.Short() {
+		t.Skip("eight tasks and a build take minutes on the emulated machine: run without -short")
+	}
+	dir := t.TempDir()
+	supervisable.Require(t, "sh") // a script is run by the host's shell, which a 32-bit build cannot supervise
+	script := filepath.Join(dir, "par")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+parSource), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"cc", "make", "flock", "xargs", "mkfifo"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("no %s", tool)
+		}
+	}
+	compare(t, "par", script, simulacraCommand(t, dir), "")
+}
+
+// The pkg script builds a package with dpkg-deb, installs it into a root of its own, queries it, and removes and purges it: the package tools use the database they keep, lock files, renames, links, modes and the scripts of the package.
+func TestPackageTools(t *testing.T) {
+	dir := t.TempDir()
+	supervisable.Require(t, "sh") // a script is run by the host's shell, which a 32-bit build cannot supervise
+	script := filepath.Join(dir, "pkg")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+pkgSource), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"dpkg", "dpkg-deb"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("no %s", tool)
+		}
+	}
+	compare(t, "pkg", script, simulacraCommand(t, dir), "")
 }
 
 // The walk program says what is in the trees of the host that a guest sees through a layer: the type, mode, link count, owner, size and time of each, and where its links lead.
