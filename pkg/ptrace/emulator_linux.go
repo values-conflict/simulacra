@@ -166,8 +166,10 @@ func (s *supervisor) retryExec(hostPID int, thread *simulation.TracedThread, reg
 	*regs.arg(retry.PathArg), *regs.arg(retry.PathArg + 1) = uint64(retry.Path), uint64(retry.Argv)
 	regs.rearm()
 	regs.setPC(regs.pc() - regs.syscallLen())
+	s.blockSignals(hostPID, thread)
 	if err := s.ptraceSetRegs(hostPID, regs); err != nil {
 		slog.Error("PTRACE_SETREGS to run an emulator", "pid", hostPID, "err", err)
+		s.unblockSignals(hostPID, thread)
 		return false
 	}
 	thread.Exec, thread.ReplayEntry = retry.Exec, true

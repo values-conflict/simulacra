@@ -79,8 +79,10 @@ func (s *supervisor) closeProgramFD(hostPID int, thread *simulation.TracedThread
 		return false
 	}
 	next.setPC(next.pc() - next.syscallLen())
+	s.blockSignals(hostPID, thread)
 	if err := s.ptraceSetRegs(hostPID, &next); err != nil { // coverage exception: the task was killed while stopped
 		slog.Debug("PTRACE_SETREGS to close a program's descriptor", "pid", hostPID, "err", err)
+		s.unblockSignals(hostPID, thread)
 		thread.HasPendingRaxRewrite = false
 		return false
 	}

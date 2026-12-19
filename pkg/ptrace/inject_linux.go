@@ -5,8 +5,10 @@
 package ptrace
 
 import (
+	"errors"
 	"log/slog"
 	"syscall"
+	"unsafe"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"golang.org/x/sys/unix"
@@ -92,14 +94,58 @@ func (s *supervisor) runInjection(hostPID int, thread *simulation.TracedThread, 
 	if !in.loadCall(&next) {
 		return false
 	}
+	s.blockSignals(hostPID, thread)
 	if err := s.ptraceSetRegs(hostPID, &next); err != nil {
 		slog.Error("PTRACE_SETREGS for injection", "pid", hostPID, "err", err)
+		s.unblockSignals(hostPID, thread)
 		return false
 	}
 	s.injections.Store(hostPID, in)
 	thread.AwaitingPassthroughExit = true
 	s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 	return true
+}
+
+// blockSignals blocks every signal of the task, for as long as the supervisor has it run calls of its own by rewinding it onto its syscall instruction.  The kernel takes a signal as a task returns to user mode, which is after the registers are set and before the instruction that uses them, and a handler that ran there would make syscalls that the supervisor would take for those of its own call, and end with an rt_sigreturn that puts the registers back: the exit stop of that was once taken for the exit of an injected connect, and the call that ran next was whatever the stale registers named (found on the emulated arm64 machine, whose Go guests are sent preemption signals often).  A blocked signal is not lost, but waits in the kernel, to be taken when the task's own mask is put back, at the entry stop of the syscall that is run again (endWindow).
+func (s *supervisor) blockSignals(hostPID int, thread *simulation.TracedThread) {
+	if thread.SigmaskSaved {
+		return // already: a replay that follows calls, or another rewind in the same window
+	}
+	var own, all uint64 = 0, ^uint64(0)
+	if err := s.sigmask(unix.PTRACE_GETSIGMASK, hostPID, &own); err != nil {
+		return // gone, or a kernel without the request (3.11): the window is open, as it was
+	}
+	if err := s.sigmask(unix.PTRACE_SETSIGMASK, hostPID, &all); err != nil { // coverage exception: the task was killed while stopped
+		return
+	}
+	thread.SavedSigmask, thread.SigmaskSaved = own, true
+}
+
+// unblockSignals puts the mask the task had back.
+func (s *supervisor) unblockSignals(hostPID int, thread *simulation.TracedThread) {
+	if !thread.SigmaskSaved {
+		return
+	}
+	thread.SigmaskSaved = false
+	mask := thread.SavedSigmask
+	if err := s.sigmask(unix.PTRACE_SETSIGMASK, hostPID, &mask); err != nil && !errors.Is(err, syscall.ESRCH) { // coverage exception: only a task that is gone gives an error
+		slog.Error("cannot put a task's signal mask back", "pid", hostPID, "err", err)
+	}
+}
+
+// endWindow is called at a stop of the task that is not in the middle of a sequence of injected calls: if the task was set to run a syscall of the supervisor's, it is that syscall's entry stop (or, if the sequence was given up, the next one), and the signals the task blocked itself are all that are blocked from here.
+func (s *supervisor) endWindow(hostPID int, thread *simulation.TracedThread) {
+	if _, injecting := s.injections.Load(hostPID); !injecting {
+		s.unblockSignals(hostPID, thread)
+	}
+}
+
+// sigmask runs PTRACE_GETSIGMASK or PTRACE_SETSIGMASK on a task's mask, which the kernel's sigset_t makes eight bytes.
+func (s *supervisor) sigmask(op uintptr, hostPID int, mask *uint64) error {
+	return s.sendPtraceReq(ptraceReq{
+		op: op, pid: hostPID, addr: 8, dataPtr: unsafe.Pointer(mask),
+		resultCh: make(chan error, 1),
+	})
 }
 
 // resumeReplay lets the entry stop of a syscall that is run again go by to its exit stop without looking at it again: it is not the guest's, but the supervisor's, to run as it set it up.

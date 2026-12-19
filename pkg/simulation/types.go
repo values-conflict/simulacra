@@ -365,6 +365,9 @@ type TracedThread struct {
 	ProgramFD *ProgramDescriptor
 	// ReplayEntry is set when the entry stop that comes next is a syscall the supervisor has dealt with already, run again after calls it injected, or a retry of it: it is not the guest's own to be looked at again.
 	ReplayEntry bool
+	// SavedSigmask is the set of signals the task blocked before the supervisor blocked them all, which it does from the time it sets the registers of a task to run a syscall of its own by rewinding it, to the entry stop of the syscall that is run again (SigmaskSaved is false when the mask is the task's own).  A signal is taken as the task returns to user mode, between those two, and a handler that ran there would make syscalls the supervisor takes for its own call's, and put the registers back by a sigreturn: the signal waits, in the kernel, until the mask is the task's again.
+	SavedSigmask uint64
+	SigmaskSaved bool
 
 	// PendingWait is set while a wait4 or waitid passthrough is in flight (nil otherwise).
 	PendingWait *PendingWait

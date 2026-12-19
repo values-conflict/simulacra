@@ -747,7 +747,11 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 		*regs.arg(thread.RestartArg.Index) = thread.RestartArg.Value
 		thread.HasRestartArg = false
 	}
-	if s.injectionEntry(hostPID, thread) || s.resumeReplay(hostPID, thread) {
+	if s.injectionEntry(hostPID, thread) {
+		return
+	}
+	s.endWindow(hostPID, thread)
+	if s.resumeReplay(hostPID, thread) {
 		return
 	}
 	if !known {
@@ -811,6 +815,7 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 	if s.injectionExit(hostPID) {
 		return
 	}
+	s.endWindow(hostPID, thread)
 
 	regs, err := s.ptraceGetRegs(hostPID)
 	if err != nil {
