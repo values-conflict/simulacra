@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // a write is made to the file as it is now: what others did to other paths is adopted first, so it survives
@@ -228,7 +229,7 @@ func TestFailedPersistRestoresTheRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.entries["/caf\xe9"] = &ResidualRecord{} // cannot be written, so nothing can
+	r.entries["/unwritable"] = unencodable() // cannot be written, so nothing can
 	if err := r.Set("/a", &ResidualRecord{UID: uintp(2)}); err == nil {
 		t.Fatal("expected a failure")
 	}
@@ -267,8 +268,7 @@ func TestUnstorableNames(t *testing.T) {
 		errno syscall.Errno
 	}{
 		{"relative path", "a", &ResidualRecord{}, syscall.EINVAL},
-		{"path not UTF-8", "/caf\xe9", &ResidualRecord{}, syscall.EILSEQ},
-		{"attribute name not UTF-8", "/a", &ResidualRecord{Xattrs: map[string][]byte{"user.\xff": nil}}, syscall.EILSEQ},
+		{"raw attribute names, which are the file's alone", "/a", &ResidualRecord{XattrsRaw: map[string][]byte{"dXNlci__": nil}}, syscall.EINVAL},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -294,7 +294,7 @@ func TestUnencodableStateIsNotWritten(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.entries["/caf\xe9"] = &ResidualRecord{}
+	r.entries["/unwritable"] = unencodable()
 	if err := r.Save(); !errors.Is(err, syscall.EIO) {
 		t.Errorf("Save = %v, want EIO", err)
 	}
@@ -317,6 +317,13 @@ func TestLoadIsStrict(t *testing.T) {
 		{"repeated attribute", `{"version":1,"/a":{"xattrs":{"user.a":null,"user.a":null}}}`, `duplicate object member name "user.a"`},
 		{"repeated version", `{"version":2,"version":1}`, `duplicate object member name "version"`},
 		{"not UTF-8", "{\"version\":1,\"/caf\xe9\":{}}", "UTF-8"},
+		{"a raw path that is not base64", `{"version":1,"raw":{"!!":{}}}`, "is not base64"},
+		{"a raw path that is UTF-8", `{"version":1,"raw":{"L2E":{}}}`, "UTF-8 and so is not written raw"},
+		{"a raw path that is not absolute", `{"version":1,"raw":{"_w":{}}}`, "is not an absolute path"},
+		{"a raw entry that is null", `{"version":1,"raw":{"L2NhZv8":null}}`, "is null"},
+		{"a raw attribute name that is UTF-8", `{"version":1,"/a":{"xattrs_raw":{"dXNlci5h":""}}}`, "UTF-8 and so is not written raw"},
+		{"a raw attribute name that is not base64", `{"version":1,"/a":{"xattrs_raw":{"!":""}}}`, "is not base64"},
+		{"a repeated raw path", `{"version":1,"raw":{"L2NhZv8":{},"L2NhZv8":{}}}`, "duplicate object member name"},
 		{"unpaired surrogate in a path", `{"version":1,"/a\ud800":{}}`, "surrogate"},
 		{"unpaired surrogate in an attribute name", `{"version":1,"/a":{"xattrs":{"user.\udc00":null}}}`, "surrogate"},
 		{"trailing data", `{"version":1}{}`, "after top-level value"},
@@ -342,8 +349,12 @@ func TestEveryFieldLoads(t *testing.T) {
 	full := &ResidualRecord{
 		UID: uintp(1), GID: uintp(2), Mode: ptr(FilePermBits(0o640)), DevType: ptr(DevTypeChar), DevMajor: uintp(3), DevMinor: uintp(4),
 		Xattrs: map[string][]byte{"user.a": []byte("a"), "user.empty": {}, "user.gone": nil}, Whiteout: true, Opaque: true,
+		Atime: ptr(time.Date(2001, 2, 3, 4, 5, 6, 789, time.UTC)), Mtime: ptr(time.Date(2002, 3, 4, 5, 6, 7, 0, time.UTC)), Link: "/other",
 	}
 	for i := range reflect.ValueOf(*full).NumField() {
+		if reflect.TypeFor[ResidualRecord]().Field(i).Name == "XattrsRaw" {
+			continue // the file's, and empty in memory
+		}
 		if reflect.ValueOf(*full).Field(i).IsZero() {
 			t.Fatalf("this test must set every field: %s", reflect.TypeFor[ResidualRecord]().Field(i).Name)
 		}
@@ -356,7 +367,7 @@ func TestEveryFieldLoads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := `{"version":1,"/full":{"uid":1,"gid":2,"mode":"0640","devtype":2,"devmajor":3,"devminor":4,"xattrs":{"user.a":"YQ==","user.empty":"","user.gone":null},"whiteout":true,"opaque":true}}`; string(data) != want {
+	if want := `{"version":1,"/full":{"uid":1,"gid":2,"mode":"0640","devtype":2,"devmajor":3,"devminor":4,"xattrs":{"user.a":"YQ==","user.empty":"","user.gone":null},"atime":"2001-02-03T04:05:06.000000789Z","mtime":"2002-03-04T05:06:07Z","link":"/other","whiteout":true,"opaque":true}}`; string(data) != want {
 		t.Errorf("file = %s\nwant   %s", data, want)
 	}
 	again, err := Load(path, true)

@@ -4,12 +4,14 @@ package inode
 import (
 	"bytes"
 	"cmp"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -84,9 +86,19 @@ type ResidualRecord struct {
 	// Xattrs: name -> value; nil value = whiteout (overrides any real-file value)
 	Xattrs map[string][]byte `json:"xattrs,omitempty"`
 
+	// Atime and Mtime are the times the guest sees of the file, where the host's file cannot be given them (it is not the supervisor's user's: only its owner sets the times of a file).  A time the host's file has is not recorded.
+	Atime *time.Time `json:"atime,omitempty"`
+	Mtime *time.Time `json:"mtime,omitempty"`
+
+	// Link, if it is not empty, says that this name is another name of the file at that path, in the same layer: the one record that says what the file is (its owner, mode, times and attributes) is that path's, so that every name agrees.  The path is the first name the file had in the layer, or the one that took its place when that was removed.
+	Link string `json:"link,omitempty"`
+
 	// Whiteout: hide this path (ENOENT); Opaque: additionally hide all lower-layer contents of this directory
 	Whiteout bool `json:"whiteout,omitzero"` // omitempty would keep false
 	Opaque   bool `json:"opaque,omitzero"`
+
+	// XattrsRaw is how the file has the attributes whose names are not UTF-8, which JSON cannot hold as a name: the name in base64 (RFC 4648, URL alphabet, no padding), and the value.  It is for the file alone: in memory the names are in Xattrs, and this is empty.
+	XattrsRaw map[string][]byte `json:"xattrs_raw,omitempty"`
 }
 
 // Merge returns a copy of r with every explicitly-set field of src applied on top (whole-record copy-up semantics, phase 4 metadata writes).
@@ -126,6 +138,15 @@ func (r *ResidualRecord) Merge(src *ResidualRecord) *ResidualRecord {
 			out.Xattrs[k] = v
 		}
 	}
+	if src.Atime != nil {
+		out.Atime = copyOf(src.Atime)
+	}
+	if src.Mtime != nil {
+		out.Mtime = copyOf(src.Mtime)
+	}
+	if src.Link != "" {
+		out.Link = src.Link
+	}
 	if src.Whiteout {
 		out.Whiteout = true
 	}
@@ -143,7 +164,8 @@ func (r *ResidualRecord) clone() *ResidualRecord {
 	return &ResidualRecord{
 		UID: copyOf(r.UID), GID: copyOf(r.GID), Mode: copyOf(r.Mode),
 		DevType: copyOf(r.DevType), DevMajor: copyOf(r.DevMajor), DevMinor: copyOf(r.DevMinor),
-		Xattrs:   maps.Clone(r.Xattrs),
+		Xattrs: maps.Clone(r.Xattrs), XattrsRaw: maps.Clone(r.XattrsRaw),
+		Atime: copyOf(r.Atime), Mtime: copyOf(r.Mtime), Link: r.Link,
 		Whiteout: r.Whiteout, Opaque: r.Opaque,
 	}
 }
@@ -180,6 +202,13 @@ type Residual struct {
 
 	// writeErr is why the last write failed, until one succeeds: a full disk and a flaky network filesystem both recover, and a failed write leaves no trace in memory, so the next write simply tries again.
 	writeErr error
+
+	// delay, if it is not zero, makes a burst of changes one write (see [Residual.SetDelay]): a change that comes within it of the last write is kept in memory, in pending until the file has it, and is written by timer, at the latest delay after the last write.  Every write replaces the whole file, so without it n changes cost n times the size of the file.
+	delay     time.Duration
+	pending   map[string]struct{}
+	timer     *time.Timer
+	lastWrite time.Time
+	writes    int // how many times the file was replaced, for the tests
 }
 
 // fileSig is what a stat tells of the Residual file: enough to notice, cheaply, that it was replaced or edited.  The zero value matches no file.
@@ -209,10 +238,60 @@ func New(path string, writable bool) *Residual {
 	}
 }
 
-// residualFile is the document: the version, and beside it every path's record.
+// residualFile is the document: the version, and beside it every path's record.  JSON cannot name what is not UTF-8, so the records of the paths that are not are under "raw", by the base64 of the path, and never beside the others; "raw" is not a path, which always begins with a slash.
 type residualFile struct {
 	Version int                        `json:"version"`
+	Raw     map[string]*ResidualRecord `json:"raw,omitempty"`
 	Entries map[string]*ResidualRecord `json:",embed"`
+}
+
+// rawName is how a name that is not UTF-8 is written in the file.
+func rawName(name string) string { return base64.RawURLEncoding.EncodeToString([]byte(name)) }
+
+// nameOf is the name that a raw one in the file stands for, which has to be one that is not UTF-8: a name that is has its own place, and two would be one path.
+func nameOf(raw string) (string, error) {
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return "", fmt.Errorf("%q is not base64: %w", raw, err)
+	}
+	if utf8.Valid(b) {
+		return "", fmt.Errorf("%q is %q, which is UTF-8 and so is not written raw", raw, b)
+	}
+	return string(b), nil
+}
+
+// forDisk is the record as the file has it: the names of its attributes that are not UTF-8 are raw ones.
+func (r *ResidualRecord) forDisk() *ResidualRecord {
+	out := r.Clone()
+	for name, value := range out.Xattrs {
+		if !utf8.ValidString(name) {
+			if out.XattrsRaw == nil {
+				out.XattrsRaw = make(map[string][]byte)
+			}
+			out.XattrsRaw[rawName(name)] = value
+			delete(out.Xattrs, name)
+		}
+	}
+	if len(out.Xattrs) == 0 {
+		out.Xattrs = nil
+	}
+	return out
+}
+
+// fromDisk makes the names that the file has raw the ones they stand for.
+func (r *ResidualRecord) fromDisk() error {
+	for raw, value := range r.XattrsRaw {
+		name, err := nameOf(raw)
+		if err != nil {
+			return fmt.Errorf("attribute name %w", err)
+		}
+		if r.Xattrs == nil {
+			r.Xattrs = make(map[string][]byte)
+		}
+		r.Xattrs[name] = value
+	}
+	r.XattrsRaw = nil
+	return nil
 }
 
 // Load reads and parses the Residual at path.  A missing file yields an empty writable Residual (the normal first-run condition).  A version != 1 (including missing version = 0) is a hard error, as is anything that saving again would not preserve: text that is not valid Unicode, a repeated key, or a field this version does not have, spelled exactly (the json package refuses all of these rather than repairing or dropping them).
@@ -267,6 +346,24 @@ func parse(data []byte) (map[string]*ResidualRecord, error) {
 	if file.Entries == nil {
 		file.Entries = make(map[string]*ResidualRecord)
 	}
+	for raw, rec := range file.Raw {
+		name, err := nameOf(raw)
+		if err == nil && !strings.HasPrefix(name, "/") {
+			err = fmt.Errorf("%q is not an absolute path", name)
+		}
+		if err == nil && rec == nil {
+			err = errors.New("is null, not an object")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("parse Residual: raw entry %w", err)
+		}
+		file.Entries[name] = rec
+	}
+	for k, rec := range file.Entries {
+		if err := rec.fromDisk(); err != nil {
+			return nil, fmt.Errorf("parse Residual: entry %q: %w", k, err)
+		}
+	}
 	return file.Entries, nil
 }
 
@@ -316,6 +413,13 @@ func (r *Residual) refreshLocked() {
 	if err != nil {
 		r.setFileErr(err)
 		return
+	}
+	for p := range r.pending { // what has not been written is still the change of this Residual, over what others did
+		if rec, ok := r.entries[p]; ok {
+			entries[p] = rec
+		} else {
+			delete(entries, p)
+		}
 	}
 	r.entries, r.disk, r.onDisk = entries, data, true
 	r.setFileErr(nil)
@@ -394,6 +498,93 @@ func (r *Residual) Update(p string, fn func(cur *ResidualRecord) *ResidualRecord
 // Remove deletes p's entry and persists.  Removing a non-existent key is a no-op (but still persists, for write-lock hygiene under concurrent siblings).
 func (r *Residual) Remove(p string) error { return r.Set(p, nil) }
 
+// Txn is a change to several records that is persisted once, whole or not at all: what a rename does to a directory's records, and what making a name does to a whiteout and a record at once.  Its methods see what the change has done so far.
+type Txn struct {
+	r       *Residual
+	pending map[string]*ResidualRecord // nil: deleted
+}
+
+// Get returns the record for p as the change stands (nil if none).  It must not be mutated; use [Txn.Edit] or [Txn.Set].
+func (t *Txn) Get(p string) *ResidualRecord {
+	if rec, ok := t.pending[p]; ok {
+		return rec
+	}
+	return t.r.entries[p]
+}
+
+// Set makes rec the record for p; nil deletes it.
+func (t *Txn) Set(p string, rec *ResidualRecord) { t.pending[p] = rec }
+
+// Edit applies fn to a copy of the record for p (nil if none) and makes what it returns the record; nil deletes it.
+func (t *Txn) Edit(p string, fn func(cur *ResidualRecord) *ResidualRecord) {
+	t.pending[p] = fn(t.Get(p).clone())
+}
+
+// Under returns, in order, the paths that have a record as the change stands and are p or below it.
+func (t *Txn) Under(p string) []string {
+	var out []string
+	in := func(k string) bool { return k == p || p == "/" && k != "/" || strings.HasPrefix(k, p+"/") }
+	for k := range t.r.entries {
+		if rec, ok := t.pending[k]; in(k) && (!ok || rec != nil) {
+			out = append(out, k)
+		}
+	}
+	for k, rec := range t.pending {
+		if _, had := t.r.entries[k]; rec != nil && !had && in(k) {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Transact runs fn, and persists everything it set as one write.  An error from fn, or from the write, leaves the records as they were.  fn holds the Residual: it works through t, and calls nothing else of r.
+func (r *Residual) Transact(fn func(t *Txn) error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	release, err := r.beginWriteLocked()
+	if err != nil {
+		return err
+	}
+	defer release()
+	t := &Txn{r: r, pending: make(map[string]*ResidualRecord)}
+	if err := fn(t); err != nil {
+		return err
+	}
+	if r.Writable && r.Path != "" {
+		for p, rec := range t.pending {
+			if err := storable(p, rec); err != nil {
+				return err
+			}
+		}
+	}
+	type previous struct {
+		rec *ResidualRecord
+		had bool
+	}
+	saved := make(map[string]previous, len(t.pending))
+	for p, rec := range t.pending {
+		old, had := r.entries[p]
+		saved[p] = previous{old, had}
+		if rec == nil {
+			delete(r.entries, p)
+		} else {
+			r.entries[p] = rec
+		}
+	}
+	if err := r.persistLocked(slices.Collect(maps.Keys(t.pending))...); err != nil {
+		for p, s := range saved {
+			if s.had {
+				r.entries[p] = s.rec
+			} else {
+				delete(r.entries, p)
+			}
+		}
+		return err
+	}
+	return nil
+}
+
 // beginWriteLocked prepares a write to a persistent Residual: it takes the lock on the layer directory (which serializes the simulations writing the file there) and adopts, under it, what others have done to the file.  A file that cannot be adopted fails the write with EIO, and the file is left as it is.  The returned function lets the lock go.
 func (r *Residual) beginWriteLocked() (release func(), err error) {
 	if !r.Writable || r.Path == "" {
@@ -420,7 +611,7 @@ func (r *Residual) storeLocked(p string, rec *ResidualRecord) error {
 	} else {
 		r.entries[p] = rec
 	}
-	err := r.persistLocked()
+	err := r.persistLocked(p)
 	switch {
 	case err == nil:
 	case had:
@@ -431,20 +622,13 @@ func (r *Residual) storeLocked(p string, rec *ResidualRecord) error {
 	return err
 }
 
-// storable reports why the format cannot hold rec for p, if it cannot: keys are absolute paths, and JSON text cannot carry names that are not UTF-8.
+// storable reports why the format cannot hold rec for p, if it cannot: keys are absolute paths.  (A name that is not UTF-8 is held raw.)
 func storable(p string, rec *ResidualRecord) error {
 	if !strings.HasPrefix(p, "/") {
 		return fmt.Errorf("Residual key %q is not an absolute path: %w", p, syscall.EINVAL)
 	}
-	if !utf8.ValidString(p) {
-		return fmt.Errorf("Residual cannot record the path %q, which is not UTF-8: %w", p, syscall.EILSEQ)
-	}
-	if rec != nil {
-		for name := range rec.Xattrs {
-			if !utf8.ValidString(name) {
-				return fmt.Errorf("Residual cannot record the attribute name %q, which is not UTF-8: %w", name, syscall.EILSEQ)
-			}
-		}
+	if rec != nil && len(rec.XattrsRaw) != 0 {
+		return fmt.Errorf("Residual record of %q has raw attribute names, which only the file has: %w", p, syscall.EINVAL)
 	}
 	return nil
 }
@@ -517,7 +701,56 @@ func (r *Residual) Save() error {
 		return err
 	}
 	defer release()
-	return r.persistLocked()
+	return r.writeNowLocked()
+}
+
+// SetDelay makes a burst of changes one write: a change that comes less than d after the last write is kept in memory and written within d of it, with the others that come by then, and the first change after a quiet time is written at once, so that a file that cannot be written is the first change's error and not a later one's.  What the file holds can be as much as d behind the changes, and a crash in that time loses them; [Residual.Close] and [Residual.Save] write them now.  A zero d (the default) writes every change before it returns.
+func (r *Residual) SetDelay(d time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.delay = d
+}
+
+// Close writes what is waiting to be written, and stops waiting: the changes after it are written as they are made.
+func (r *Residual) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.delay = 0
+	if r.timer != nil {
+		r.timer.Stop()
+		r.timer = nil
+	}
+	return r.flushLocked()
+}
+
+// flushLocked writes the changes that are waiting to be, over what the file holds now.
+func (r *Residual) flushLocked() error {
+	if len(r.pending) == 0 || !r.Writable || r.Path == "" {
+		return nil
+	}
+	release, err := r.beginWriteLocked()
+	if err != nil {
+		return err
+	}
+	defer release()
+	return r.writeNowLocked()
+}
+
+// flush is what the timer calls.
+func (r *Residual) flush() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.timer = nil
+	if err := r.flushLocked(); err != nil {
+		r.armLocked() // whatever was wrong may not be, next time; the guest hears of it from the next change (Problem says it)
+	}
+}
+
+// armLocked has the changes that are waiting written within the delay.
+func (r *Residual) armLocked() {
+	if r.timer == nil && r.delay > 0 {
+		r.timer = time.AfterFunc(r.delay, r.flush)
+	}
 }
 
 // Entries returns a copy of the full entries map (for tests and diffing).
@@ -532,7 +765,25 @@ func (r *Residual) Entries() map[string]*ResidualRecord {
 }
 
 // persistLocked atomically rewrites the Residual file (temp+fsync+rename).  The caller holds the directory lock and has just refreshed, so what is replaced is what this Residual last saw, with everything others did to it already adopted.  A failure is EIO, remembered until a write succeeds; the file is left as it was.
-func (r *Residual) persistLocked() error {
+func (r *Residual) persistLocked(paths ...string) error {
+	if !r.Writable || r.Path == "" {
+		return nil
+	}
+	if r.delay > 0 && time.Since(r.lastWrite) < r.delay { // in a burst: the next write has this one, and others
+		if r.pending == nil {
+			r.pending = make(map[string]struct{})
+		}
+		for _, p := range paths {
+			r.pending[p] = struct{}{}
+		}
+		r.armLocked()
+		return nil
+	}
+	return r.writeNowLocked()
+}
+
+// writeNowLocked replaces the file with what is in memory, which has everything that was waiting.
+func (r *Residual) writeNowLocked() error {
 	if !r.Writable || r.Path == "" {
 		return nil
 	}
@@ -541,6 +792,8 @@ func (r *Residual) persistLocked() error {
 	if err != nil {
 		return writeError(r.Path, err)
 	}
+	r.lastWrite, r.writes = time.Now(), r.writes+1
+	clear(r.pending)
 	return nil
 }
 
@@ -588,5 +841,24 @@ func lockDir(dir string) (unlock func()) {
 
 // marshalLocked renders the Residual as JSON: "version" first, then all path keys in ascending byte order (deterministic, jq --sort-keys compatible).  A nil slice must be written as null: as an xattr value it is a whiteout, which "" would turn into an empty attribute.
 func (r *Residual) marshalLocked() ([]byte, error) {
-	return json.Marshal(residualFile{ResidualVersion, r.entries}, json.Deterministic(true), json.FormatNilSliceAsNull(true))
+	file := residualFile{Version: ResidualVersion, Entries: make(map[string]*ResidualRecord, len(r.entries))}
+	for p, rec := range r.entries {
+		if utf8.ValidString(p) {
+			file.Entries[p] = rec.forDisk()
+			continue
+		}
+		if file.Raw == nil {
+			file.Raw = make(map[string]*ResidualRecord)
+		}
+		file.Raw[rawName(p)] = rec.forDisk()
+	}
+	return json.Marshal(file, json.Deterministic(true), json.FormatNilSliceAsNull(true))
+}
+
+// Clone returns a copy of r that shares nothing a caller could change through it (nil for nil).
+func (r *ResidualRecord) Clone() *ResidualRecord { return r.clone() }
+
+// Empty reports whether the record says nothing: no field, no attribute, no whiteout, and no opaque mark.  Such a record is the same as none, and is not kept.
+func (r *ResidualRecord) Empty() bool {
+	return r == nil || r.UID == nil && r.GID == nil && r.Mode == nil && r.DevType == nil && r.DevMajor == nil && r.DevMinor == nil && len(r.Xattrs) == 0 && len(r.XattrsRaw) == 0 && r.Atime == nil && r.Mtime == nil && r.Link == "" && !r.Whiteout && !r.Opaque
 }

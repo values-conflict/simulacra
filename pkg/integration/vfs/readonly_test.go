@@ -228,7 +228,7 @@ int main(void) {
 	WANT(syscall(SYS_name_to_handle_at, AT_FDCWD, HOSTFILE, handle, &id, 0), EOPNOTSUPP);
 	WANT(syscall(SYS_name_to_handle_at, AT_FDCWD, "/no-such", handle, &id, 0), EOPNOTSUPP);
 	WANT(syscall(SYS_open_by_handle_at, AT_FDCWD, handle, O_RDONLY), EPERM);
-	WANT(chroot("/"), EPERM);
+	WANT(chroot("/"), 0); /* served (a root that is moved to where it is): see TestChroot */
 	WANT(mount("none", "/sub", "ext4", 0, 0), EPERM); /* a type that is not served: a tmpfs is, in the process tests */
 	WANT(mount("/sub", "/sub", 0, MS_BIND, 0), EPERM);
 	WANT(umount2("/sub", 0), EINVAL); /* it is no mount point */

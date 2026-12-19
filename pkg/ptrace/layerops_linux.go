@@ -1,8 +1,8 @@
 //go:build linux
 
-// The changes a guest makes to the tree of an in-memory layer by path: making and removing entries, renaming and linking them, and changing their attributes.  What each syscall asks for is read from its arguments in memops_args_linux.go into a memOp; this decides what the filesystem does about it, as a function of the virtual filesystem and the caller's credentials alone, so that it is the same for every ABI and can be tested without a guest.
+// The changes a guest makes to the writable layer of a mount by path, whether it is the tree of an in-memory layer or a directory of the host: making and removing entries, renaming and linking them, and changing their attributes.  What each syscall asks for is read from its arguments in layerops_args_linux.go into a layerOp; this decides what the filesystem does about it, as a function of the virtual filesystem and the caller's credentials alone, so that it is the same for every ABI and can be tested without a guest.  What the layer then does is its Store's (pkg/vfs/store.go).
 //
-// The rules are the kernel's for a filesystem of its own: who may make or remove an entry (write and search on the directory it is in, and the sticky bit), who may change the attributes of a file (its owner, or root), and the answers for what cannot be done.  An entry of a lower layer, a host directory's, is not here to be changed: removing or replacing one would need a whiteout, and changing one a copy of it in the tree, which are not served yet, so a change to it, or to what would uncover it, is refused as a read-only tree's is (the op is not handled).
+// The rules are the kernel's for a filesystem of its own: who may make or remove an entry (write and search on the directory it is in, and the sticky bit), who may change the attributes of a file (its owner, or root), and the answers for what cannot be done.  An entry of a layer below the writable one is changed by what the Store does for it (a whiteout for removing it, a copy or a record for changing it); a mount with no writable layer is not handled, and its changes are refused as a read-only tree's are.
 
 package ptrace
 
@@ -38,8 +38,8 @@ const (
 	opLinkHeld // a name for a file that a descriptor holds
 )
 
-// memOp is a change to the tree, as the syscall that asks for it says: the paths in the guest's view, and what is to be done.
-type memOp struct {
+// layerOp is a change to the tree, as the syscall that asks for it says: the paths in the guest's view, and what is to be done.
+type layerOp struct {
 	kind   opKind
 	path   string // what is changed or made, or for a link, rename, the new name's counterpart: the old name
 	path2  string // for a link or rename, the new name
@@ -60,12 +60,14 @@ type memOp struct {
 	heldTree *mem.Backend
 
 	newFIFO func() (string, error) // makes the real FIFO behind the FIFO of a mknod, if there is to be one
+
+	busy func(*vfs.Resolved) bool // whether a task runs the file, which then may not be truncated (nil: none does)
 }
 
 const utimeNow, utimeOmit = (1 << 30) - 1, (1 << 30) - 2
 
-// serveMemOp does op for a guest with credentials creds and file creation mask umask, in the tree of the mount that holds it.  handled is false where the path is not in one, which is left to be refused as a read-only tree is; otherwise errno is how it went.
-func serveMemOp(v *vfs.VirtualFS, opts vfs.ResolveOpts, umask uint32, op memOp) (handled bool, errno syscall.Errno) {
+// serveLayerOp does op for a guest with credentials creds and file creation mask umask, in the tree of the mount that holds it.  handled is false where the path is not in one, which is left to be refused as a read-only tree is; otherwise errno is how it went.
+func serveLayerOp(v *vfs.VirtualFS, opts vfs.ResolveOpts, umask uint32, op layerOp) (handled bool, errno syscall.Errno) {
 	creds := opts.Creds
 	opts.Follow = op.follow
 	switch op.kind {
@@ -81,13 +83,13 @@ func serveMemOp(v *vfs.VirtualFS, opts vfs.ResolveOpts, umask uint32, op memOp) 
 		return renameEntry(v, opts, op)
 	}
 	// the rest change what is there
-	e, err := v.FindMemEntry(op.path, opts)
+	e, err := v.FindEntry(op.path, opts)
 	if err != nil {
 		return err != syscall.EROFS, errnoOf(err)
 	}
-	// the entry is the tree's own before it is changed: a copy is made of one that is a layer's below
-	own := func() syscall.Errno { return errnoOf(v.CopyUpToTree(e)) }
-	errno, handled = changeAttributes(creds, e.Entry, pathTarget{e.Mem, e.Rel}, own, op)
+	// the entry is the layer's own before it is changed: a copy is made of one that is a layer's below
+	own := func(metadataOnly bool) syscall.Errno { return errnoOf(v.CopyUpEntry(e, metadataOnly)) }
+	errno, handled = changeAttributes(creds, e.Entry, pathTarget{e.Store, e.Rel}, own, op)
 	return handled, errno
 }
 
@@ -101,26 +103,26 @@ type attributeTarget interface {
 	Removexattr(name string) error
 }
 
-// pathTarget is the entry at rel of a tree.
+// pathTarget is the entry at rel of a writable layer.
 type pathTarget struct {
-	tree *mem.Backend
-	rel  string
+	store vfs.Store
+	rel   string
 }
 
-func (t pathTarget) Chmod(perm uint32) error     { return t.tree.Chmod(t.rel, perm) }
-func (t pathTarget) Chown(uid, gid uint32) error { return t.tree.Chown(t.rel, uid, gid) }
+func (t pathTarget) Chmod(perm uint32) error     { return t.store.Chmod(t.rel, perm) }
+func (t pathTarget) Chown(uid, gid uint32) error { return t.store.Chown(t.rel, uid, gid) }
 func (t pathTarget) Utimens(atime, mtime *time.Time) error {
-	return t.tree.Utimens(t.rel, atime, mtime)
+	return t.store.Utimens(t.rel, atime, mtime)
 }
-func (t pathTarget) Truncate(size int64) error     { return t.tree.Truncate(t.rel, size) }
-func (t pathTarget) Removexattr(name string) error { return t.tree.Removexattr(t.rel, name) }
+func (t pathTarget) Truncate(size int64) error     { return t.store.Truncate(t.rel, size) }
+func (t pathTarget) Removexattr(name string) error { return t.store.Removexattr(t.rel, name) }
 func (t pathTarget) Setxattr(name string, v []byte, f int) error {
-	return t.tree.Setxattr(t.rel, name, v, f)
+	return t.store.Setxattr(t.rel, name, v, f)
 }
 
-// changeAttributes does the op that changes what a file is (its mode, owner, times, size or extended attributes) as the rules say it may be, for a guest with credentials creds: r says what the file is now, t is where the change is made, and own makes the file the tree's own first, if it is one of a layer's below (nothing to do for a file a handle holds).  handled is false for an op that is not one of those.
-func changeAttributes(creds *vfs.Creds, r *vfs.Resolved, t attributeTarget, own func() syscall.Errno, op memOp) (errno syscall.Errno, handled bool) {
-	owner := creds.EUID == 0 || creds.EUID == r.UID
+// changeAttributes does the op that changes what a file is (its mode, owner, times, size or extended attributes) as the rules say it may be, for a guest with credentials creds: r says what the file is now, t is where the change is made, and own makes the file the layer's own first, if it is one of a layer's below (nothing to do for a file a handle holds), where metadataOnly says that what changes is only what a directory layer keeps in its Residual.  handled is false for an op that is not one of those.
+func changeAttributes(creds *vfs.Creds, r *vfs.Resolved, t attributeTarget, own func(metadataOnly bool) syscall.Errno, op layerOp) (errno syscall.Errno, handled bool) {
+	owner := creds.Privileged() || creds.EUID == r.UID
 	switch op.kind {
 	case opChmod:
 		if !owner {
@@ -130,10 +132,10 @@ func changeAttributes(creds *vfs.Creds, r *vfs.Resolved, t attributeTarget, own 
 			return syscall.EOPNOTSUPP, true
 		}
 		mode := op.mode & 0o7777
-		if creds.EUID != 0 && creds.EGID != r.GID && !inGroups(creds, r.GID) {
+		if !creds.Privileged() && creds.EGID != r.GID && !inGroups(creds, r.GID) {
 			mode &^= unix.S_ISGID // a group the caller is not in does not get its bit
 		}
-		if errno := own(); errno != 0 {
+		if errno := own(true); errno != 0 {
 			return errno, true
 		}
 		return errnoOf(t.Chmod(mode)), true
@@ -141,7 +143,7 @@ func changeAttributes(creds *vfs.Creds, r *vfs.Resolved, t attributeTarget, own 
 		if errno := mayChown(creds, r, op.uid, op.gid); errno != 0 {
 			return errno, true
 		}
-		if errno := own(); errno != 0 {
+		if errno := own(true); errno != 0 {
 			return errno, true
 		}
 		if err := t.Chown(op.uid, op.gid); err != nil { // coverage exception: the entry was found a moment ago
@@ -160,7 +162,7 @@ func changeAttributes(creds *vfs.Creds, r *vfs.Resolved, t attributeTarget, own 
 		case now && !owner && !r.HasAccessPerm(creds, 0o222):
 			return syscall.EACCES, true
 		}
-		if errno := own(); errno != 0 {
+		if errno := own(false); errno != 0 {
 			return errno, true
 		}
 		return errnoOf(utimens(t, op)), true
@@ -175,10 +177,13 @@ func changeAttributes(creds *vfs.Creds, r *vfs.Resolved, t attributeTarget, own 
 		if !r.HasAccessPerm(creds, 0o222) {
 			return syscall.EACCES, true
 		}
+		if op.busy != nil && op.busy(r) {
+			return syscall.ETXTBSY, true
+		}
 		if op.length < 0 {
 			return syscall.EINVAL, true
 		}
-		if errno := own(); errno != 0 {
+		if errno := own(false); errno != 0 {
 			return errno, true
 		}
 		return errnoOf(t.Truncate(op.length)), true
@@ -186,7 +191,7 @@ func changeAttributes(creds *vfs.Creds, r *vfs.Resolved, t attributeTarget, own 
 		if errno := mayChangeXattr(creds, r, op.name); errno != 0 {
 			return errno, true
 		}
-		if errno := own(); errno != 0 {
+		if errno := own(true); errno != 0 {
 			return errno, true
 		}
 		if op.kind == opRemovexattr {
@@ -222,12 +227,12 @@ func mayChangeDirectory(creds *vfs.Creds, dir *vfs.Resolved) bool {
 
 // maySticky is whether creds may remove or replace the entry in the directory dir: where dir is sticky, only its owner, the entry's, and root may.
 func maySticky(creds *vfs.Creds, dir, entry *vfs.Resolved) bool {
-	return dir.Mode&unix.S_ISVTX == 0 || creds.EUID == 0 || creds.EUID == dir.UID || creds.EUID == entry.UID
+	return dir.Mode&unix.S_ISVTX == 0 || creds.Privileged() || creds.EUID == dir.UID || creds.EUID == entry.UID
 }
 
 // mayChown is why creds may not give r the owner uid and the group gid (^0 for no change), if they may not: only root changes the owner, and the owner changes the group to one of its own.
 func mayChown(creds *vfs.Creds, r *vfs.Resolved, uid, gid uint32) syscall.Errno {
-	if creds.EUID == 0 {
+	if creds.Privileged() {
 		return 0
 	}
 	switch {
@@ -255,7 +260,7 @@ func mayChangeXattr(creds *vfs.Creds, r *vfs.Resolved, name string) syscall.Errn
 		}
 		return 0
 	case strings.HasPrefix(name, "security."), strings.HasPrefix(name, "trusted."):
-		if creds.EUID != 0 {
+		if !creds.Privileged() {
 			return syscall.EPERM
 		}
 		return 0
@@ -264,7 +269,7 @@ func mayChangeXattr(creds *vfs.Creds, r *vfs.Resolved, name string) syscall.Errn
 }
 
 // utimens sets the times of t as op says: now, the times given, or what is not to be changed.
-func utimens(t attributeTarget, op memOp) error {
+func utimens(t attributeTarget, op layerOp) error {
 	var atime, mtime *time.Time
 	if op.times == nil {
 		now := time.Now()
@@ -282,7 +287,7 @@ func utimens(t attributeTarget, op memOp) error {
 }
 
 // makeEntry makes a directory, a special file or a symbolic link at op.path, in the directory it names.
-func makeEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, umask uint32, op memOp) (bool, syscall.Errno) {
+func makeEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, umask uint32, op layerOp) (bool, syscall.Errno) {
 	creds := opts.Creds
 	opts.Follow = false
 	if _, err := v.Resolve(op.path, opts); err == nil {
@@ -308,37 +313,40 @@ func makeEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, umask uint32, op memOp) (
 	}
 	switch op.kind {
 	case opMkdir:
-		if err := target.Mem.Mkdir(target.Rel, (op.mode&0o777&^umask)|op.mode&unix.S_ISVTX|setgid, creds.EUID, gid); err != nil {
+		if err := target.Store.Mkdir(target.Rel, (op.mode&0o777&^umask)|op.mode&unix.S_ISVTX|setgid, creds.EUID, gid); err != nil {
 			return true, errnoOf(err)
 		}
 		// a directory made where a deleted one was does not have what the deleted one had
-		return true, errnoOf(v.MakeOpaqueIfBelow(target.Mount, target.Mem, target.Layer, target.Rel))
+		return true, errnoOf(v.MakeOpaqueIfBelow(target.Mount, target.Store, target.Layer, target.Rel))
 	case opSymlink:
-		return true, errnoOf(target.Mem.Symlink(op.target, target.Rel, creds.EUID, gid))
+		return true, errnoOf(target.Store.Symlink(op.target, target.Rel, creds.EUID, gid))
 	}
 	// mknod: a regular file or any other that is not a device is for anyone; a device only for root, as the kernel's is for CAP_MKNOD
 	switch op.mode & unix.S_IFMT {
 	case 0, unix.S_IFREG:
+		if target.Mem == nil {
+			return true, errnoOf(target.Store.Mknod(target.Rel, unix.S_IFREG|op.mode&0o7777&^umask, 0, creds.EUID, gid))
+		}
 		h, _, err := target.Mem.Create(target.Rel, op.mode&0o7777&^umask, creds.EUID, gid, true)
 		if err == nil {
 			h.Close() //nolint:errcheck // only to make it
 		}
 		return true, errnoOf(err)
 	case unix.S_IFCHR, unix.S_IFBLK:
-		if creds.EUID != 0 {
+		if !creds.Privileged() {
 			return true, syscall.EPERM
 		}
 	case unix.S_IFIFO, unix.S_IFSOCK:
 	default:
 		return true, syscall.EINVAL
 	}
-	var host string // the real FIFO that is behind a guest's, for its kernel to open
-	if op.mode&unix.S_IFMT == unix.S_IFIFO && op.newFIFO != nil {
+	var host string // the real FIFO that is behind a guest's, for its kernel to open (a tree's: a directory of the host makes its own)
+	if target.Mem != nil && op.mode&unix.S_IFMT == unix.S_IFIFO && op.newFIFO != nil {
 		if host, err = op.newFIFO(); err != nil {
 			return true, syscall.EIO
 		}
 	}
-	err = target.Mem.Mknod(target.Rel, op.mode&(unix.S_IFMT|0o7777)&^umask, op.dev, creds.EUID, gid)
+	err = target.Store.Mknod(target.Rel, op.mode&(unix.S_IFMT|0o7777)&^umask, op.dev, creds.EUID, gid)
 	if err == nil && host != "" {
 		err = target.Mem.SetBacking(target.Rel, host)
 	}
@@ -349,9 +357,9 @@ func makeEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, umask uint32, op memOp) (
 }
 
 // linkEntry makes op.path2 another name of the file op.path, which has to be in the same tree (an entry of a layer below is copied into it).
-func linkEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscall.Errno) {
+func linkEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, op layerOp) (bool, syscall.Errno) {
 	creds := opts.Creds
-	old, err := v.FindMemEntry(op.path, opts)
+	old, err := v.FindEntry(op.path, opts)
 	if err != nil {
 		if err == syscall.EROFS { // a file of another filesystem
 			if _, rerr := v.Resolve(op.path, opts); rerr == nil {
@@ -374,21 +382,21 @@ func linkEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscall.
 		return true, errnoOf(err)
 	case target.Slash:
 		return true, syscall.ENOENT
-	case target.Mem != old.Mem:
+	case target.Mount != old.Mount || target.Layer != old.Layer:
 		return true, syscall.EXDEV
 	case old.Entry.Mode&unix.S_IFMT == unix.S_IFDIR:
 		return true, syscall.EPERM
 	case !mayChangeDirectory(creds, target.Parent):
 		return true, syscall.EACCES
 	}
-	if err := v.CopyUpToTree(old); err != nil {
+	if err := v.CopyUpEntry(old, false); err != nil {
 		return true, errnoOf(err)
 	}
-	return true, errnoOf(old.Mem.Link(old.Rel, target.Rel))
+	return true, errnoOf(old.Store.Link(old.Rel, target.Rel))
 }
 
 // linkHeld makes op.path2 a name of the file op.held, which has to be in the tree that the name would be in.  It is what linkat of a descriptor asks for: a file that was made with no name (O_TMPFILE) is given one, and any other has another.
-func linkHeld(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscall.Errno) {
+func linkHeld(v *vfs.VirtualFS, opts vfs.ResolveOpts, op layerOp) (bool, syscall.Errno) {
 	creds := opts.Creds
 	opts.Follow = false
 	if _, err := v.Resolve(op.path2, opts); err == nil {
@@ -402,7 +410,7 @@ func linkHeld(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscall.E
 		return true, errnoOf(err)
 	case target.Slash:
 		return true, syscall.ENOENT
-	case target.Mem != op.heldTree:
+	case target.Mem == nil || target.Mem != op.heldTree:
 		return true, syscall.EXDEV
 	case !mayChangeDirectory(creds, target.Parent):
 		return true, syscall.EACCES
@@ -411,10 +419,10 @@ func linkHeld(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscall.E
 }
 
 // removeEntry removes the entry at op.path: a directory by rmdir, anything else by unlink.  One that a layer below has too is not uncovered: it is hidden by a whiteout.
-func removeEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscall.Errno) {
+func removeEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, op layerOp) (bool, syscall.Errno) {
 	creds := opts.Creds
 	opts.Follow = false
-	e, err := v.FindMemEntry(op.path, opts)
+	e, err := v.FindEntry(op.path, opts)
 	switch {
 	case err != nil:
 		return err != syscall.EROFS, errnoOf(err)
@@ -442,14 +450,14 @@ func removeEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscal
 			return true, syscall.ENOTEMPTY
 		}
 	}
-	return true, errnoOf(v.RemoveMemEntry(e))
+	return true, errnoOf(v.RemoveEntry(e))
 }
 
 // renameEntry moves op.path to op.path2, both in the same tree.  A file of a layer below is copied into the tree first, and its old name is hidden by a whiteout; a directory that a layer below has any of is not moved (EXDEV: only a rename that left the layers below pointing at its new name could be).
-func renameEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscall.Errno) {
+func renameEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, op layerOp) (bool, syscall.Errno) {
 	creds := opts.Creds
 	opts.Follow = false
-	from, err := v.FindMemEntry(op.path, opts)
+	from, err := v.FindEntry(op.path, opts)
 	if err != nil {
 		if err == syscall.EROFS { // an entry of a host directory with no tree over it, or of nothing
 			if _, rerr := v.Resolve(op.path, opts); rerr == nil {
@@ -465,16 +473,17 @@ func renameEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscal
 	}
 	fromDir := from.Entry.Mode&unix.S_IFMT == unix.S_IFDIR
 	// where it is to go: an entry that is there, or a directory it can be made in
-	var to *vfs.MemEntry
-	var toMem *mem.Backend
+	var to *vfs.WriteEntry
+	var toMount *vfs.Mount
+	var toLayer int
 	var toRel string
 	var toParent *vfs.Resolved
 	var toSlash bool // the new name ends in a slash, which only a directory may be moved to
-	if existing, err := v.FindMemEntry(op.path2, opts); err == nil {
+	if existing, err := v.FindEntry(op.path2, opts); err == nil {
 		if existing.Parent == nil {
 			return true, syscall.EBUSY
 		}
-		to, toMem, toRel, toParent = existing, existing.Mem, existing.Rel, existing.Parent
+		to, toMount, toLayer, toRel, toParent = existing, existing.Mount, existing.Layer, existing.Rel, existing.Parent
 	} else if err == syscall.EROFS {
 		return false, 0
 	} else {
@@ -482,10 +491,10 @@ func renameEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscal
 		if cerr != nil {
 			return cerr != syscall.EROFS, errnoOf(cerr)
 		}
-		toMem, toRel, toParent, toSlash = target.Mem, target.Rel, target.Parent, target.Slash
+		toMount, toLayer, toRel, toParent, toSlash = target.Mount, target.Layer, target.Rel, target.Parent, target.Slash
 	}
 	switch {
-	case toMem != from.Mem:
+	case toMount != from.Mount || toLayer != from.Layer:
 		return true, syscall.EXDEV
 	case toSlash && !fromDir:
 		return true, syscall.ENOTDIR
@@ -516,14 +525,14 @@ func renameEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, op memOp) (bool, syscal
 	if op.flags&mem.RenameExchange != 0 && (!from.InTree || from.Below || to != nil && (!to.InTree || to.Below)) {
 		return true, syscall.EXDEV // each name would show the other's layer below through the node swapped onto it
 	}
-	if err := v.CopyUpToTree(from); err != nil {
+	if err := v.CopyUpEntry(from, false); err != nil {
 		return true, errnoOf(err)
 	}
-	if err := from.Mem.Rename(from.Rel, toRel, op.flags); err != nil {
+	if err := from.Store.Rename(from.Rel, toRel, op.flags); err != nil {
 		return true, errnoOf(err)
 	}
 	if from.Below { // the name it had is hidden, so that a layer below does not show its own
-		return true, errnoOf(from.Mem.Whiteout(from.Rel, 0, 0))
+		return true, errnoOf(from.Store.Whiteout(from.Rel, 0, 0))
 	}
 	return true, 0
 }
@@ -533,7 +542,7 @@ func (s *supervisor) memXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *v
 	creds := toVFSCreds(ctx.Process.Creds())
 	fail := func(errno syscall.Errno) { s.intercept(ctx.Thread, regs, negErrno(errno)) }
 	visible := func(name string) bool {
-		return strings.HasPrefix(name, "user.") && r.HasAccessPerm(creds, 0o444) || creds.EUID == 0
+		return strings.HasPrefix(name, "user.") && r.HasAccessPerm(creds, 0o444) || creds.Privileged()
 	}
 	if c.list {
 		names, err := list()

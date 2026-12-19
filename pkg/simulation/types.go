@@ -189,8 +189,10 @@ func (r *SharedRlimits) clone() *SharedRlimits {
 	return &SharedRlimits{limits: r.limits}
 }
 
-// SharedCreds holds virtual process credentials shared across CLONE_THREAD. Fields expanded in Phase 2 (getgroups/virtualGroups), Phase 4 (setuid family), and Phase 6 (capability virtualization).
+// SharedCreds holds virtual process credentials shared across CLONE_THREAD. Fields expanded in Phase 2 (getgroups/virtualGroups), Phase 4 (setuid family), and Phase 6 (capability virtualization).  The threads of a process change and read them at once (a Go program's setuid is made by every thread), so the fields are read through [SharedCreds.Snapshot] and changed by the methods of creds.go, which hold mu.
 type SharedCreds struct {
+	mu sync.Mutex
+
 	VirtualRUID  uint32
 	VirtualEUID  uint32
 	VirtualSUID  uint32
@@ -200,15 +202,8 @@ type SharedCreds struct {
 	VirtualFsUID uint32
 	VirtualFsGID uint32
 
-	// VirtualGroups is the supplementary group set (getgroups).  Seeded from Config.SupplementaryGroups at simulation start; setgroups is a Phase 4 (setuid family) operation.
+	// VirtualGroups is the supplementary group set (getgroups), kept sorted as the kernel keeps it.  Seeded from Config.SupplementaryGroups at simulation start, and changed by setgroups.
 	VirtualGroups []uint32
-}
-
-// Groups returns a copy of the supplementary group list (the caller may mutate it).
-func (c *SharedCreds) Groups() []uint32 {
-	out := make([]uint32, len(c.VirtualGroups))
-	copy(out, c.VirtualGroups)
-	return out
 }
 
 // clone returns an independent copy of the credentials (a new thread group).
@@ -216,9 +211,12 @@ func (c *SharedCreds) clone() *SharedCreds {
 	if c == nil {
 		return nil
 	}
-	out := *c // a reference-typed field added to SharedCreds needs its own copy here
-	out.VirtualGroups = slices.Clone(c.VirtualGroups)
-	return &out
+	s := c.Snapshot()
+	return &SharedCreds{
+		VirtualRUID: s.RUID, VirtualEUID: s.EUID, VirtualSUID: s.SUID, VirtualFsUID: s.FsUID,
+		VirtualRGID: s.RGID, VirtualEGID: s.EGID, VirtualSGID: s.SGID, VirtualFsGID: s.FsGID,
+		VirtualGroups: s.Groups, // a reference-typed field added to SharedCreds needs its own copy here
+	}
 }
 
 // PIDNamespace represents a virtual Linux PID namespace.
@@ -270,6 +268,37 @@ func (ns *PIDNamespace) Lookup(pid VirtualPID) (*Process, bool) {
 	defer ns.mu.RUnlock()
 	p, ok := ns.procs[pid]
 	return p, ok
+}
+
+// Tasks returns the tasks (threads, and the processes they are of) that are in this namespace now, in the order of their IDs.
+func (ns *PIDNamespace) Tasks() []*Process {
+	ns.mu.RLock()
+	ids := make([]VirtualPID, 0, len(ns.procs))
+	for id := range ns.procs {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	out := make([]*Process, len(ids))
+	for i, id := range ids {
+		out[i] = ns.procs[id]
+	}
+	ns.mu.RUnlock()
+	return out
+}
+
+// Range calls f for each task that is in this namespace now, in no order, until it returns false.  The tasks are those of the moment it was called, and f holds nothing of the namespace.
+func (ns *PIDNamespace) Range(f func(*Process) bool) {
+	ns.mu.RLock()
+	tasks := make([]*Process, 0, len(ns.procs))
+	for _, p := range ns.procs {
+		tasks = append(tasks, p)
+	}
+	ns.mu.RUnlock()
+	for _, p := range tasks {
+		if !f(p) {
+			return
+		}
+	}
 }
 
 // register adds a process to this namespace under the given virtual PID.
@@ -467,6 +496,10 @@ type Process struct {
 	fs  *fsContext // shared under CLONE_FS (guarded by mu)
 	exe string     // see PendingExec.Exe (leaders only)
 
+	// the file the process runs, by the device and inode the guest sees it with, for ETXTBSY (leaders only)
+	exeDev, exeIno uint64
+	exeFile        bool
+
 	dumpable  int  // 0=not-dumpable, 1=dumpable, 2=dumpable-suid
 	hasExeced bool // true after PTRACE_EVENT_EXEC fires
 
@@ -474,9 +507,6 @@ type Process struct {
 
 	mu sync.RWMutex
 }
-
-// VirtualEUID is the effective user ID the process presents.
-func (p *Process) VirtualEUID() uint32 { return p.creds.VirtualEUID }
 
 // NewProcess creates the initial guest Process with the given virtual PID.
 func NewProcess(hostPID, hostTGID int, vpid VirtualPID, ns *PIDNamespace, rlimits *SharedRlimits, creds *SharedCreds) *Process {
@@ -631,6 +661,22 @@ func (p *Process) Exe() string {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	return l.exe
+}
+
+// ExeFile is the device and inode (as the guest sees them) of the file that the process runs, which no one may open for writing while it does; ok is false if it has none.
+func (p *Process) ExeFile() (dev, ino uint64, ok bool) {
+	l := p.Leader()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.exeDev, l.exeIno, l.exeFile
+}
+
+// SetExeFile records [Process.ExeFile] for p's process; ok is false for none.
+func (p *Process) SetExeFile(dev, ino uint64, ok bool) {
+	l := p.Leader()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.exeDev, l.exeIno, l.exeFile = dev, ino, ok
 }
 
 // SetExe records [Process.Exe] for p's process.

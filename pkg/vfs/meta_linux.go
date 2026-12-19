@@ -41,6 +41,14 @@ func (r *Resolved) StatT() (*syscall.Stat_t, error) {
 	out.Uid = r.UID
 	out.Gid = r.GID
 	out.Rdev = unix.Mkdev(r.RdevMajor(), r.RdevMinor())
+	if rec := r.Record; rec != nil { // the times of a file that is not the supervisor's user's to set
+		if rec.Atime != nil {
+			out.Atim = syscall.NsecToTimespec(rec.Atime.UnixNano())
+		}
+		if rec.Mtime != nil {
+			out.Mtim = syscall.NsecToTimespec(rec.Mtime.UnixNano())
+		}
+	}
 	return &out, nil
 }
 

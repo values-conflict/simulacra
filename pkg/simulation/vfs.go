@@ -1,12 +1,16 @@
 package simulation
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/values-conflict/simulacra/pkg/vfs"
 	"github.com/values-conflict/simulacra/pkg/vfs/inode"
@@ -65,14 +69,21 @@ func BuildVFS(cfg Config) (*vfs.VirtualFS, error) {
 		}
 	}
 
-	// implicit passthrough base: the host root is the lower layer when the user gave no base at /
+	// implicit passthrough base: the host root is the lower layer when the user gave no base at /.  Nobody asked for the host's own files to be changed, so the guest does not change them: a layer over it (--overlay, --in-memory) takes the changes, and --root / says otherwise
 	if !hasBaseRoot {
+		readOnly := true
 		d := byDst["/"]
 		if d == nil {
-			byDst["/"] = &dstMounts{base: &MountSpec{Type: "bind", Source: "/", Destination: "/"}}
+			byDst["/"] = &dstMounts{base: &MountSpec{Type: "bind", Source: "/", Destination: "/", ReadOnly: &readOnly}}
 		} else if d.base == nil {
-			d.base = &MountSpec{Type: "bind", Source: "/", Destination: "/"}
+			d.base = &MountSpec{Type: "bind", Source: "/", Destination: "/", ReadOnly: &readOnly}
 		}
+	}
+
+	// the shared memory of POSIX (shm_open) is a tmpfs at /dev/shm, as it is in every container, unless the user mounted something there: the synthetic /dev has nowhere to make a file
+	if _, ok := byDst["/dev/shm"]; !ok {
+		mode := uint32(0o1777)
+		byDst["/dev/shm"] = &dstMounts{base: &MountSpec{Type: "tmpfs", Destination: "/dev/shm", Size: defaultShmSize, Mode: &mode}}
 	}
 
 	dsts := make([]string, 0, len(byDst))
@@ -94,7 +105,7 @@ func BuildVFS(cfg Config) (*vfs.VirtualFS, error) {
 		specs = append(specs, dm.overlays...)
 		specs = append(specs, dm.base)
 		mount := &vfs.Mount{FSType: vfs.FSTypeBind, Target: dst, SupervisorOwned: true}
-		for _, ms := range specs {
+		for i, ms := range specs {
 			// the flags of any layer restrict the mount they make up
 			mount.NoSUID, mount.NoExec, mount.NoDev = mount.NoSUID || ms.NoSUID, mount.NoExec || ms.NoExec, mount.NoDev || ms.NoDev
 			var layer vfs.Layer
@@ -102,13 +113,17 @@ func BuildVFS(cfg Config) (*vfs.VirtualFS, error) {
 			if ms.Type == "tmpfs" {
 				layer, err = buildTmpfsLayer(ms)
 			} else {
-				layer, err = buildBindLayer(ms, cfg.ReadOnly)
+				layer, err = buildBindLayer(ms, cfg.ReadOnly, i == 0 && ms.Overlay)
 			}
 			if err != nil {
 				v.Close() //nolint:errcheck // what the layers built so far hold
 				return nil, fmt.Errorf("mount %s -> %s: %w", ms.Source, dst, err)
 			}
 			mount.Layers = append(mount.Layers, layer)
+		}
+		// only the topmost layer is changed by the guest: the ones under it are the lower layers of an overlay, whatever mode their own flags gave them
+		for i := 1; i < len(mount.Layers); i++ {
+			mount.Layers[i].Writable = false
 		}
 		if specs[len(specs)-1].Type == "tmpfs" && len(specs) == 1 {
 			mount.FSType = vfs.FSTypeTmpfs
@@ -180,15 +195,28 @@ func buildTmpfsLayer(ms *MountSpec) (vfs.Layer, error) {
 	return vfs.Layer{Mem: b, Writable: !ro}, nil
 }
 
+// defaultShmSize is the size of the tmpfs at /dev/shm that the guest has unless it was given one, which is what Docker gives a container.
+const defaultShmSize = 64 << 20
+
+// residualDelay is how long a layer's Residual keeps a change back to write it with the others that come: every write replaces the whole file, so a program that makes thousands of files (an install, an extraction) would otherwise write it thousands of times, and its cost grows with the square of the count (3000 files took 14 seconds).  The first change after a quiet time is written at once, so that a Residual that cannot be written fails that change, and a crash loses what was made in the last 100 milliseconds.
+const residualDelay = 100 * time.Millisecond
+
 // buildBindLayer opens one bind-mount layer: the os.Root-confined backend plus its Residual.  residual=off suppresses the Residual entirely (no load, no write target); a present file loads read-only for ro mounts and residual=ro; an absent file becomes an in-memory writable Residual only on writable mounts (writes land in Phase 4).
-func buildBindLayer(ms *MountSpec, cfgReadOnly bool) (vfs.Layer, error) {
-	b, err := upper.New(ms.Source)
-	if err != nil {
-		return vfs.Layer{}, fmt.Errorf("open source: %w", err)
-	}
+func buildBindLayer(ms *MountSpec, cfgReadOnly, topmost bool) (vfs.Layer, error) {
 	ro := cfgReadOnly
 	if ms.ReadOnly != nil {
 		ro = *ms.ReadOnly
+	}
+	if topmost && !ro { // the topmost writable overlay is state that grows from empty, so that it is not there yet is how it starts
+		if _, err := os.Stat(ms.Source); errors.Is(err, fs.ErrNotExist) {
+			if err := os.MkdirAll(ms.Source, 0o700); err != nil {
+				return vfs.Layer{}, fmt.Errorf("make the upper layer: %w", err)
+			}
+		}
+	}
+	b, err := upper.New(ms.Source)
+	if err != nil {
+		return vfs.Layer{}, fmt.Errorf("open source: %w", err)
 	}
 	var res *inode.Residual
 	if ms.Residual != ResidualModeOff {
@@ -199,6 +227,7 @@ func buildBindLayer(ms *MountSpec, cfgReadOnly bool) (vfs.Layer, error) {
 			b.Close() //nolint:errcheck
 			return vfs.Layer{}, fmt.Errorf("load Residual: %w", err)
 		}
+		res.SetDelay(residualDelay)
 	}
 	return vfs.Layer{Backend: b, Residual: res, Writable: !ro}, nil
 }

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -157,5 +159,42 @@ func TestMountFlagsKeepTheirOrder(t *testing.T) {
 		if v := flags.Lookup(name).Value; v.String() != "" || v.Type() == "" {
 			t.Errorf("--%s has value %q, type %q", name, v.String(), v.Type())
 		}
+	}
+}
+
+// A missing --overlay directory is the upper layer's starting state, and is let through to simulation.BuildVFS (which makes it) only where nothing is over it and the guest may write to it; anywhere else it is the mistake it looks like.
+func TestRootMountLetsAMissingUpperLayerThrough(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "upper")
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		flag     string
+		value    string
+		upper    bool
+		readOnly bool
+		fail     bool
+	}{
+		{name: "the topmost overlay", flag: "--overlay", value: missing, upper: true},
+		{name: "the topmost overlay, rw", flag: "--overlay", value: missing + ":rw", upper: true},
+		{name: "the topmost overlay under --read-only, rw", flag: "--overlay", value: missing + ":rw", upper: true, readOnly: true},
+		{name: "the topmost overlay, ro", flag: "--overlay", value: missing + ":ro", upper: true, fail: true},
+		{name: "the topmost overlay under --read-only", flag: "--overlay", value: missing, upper: true, readOnly: true, fail: true},
+		{name: "an overlay with another over it", flag: "--overlay", value: missing, fail: true},
+		{name: "a root", flag: "--root", value: missing, fail: true},
+		{name: "a file", flag: "--overlay", value: file, upper: true, fail: true},
+	} {
+		_, err := rootMount(tc.flag, tc.value, tc.upper, tc.readOnly)
+		switch {
+		case tc.fail && (err == nil || !strings.Contains(err.Error(), "not a directory")):
+			t.Errorf("%s: got %v, want a not-a-directory error", tc.name, err)
+		case !tc.fail && err != nil:
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+	if _, err := os.Stat(missing); err == nil {
+		t.Error("parsing the flag made the directory: that is BuildVFS's")
 	}
 }

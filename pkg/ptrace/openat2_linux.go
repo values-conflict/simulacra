@@ -97,6 +97,9 @@ func (s *supervisor) handleOpenat2(ctx *simulation.SyscallCtx, regs *ptraceRegs)
 		fail(syscall.ENOENT)
 		return
 	}
+	if root := ctx.Process.Root(); root != "/" && strings.HasPrefix(name, "/") && resolve&unix.RESOLVE_IN_ROOT == 0 {
+		name = underRoot(root, name) // from the task's own root
+	}
 	base := ""
 	if !strings.HasPrefix(name, "/") || resolve&resolveScoped != 0 {
 		if base, errno = dirfdBase(ctx.Process, ctx.Args[0]); errno != 0 {
@@ -109,7 +112,10 @@ func (s *supervisor) handleOpenat2(ctx *simulation.SyscallCtx, regs *ptraceRegs)
 		fail(errno)
 		return
 	}
-	if s.openPath(ctx, regs, vpath, 1, int32(flags), uint32(mode), limits) {
+	if pass, kernelFlags := s.openPath(ctx, regs, vpath, 1, int32(flags), uint32(mode), limits); pass {
+		if kernelFlags != int32(flags) { // a file that was made here is only opened by the kernel
+			flags = uint64(uint32(kernelFlags))
+		}
 		setNumber(ctx.Thread, regs, unix.SYS_OPENAT)
 		setArg(ctx.Thread, regs, 2, flags)
 		setArg(ctx.Thread, regs, 3, mode)

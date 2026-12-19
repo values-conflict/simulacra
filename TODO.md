@@ -34,10 +34,8 @@
 - (Phase 1) the `pkg/integration/process` package hangs about once in fifty full runs (`TestBroadcastKill`, once; a 600-second hang before that; run alone, it did not in 150 runs), with every supervisor goroutine idle and one `runBPid` for host PID 0, which only `handleForkClone` can make, from a fork event whose message was 0.  A guard now refuses to trace a child with no ID and logs `fork event with no child`; 60 full runs with it did not hang and did not log, which is not enough to say that it is the cause.  What would find it: a CI run that hangs and shows that line (or does not), or a loop of full runs under load with the guard's log kept.  Why would `PTRACE_GETEVENTMSG` say 0 for a fork the kernel reported?  A child killed by `kill(-1, SIGKILL)` before the event is read is the guess.
   - see PHASES.md, Phase 1
 
-- (Phase 3) a guest that writes a file of a tree (or of the host's, which the write copies into the tree) while a process of the guest runs it succeeds, where Linux answers `ETXTBSY` to an open for writing, or a `truncate`, of a file that is being run; the process is not harmed (it runs from a sealed copy, and a file that is replaced by `rename` or `unlink` is the same as on Linux), so what is lost is the error, which `cp` and `install` show and some programs retry on -- emulate it (the supervisor records the executable of each process: refuse a write, a truncate, and a copy-up of a file that a live process runs), or leave it?
-  - see PHASES.md, Phase 3: "A program that is in the tree runs"
-
-- (Phase 4) the Residual is JSON, so it cannot record a path or attribute name that is not UTF-8, and such writes fail EILSEQ -- keep refusing them, or define an encoding for them (a format version bump)?
+- (Phase 4) a bare `simulacra run` has the host's `/` as an implicit base whose mode DESIGN has follow `--read-only`, which is read-write by default, so now that a guest can change a directory of the host, `simulacra run rm ~/file` would delete a real file -- the implicit base is read-only (a layer over it, or `--root /:rw`, takes the writes); keep it so, or follow DESIGN?  (recommend keeping it: a user who wants the host's own files changed says so, and `--root /:rw` is how)
+  - see DESIGN.md §Virtual Filesystem → Writes to a directory layer
 
 - (Phase 5) `SECCOMP_IOCTL_NOTIF_ADDFD` cannot substitute the path of an `open` under `FLAG_CONTINUE` -- keep a `ptrace` stop on syscalls whose paths are substituted?  (The Phase 3 half of this, how a guest gets a descriptor the supervisor holds, is settled: see PHASES.md, Phase 3.)
   - injection could not serve `chdir`, `statfs`, or the extended attribute calls, whose paths are substituted too
@@ -57,8 +55,6 @@
 - `operator completion`, VFS-aware completion, generated man pages, the custom help tree, and file bind mounts are specified but no phase delivers them -- schedule them, or drop them from DESIGN?
 
 - `pkg/loader`, `pkg/trap` (its `posix_trap` backend included, which DESIGN §CI/CD expected to validate from Phase 1), and `pkg/pid`, whose table lives in `pkg/simulation`, are stubs no phase fills -- schedule them, or delete them?
-
-- (Phase 4) hard link groups and file timestamps are meant to be recorded in the Residual, which format version 1 cannot do, and no phase delivers `simulacra residual upgrade` -- add the new version and the command with Phase 4, or leave out hard link tracking and recorded timestamps?
 
 - (Phase 5) under Docker's default seccomp profile, `mount`, `unshare`, module loading, and others are refused before `USER_NOTIF` sees them (DESIGN §Constraints: Vanilla docker run) -- keep a `ptrace` stop for those, require `seccomp=unconfined` or simulacra's own profile, or accept the degraded features, which include targets earlier phases passed?
   - see PHASES.md, Phase 5 → "Blocking decisions"

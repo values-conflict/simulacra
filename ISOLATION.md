@@ -2,7 +2,7 @@
 
 Every place where the supervisor uses a resource of the host that guests share, or that a guest's choice could reach, carries an `// ISOLATION:` comment next to it, which says what it uses, which invariant of [DESIGN.md](DESIGN.md)'s "The Isolation Invariant" it was checked against, and why it is safe.  This file is generated from those comments by `go generate` (`gen_isolation.go`): do not edit it, change the comment.  A comment that is missing a part, or cites an invariant that DESIGN.md does not have, makes the generation fail.
 
-47 places.
+49 places.
 
 ## the isolation invariant
 
@@ -41,6 +41,10 @@ Every place where the supervisor uses a resource of the host that guests share, 
 - `pkg/ptrace/pids_linux.go`, `supervisor.translatePIDs`: native syscall naming a task by host ID.
   - Checked: no resource shared outside the supervised process tree is modified.
   - Safe because: only IDs of supervised tasks resolve (outside --pid=host, which asks for host IDs by design).
+
+- `pkg/ptrace/pids_linux.go`, `supervisor.userPriority`: native syscall naming a task by host ID.
+  - Checked: no resource shared outside the supervised process tree is modified.
+  - Safe because: only the host IDs of tasks of this simulation are named, which the supervisor's table has.
 
 - `pkg/ptrace/process_linux.go`, `detachKilled`: native PTRACE_DETACH of a supervised task, by the supervisor that traces it.
   - Checked: only tasks of the simulation are touched.
@@ -188,10 +192,14 @@ Every place where the supervisor uses a resource of the host that guests share, 
   - Checked: the path is what the VFS resolved.
   - Safe because: only attribute names are read.
 
-- `pkg/vfs/mem_target.go`, `copyFileUp`: read of the host file a lower layer holds, to copy it into the tree.
+- `pkg/vfs/dirstore.go`, `dirStore.xattrState`: query of an extended attribute of the host file a layer holds.
   - Checked: the path is what the VFS resolved.
-  - Safe because: it is opened read-only, and only a regular file is copied.
+  - Safe because: the call only asks whether the attribute is there, and does not follow a final symbolic link.
 
 - `pkg/vfs/resolve.go`, `followByKernel`: stat of a host /proc path that traverses a magic link.
   - Checked: reached only through a mount that exposes the host's /proc, which is passed through until it is synthesized (phase 6).
   - Safe because: only metadata is read.
+
+- `pkg/vfs/write_target.go`, `copyFileUp`: read of the host file a lower layer holds, to copy it into the tree.
+  - Checked: the path is what the VFS resolved.
+  - Safe because: it is opened read-only, and only a regular file is copied.

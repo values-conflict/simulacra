@@ -4,7 +4,7 @@ import "golang.org/x/sys/unix"
 
 // hasAccessPermFor is the one point where discretionary access is decided (DESIGN.md, "The permission decision point").  It applies the POSIX owner/group/other bit selection: virtual UID 0 bypasses everything; owner bits when EUID == fileUID; group bits when EGID == fileGID or fileGID is in the supplementary groups; else other bits.  want is an OR of r/w/x bit masks (0o444/0o222/0o111).
 func hasAccessPermFor(mode, fileUID, fileGID uint32, c *Creds, want uint32) bool {
-	if c.EUID == 0 {
+	if c.Privileged() {
 		return true // virtual root ignores r/w/x bits
 	}
 	// want is the wanted bit replicated across all three octal positions (R_OK -> 0o444, W_OK -> 0o222, X_OK -> 0o111, all -> 0o777); sel is the one triplet (owner/group/other) that applies, so sel&want picks the bit out of it.
@@ -19,6 +19,9 @@ func hasAccessPermFor(mode, fileUID, fileGID uint32, c *Creds, want uint32) bool
 	}
 	return sel&want != 0
 }
+
+// Privileged reports whether the credentials are those of virtual root, which the rules that give a power to root alone (CAP_DAC_OVERRIDE, CAP_FOWNER, CAP_CHOWN, CAP_MKNOD, and the others) ask, until capabilities are virtualized (phase 6): the one place a credential is compared with 0 to decide what may be done is here, in the setuid family's rules (pkg/simulation/creds.go), and in the check that holds them to it (internal/decisions).
+func (c *Creds) Privileged() bool { return c.EUID == 0 }
 
 // groupMember reports whether gid is in groups.
 func groupMember(groups []uint32, gid uint32) bool {

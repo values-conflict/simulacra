@@ -112,22 +112,30 @@ func whitedOut(l Layer, rel string) bool {
 	return rec != nil && rec.Whiteout
 }
 
-// CopyUp COW-copies a lower-layer-owned regular file into the mount's topmost writable layer and returns the new host path.  No-op (original path, nil error) when the file already lives in a writable layer or the mount has none.
-func (v *VirtualFS) CopyUp(r *Resolved) (string, error) {
-	w := r.Mount.WritableIndex()
-	if w < 0 || r.Layer == w {
-		return r.HostPath, nil
-	}
-	if err := r.Mount.Layers[w].Backend.CopyFrom(r.HostPath, r.Rel); err != nil {
-		return "", err
-	}
-	return r.Mount.Layers[w].Backend.Dir() + r.Rel, nil
+// Caps is what the VFS asks of the host's capabilities that the supervisor has (CAP_CHOWN, CAP_FOWNER and the like): whether the host's files can be given an owner, and are the supervisor's to change whoever's they are.
+type Caps interface {
+	Has(capability int) bool
+}
+
+// SetCaps tells the VFS what the supervisor has.
+func (v *VirtualFS) SetCaps(c Caps) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.caps = c
+}
+
+// has reports whether the supervisor has the capability.
+func (v *VirtualFS) has(capability int) bool {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.caps != nil && v.caps.Has(capability)
 }
 
 // VirtualFS is the per-mount-namespace virtual filesystem: the ordered mount table plus per-Simulation counters.
 type VirtualFS struct {
 	mu     sync.RWMutex
 	mounts []*Mount
+	caps   Caps // nil: none
 
 	nextMountID      uint64
 	nextSyntheticIno atomic.Uint64

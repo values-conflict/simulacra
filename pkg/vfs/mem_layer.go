@@ -5,6 +5,7 @@
 package vfs
 
 import (
+	"errors"
 	"io/fs"
 	"path"
 	"reflect"
@@ -65,12 +66,16 @@ func (l Layer) hostDir() string {
 	return l.Backend.Dir()
 }
 
-// close lets go of what the layer holds.
+// close lets go of what the layer holds, after writing the changes that its Residual has been keeping back.
 func (l Layer) close() error {
-	if l.Mem != nil {
-		return l.Mem.Close()
+	var kept error
+	if l.Residual != nil {
+		kept = l.Residual.Close()
 	}
-	return l.Backend.Close()
+	if l.Mem != nil {
+		return errors.Join(kept, l.Mem.Close())
+	}
+	return errors.Join(kept, l.Backend.Close())
 }
 
 // hostPath is the host path of rel in the layer, which is what the guest's kernel opens for it (info is what the layer says of it): none for an in-memory layer's regular files (whose data is a descriptor of the supervisor's, handed to the guest), the host's root for its directories, for a FIFO or socket the real one that stands behind it, if one does, and for a character device the host's device of the same kind if the synthetic /dev has it.

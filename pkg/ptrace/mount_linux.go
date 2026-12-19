@@ -15,7 +15,7 @@ import (
 )
 
 // mayMount is whether a guest may change the mount table: what CAP_SYS_ADMIN allows, which here is virtual root, the only privilege a guest has.  It is the one place that is decided, as the access checks are.
-func mayMount(c *simulation.SharedCreds) bool { return c.VirtualEUID == 0 }
+func mayMount(c *simulation.SharedCreds) bool { return c.Snapshot().Privileged() }
 
 // the flags of mount(2) that make a mount something other than a new one of a tmpfs
 const mountOther = unix.MS_BIND | unix.MS_MOVE | unix.MS_SHARED | unix.MS_PRIVATE | unix.MS_SLAVE | unix.MS_UNBINDABLE
@@ -73,13 +73,13 @@ func (s *supervisor) handleMount(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		return
 	}
 	// the root of a tmpfs is the mounter's, unless it is said to be another's
-	creds := ctx.Process.Creds()
+	creds := ctx.Process.Creds().Snapshot()
 	if spec.UID == nil {
-		uid := creds.VirtualFsUID
+		uid := creds.FsUID
 		spec.UID = &uid
 	}
 	if spec.GID == nil {
-		gid := creds.VirtualFsGID
+		gid := creds.FsGID
 		spec.GID = &gid
 	}
 	m, err := simulation.NewTmpfsMount(r.VPath, spec)

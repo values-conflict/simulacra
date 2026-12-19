@@ -61,14 +61,10 @@ func (s *supervisor) guestPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, add
 	return name, true
 }
 
-// toVFSCreds translates a process's virtual credentials into the VFS permission-check context.
+// toVFSCreds translates a process's virtual credentials into the VFS permission-check context.  Files are checked by the IDs the kernel checks them by, the file-system ones, which are the effective IDs unless setfsuid(2) or setfsgid(2) has made them other; access(2) is by the real ones, and says so itself.
 func toVFSCreds(c *simulation.SharedCreds) *vfs.Creds {
-	creds := &vfs.Creds{
-		RUID: c.VirtualRUID, EUID: c.VirtualEUID,
-		RGID: c.VirtualRGID, EGID: c.VirtualEGID,
-	}
-	creds.Groups = c.Groups()
-	return creds
+	s := c.Snapshot()
+	return &vfs.Creds{RUID: s.RUID, EUID: s.FsUID, RGID: s.RGID, EGID: s.FsGID, Groups: s.Groups}
 }
 
 // statTBytes serializes a syscall.Stat_t into the wire layout of the struct stat the guest's ABI has: for the native one, its size and layout are the architecture's, 144 bytes on x86-64 and 128 on arm64, and Go's Stat_t matches the kernel field-for-field; a 32-bit ABI's is its struct stat64.
@@ -122,27 +118,27 @@ func (s *supervisor) serveResolvedStat(thread *simulation.TracedThread, regs *pt
 
 // handleGetID answers getuid/geteuid/getgid/getegid from virtual credentials.
 func (s *supervisor) handleGetID(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
-	c := ctx.Process.Creds()
+	c := ctx.Process.Creds().Snapshot()
 	switch ctx.Nr {
 	case unix.SYS_GETUID:
-		s.intercept(ctx.Thread, regs, uint64(c.VirtualRUID))
+		s.intercept(ctx.Thread, regs, uint64(c.RUID))
 	case unix.SYS_GETEUID:
-		s.intercept(ctx.Thread, regs, uint64(c.VirtualEUID))
+		s.intercept(ctx.Thread, regs, uint64(c.EUID))
 	case unix.SYS_GETGID:
-		s.intercept(ctx.Thread, regs, uint64(c.VirtualRGID))
+		s.intercept(ctx.Thread, regs, uint64(c.RGID))
 	case unix.SYS_GETEGID:
-		s.intercept(ctx.Thread, regs, uint64(c.VirtualEGID))
+		s.intercept(ctx.Thread, regs, uint64(c.EGID))
 	}
 }
 
 // handleGetres answers getresuid/getresgid: three 4-byte little-endian writes to the caller's pointers.
 func (s *supervisor) handleGetres(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
-	c := ctx.Process.Creds()
+	c := ctx.Process.Creds().Snapshot()
 	var ids [3]uint32
 	if ctx.Nr == unix.SYS_GETRESUID {
-		ids = [3]uint32{c.VirtualRUID, c.VirtualEUID, c.VirtualSUID}
+		ids = [3]uint32{c.RUID, c.EUID, c.SUID}
 	} else {
-		ids = [3]uint32{c.VirtualRGID, c.VirtualEGID, c.VirtualSGID}
+		ids = [3]uint32{c.RGID, c.EGID, c.SGID}
 	}
 	s.redirectHarmless(regs)
 	for i := 0; i < 3; i++ {
@@ -306,37 +302,53 @@ func (s *supervisor) handleOpen(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 // serveOpen is the open(2) family's read side, for the path argument pathArg anchored at dirfd.
 func (s *supervisor) serveOpen(ctx *simulation.SyscallCtx, regs *ptraceRegs, dirfd uintptr, pathArg int, flags int32, mode uint32) {
 	if vpath, _, ok := s.virtualPath(ctx, regs, dirfd, ctx.Args[pathArg], false); ok {
-		s.openPath(ctx, regs, vpath, pathArg, flags, mode, nil)
+		if pass, kernelFlags := s.openPath(ctx, regs, vpath, pathArg, flags, mode, nil); pass && kernelFlags != flags {
+			setArg(ctx.Thread, regs, pathArg+1, uint64(uint32(kernelFlags))) // the flags follow the path in open and openat
+		}
 	}
 }
 
-// openPath resolves the anchored path vpath, within limits, refuses what would change the filesystem (phase 2), and otherwise substitutes what the kernel is to open for argument pathArg, allocating a getdents64 cursor for merged and synthetic directories.  mode is what a file it makes is to have.  It reports whether the kernel is to run the call with the path substituted, and false after failing the syscall, or after dealing with it altogether, as the open of a file of an in-memory layer is, which gives the guest a descriptor and the call a result of its own.
-func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string, pathArg int, flags int32, mode uint32, limits *vfs.Limits) bool {
-	fail := func(errno syscall.Errno) bool {
+// openPath resolves the anchored path vpath, within limits, refuses what would change the filesystem where no layer takes the change, and otherwise substitutes what the kernel is to open for argument pathArg, allocating a getdents64 cursor for merged and synthetic directories.  mode is what a file it makes is to have.  It reports whether the kernel is to run the call with the path substituted, and with which flags (the guest's, but for a file that was made here, which the kernel is only to open), and false after failing the syscall, or after dealing with it altogether, as the open of a file of an in-memory layer is, which gives the guest a descriptor and the call a result of its own.
+func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string, pathArg int, flags int32, mode uint32, limits *vfs.Limits) (pass bool, kernelFlags int32) {
+	guestFlags := flags
+	fail := func(errno syscall.Errno) (bool, int32) {
 		s.intercept(ctx.Thread, regs, negErrno(errno))
-		return false
+		return false, guestFlags
 	}
 	pathOnly := flags&unix.O_PATH != 0 // the kernel ignores the access and creation flags
 	exclusive := !pathOnly && flags&(unix.O_CREAT|unix.O_EXCL) == unix.O_CREAT|unix.O_EXCL
 	opts := resolveOpts(ctx.Process, flags&unix.O_NOFOLLOW == 0 && !exclusive)
-	opts.Limits = limits
+	if limits != nil { // those of an openat2, which have the root as well in what they are
+		opts.Limits = limits
+	}
 	r, err := ctx.Sim.VFS.Resolve(vpath, opts)
+	made := false // the file is one that this open has just made, which the kernel is only to open
 	if err != nil {
 		errno := vfs.ErrnoOf(err)
-		if errno == syscall.ENOENT && flags&unix.O_CREAT != 0 && !pathOnly {
-			if ctx.Sim.VFS.Reserved(vpath, opts) {
-				return fail(syscall.EACCES)
-			}
-			// a directory of an in-memory layer takes the file; any other is a tree that cannot be changed
-			if handled := s.createInMemory(ctx, regs, vpath, flags, mode, opts.Creds, opts); handled {
-				return false
-			}
-			errno = syscall.EROFS // phase 2: read-only VFS
+		if errno != syscall.ENOENT || flags&unix.O_CREAT == 0 || pathOnly {
+			return fail(errno)
 		}
-		return fail(errno)
+		if ctx.Sim.VFS.Reserved(vpath, opts) {
+			return fail(syscall.EACCES)
+		}
+		// a directory of an in-memory layer takes the file, and so does one of a directory layer that guests change; any other is a tree that cannot be changed
+		if handled := s.createInMemory(ctx, regs, vpath, flags, mode, opts.Creds, opts); handled {
+			return false, guestFlags
+		}
+		var createErrno syscall.Errno
+		if made, createErrno = s.createOnHost(ctx, vpath, flags, mode, opts); createErrno != 0 {
+			return fail(createErrno)
+		}
+		if r, err = ctx.Sim.VFS.Resolve(vpath, opts); err != nil { // coverage exception: it was made a moment ago
+			return fail(vfs.ErrnoOf(err))
+		}
+		if made {
+			flags &^= unix.O_CREAT | unix.O_EXCL // the kernel opens what is there
+			exclusive = false
+		}
 	}
 	if flags&unix.O_TMPFILE == unix.O_TMPFILE && !pathOnly && !r.Magic && s.openTemp(ctx, regs, r, flags, mode, opts) {
-		return false // a file with no name, in a tree, or the refusal of one
+		return false, guestFlags // a file with no name, in a tree, or the refusal of one
 	}
 	if r.Mem == nil && !pathOnly && !r.Magic && !r.Synthetic && r.Mode&unix.S_IFMT == unix.S_IFREG && (flags&unix.O_ACCMODE != unix.O_RDONLY || flags&unix.O_TRUNC != 0) {
 		// a file of a layer below an in-memory tree is copied into the tree to be written
@@ -348,18 +360,21 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 	}
 	if r.Mem != nil && !pathOnly && r.Mode&unix.S_IFMT == unix.S_IFREG {
 		s.openMemFile(ctx, regs, r, flags, exclusive, opts.Creds)
-		return false
+		return false, guestFlags
+	}
+	if kind := r.Mode & unix.S_IFMT; r.Synthetic && r.HostPath == "" && !pathOnly && !r.IsSymlink && kind != unix.S_IFDIR {
+		return fail(syscall.ENXIO) // a node that the guest made in /dev, of numbers that nothing of the host's is behind
 	}
 	if kind := r.Mode & unix.S_IFMT; r.Mem != nil && !pathOnly && !r.IsSymlink && kind != unix.S_IFDIR && !((kind == unix.S_IFIFO || kind == unix.S_IFCHR) && r.HostPath != "") {
 		return fail(syscall.ENXIO) // a socket, a block device, or a device the synthetic /dev has no kind of has nothing behind it to open (a FIFO has the real one, and a device of a kind it has the host's, which the kernel opens)
 	}
 	host := r.HostPath
-	if pathOnly && r.Mem != nil && r.Mode&unix.S_IFMT != unix.S_IFDIR {
+	if pathOnly && (r.Mem != nil || r.Synthetic && r.HostPath == "") && r.Mode&unix.S_IFMT != unix.S_IFDIR {
 		host = vfs.MemHostPath // a descriptor to name the file by, which the supervisor answers for
 	}
 	if !pathOnly {
 		var errno syscall.Errno
-		if host, errno = s.openTarget(ctx.Thread, r, opts.Creds, flags, exclusive); errno != 0 {
+		if host, errno = s.openTarget(ctx.Thread, r, opts.Creds, flags, exclusive, made); errno != 0 {
 			return fail(errno)
 		}
 	}
@@ -376,7 +391,7 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 
 	if !s.redirectPath(ctx, regs, pathArg, host) {
 		ctx.Sim.ReleaseDirCursor(cursor)
-		return false
+		return false, guestFlags
 	}
 	ctx.Thread.PendingOpenRecord = true
 	ctx.Thread.PendingOpenDirCursor = cursor
@@ -387,11 +402,11 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 			ctx.Thread.PendingOpenVFSPath = e.VFSPath
 		}
 	}
-	return true
+	return true, flags
 }
 
-// openTarget returns the host path the kernel is to open for r with flags, or why r may not be so opened.  Permission is checked against the VIRTUAL metadata: the kernel's own check would use the host file's owner and mode, which is exactly what fakeroot must override.
-func (s *supervisor) openTarget(thread *simulation.TracedThread, r *vfs.Resolved, creds *vfs.Creds, flags int32, exclusive bool) (string, syscall.Errno) {
+// openTarget returns the host path the kernel is to open for r with flags, or why r may not be so opened.  Permission is checked against the VIRTUAL metadata: the kernel's own check would use the host file's owner and mode, which is exactly what fakeroot must override.  A file that this open has just made (made) is open to the one who made it, whatever mode it was given.
+func (s *supervisor) openTarget(thread *simulation.TracedThread, r *vfs.Resolved, creds *vfs.Creds, flags int32, exclusive, made bool) (string, syscall.Errno) {
 	access := flags & unix.O_ACCMODE
 	writes := access != unix.O_RDONLY || flags&unix.O_TRUNC != 0 || flags&unix.O_TMPFILE == unix.O_TMPFILE
 	kind := r.Mode & unix.S_IFMT
@@ -412,8 +427,11 @@ func (s *supervisor) openTarget(thread *simulation.TracedThread, r *vfs.Resolved
 			return "", errno // phase 2: read-only VFS
 		}
 	}
-	if access != unix.O_WRONLY && !r.HasAccessPerm(creds, 0o444) || access != unix.O_RDONLY && !r.HasAccessPerm(creds, 0o222) {
+	if !made && (access != unix.O_WRONLY && !r.HasAccessPerm(creds, 0o444) || access != unix.O_RDONLY && !r.HasAccessPerm(creds, 0o222)) {
 		return "", syscall.EACCES
+	}
+	if writes && s.textBusy(r) {
+		return "", syscall.ETXTBSY
 	}
 	return host, 0
 }
@@ -552,7 +570,7 @@ func (s *supervisor) handleChdir(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 
 // handleGetcwd serves getcwd(2) from the tracked virtual CWD: it writes the path plus NUL into the buffer and returns the byte count, or ERANGE if the buffer is too small.
 func (s *supervisor) handleGetcwd(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
-	cwd := ctx.Process.CWD()
+	cwd := seenFromRoot(ctx.Process.Root(), ctx.Process.CWD()) // as the task sees it, from its root
 	size := int(ctx.Args[1])
 	if len(cwd)+1 > size {
 		s.intercept(ctx.Thread, regs, negErrno(syscall.ERANGE))

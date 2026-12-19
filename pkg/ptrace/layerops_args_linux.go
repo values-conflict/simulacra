@@ -1,6 +1,6 @@
 //go:build linux
 
-// What each syscall that changes an in-memory tree asks for, read from its arguments into a memOp: where the arguments are, in what layout, and in the ABI of the task.
+// What each syscall that changes an in-memory tree asks for, read from its arguments into a layerOp: where the arguments are, in what layout, and in the ABI of the task.
 
 package ptrace
 
@@ -20,9 +20,9 @@ func narrowIs(regs *ptraceRegs, name string) bool {
 	return ok && regs.abi == abiNarrow && syscallNumber(regs.nr()) == n
 }
 
-// mutateMem serves the change to the filesystem that the syscall asks for, if it is one the tree of an in-memory layer serves, and reports whether it did.  The path the change is made to is vpath, as anchored; a second path, an old name, is read here.  A syscall that this does not read is not handled, and is refused as a read-only tree refuses it.
-func (s *supervisor) mutateMem(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string) (handled bool) {
-	op, state := s.memOpOf(ctx, regs, ctx.Nr, vpath)
+// mutateLayer serves the change to the filesystem that the syscall asks for, if it is one the tree of an in-memory layer serves, and reports whether it did.  The path the change is made to is vpath, as anchored; a second path, an old name, is read here.  A syscall that this does not read is not handled, and is refused as a read-only tree refuses it.
+func (s *supervisor) mutateLayer(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string) (handled bool) {
+	op, state := s.layerOpOf(ctx, regs, ctx.Nr, vpath)
 	switch state {
 	case argsFailed:
 		return true
@@ -30,7 +30,7 @@ func (s *supervisor) mutateMem(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpa
 		return false
 	}
 	opts := resolveOpts(ctx.Process, op.follow)
-	handled, errno := serveMemOp(ctx.Sim.VFS, opts, guestUmask(ctx.Process.HostTGID()), op)
+	handled, errno := serveLayerOp(ctx.Sim.VFS, opts, guestUmask(ctx.Process.HostTGID()), op)
 	if handled {
 		s.intercept(ctx.Thread, regs, negErrno(errno))
 	}
@@ -44,12 +44,12 @@ const (
 	argsUnserved
 )
 
-// memOpOf reads the arguments of syscall nr into the op they ask for.  It fails the syscall itself (argsFailed) when an argument cannot be read.
-func (s *supervisor) memOpOf(ctx *simulation.SyscallCtx, regs *ptraceRegs, nr uintptr, vpath string) (memOp, int) {
+// layerOpOf reads the arguments of syscall nr into the op they ask for.  It fails the syscall itself (argsFailed) when an argument cannot be read.
+func (s *supervisor) layerOpOf(ctx *simulation.SyscallCtx, regs *ptraceRegs, nr uintptr, vpath string) (layerOp, int) {
 	a := ctx.Args
-	fail := func(errno syscall.Errno) (memOp, int) {
+	fail := func(errno syscall.Errno) (layerOp, int) {
 		s.intercept(ctx.Thread, regs, negErrno(errno))
-		return memOp{}, argsFailed
+		return layerOp{}, argsFailed
 	}
 	second := func(dirfd uintptr, addr uintptr) (string, bool) {
 		p, _, ok := s.virtualPath(ctx, regs, dirfd, addr, false)
@@ -57,36 +57,36 @@ func (s *supervisor) memOpOf(ctx *simulation.SyscallCtx, regs *ptraceRegs, nr ui
 	}
 	switch nr {
 	case sysMkdir:
-		return memOp{kind: opMkdir, path: vpath, mode: uint32(a[1])}, argsRead
+		return layerOp{kind: opMkdir, path: vpath, mode: uint32(a[1])}, argsRead
 	case unix.SYS_MKDIRAT:
-		return memOp{kind: opMkdir, path: vpath, mode: uint32(a[2])}, argsRead
+		return layerOp{kind: opMkdir, path: vpath, mode: uint32(a[2])}, argsRead
 	case sysMknod:
-		return memOp{kind: opMknod, path: vpath, mode: uint32(a[1]), dev: uint64(a[2]), newFIFO: s.backings.fifo}, argsRead
+		return layerOp{kind: opMknod, path: vpath, mode: uint32(a[1]), dev: uint64(a[2]), newFIFO: s.backings.fifo}, argsRead
 	case unix.SYS_MKNODAT:
-		return memOp{kind: opMknod, path: vpath, mode: uint32(a[2]), dev: uint64(a[3]), newFIFO: s.backings.fifo}, argsRead
+		return layerOp{kind: opMknod, path: vpath, mode: uint32(a[2]), dev: uint64(a[3]), newFIFO: s.backings.fifo}, argsRead
 	case sysSymlink, unix.SYS_SYMLINKAT:
 		target, errno := readPath(ctx.ReadMem, a[0])
 		if errno != 0 {
 			return fail(errno)
 		}
-		return memOp{kind: opSymlink, path: vpath, target: target}, argsRead
+		return layerOp{kind: opSymlink, path: vpath, target: target}, argsRead
 	case sysLink:
 		old, ok := second(atFDCWD, a[0])
 		if !ok {
-			return memOp{}, argsFailed
+			return layerOp{}, argsFailed
 		}
-		return memOp{kind: opLink, path: old, path2: vpath}, argsRead
+		return layerOp{kind: opLink, path: old, path2: vpath}, argsRead
 	case unix.SYS_LINKAT:
 		if held, state := s.heldForLink(ctx, regs, vpath); state != argsUnserved {
 			return held, state
 		}
 		old, ok := second(a[0], a[1])
 		if !ok {
-			return memOp{}, argsFailed
+			return layerOp{}, argsFailed
 		}
-		return memOp{kind: opLink, path: old, path2: vpath, follow: a[4]&unix.AT_SYMLINK_FOLLOW != 0}, argsRead
+		return layerOp{kind: opLink, path: old, path2: vpath, follow: a[4]&unix.AT_SYMLINK_FOLLOW != 0}, argsRead
 	case sysUnlink:
-		return memOp{kind: opUnlink, path: vpath}, argsRead
+		return layerOp{kind: opUnlink, path: vpath}, argsRead
 	case unix.SYS_UNLINKAT:
 		if a[2]&^unix.AT_REMOVEDIR != 0 {
 			return fail(syscall.EINVAL)
@@ -95,43 +95,43 @@ func (s *supervisor) memOpOf(ctx *simulation.SyscallCtx, regs *ptraceRegs, nr ui
 		if a[2]&unix.AT_REMOVEDIR != 0 {
 			kind = opRmdir
 		}
-		return memOp{kind: kind, path: vpath}, argsRead
+		return layerOp{kind: kind, path: vpath}, argsRead
 	case sysRmdir:
-		return memOp{kind: opRmdir, path: vpath}, argsRead
+		return layerOp{kind: opRmdir, path: vpath}, argsRead
 	case sysRename:
 		to, ok := second(atFDCWD, a[1])
 		if !ok {
-			return memOp{}, argsFailed
+			return layerOp{}, argsFailed
 		}
-		return memOp{kind: opRename, path: vpath, path2: to}, argsRead
+		return layerOp{kind: opRename, path: vpath, path2: to}, argsRead
 	case unix.SYS_RENAMEAT, unix.SYS_RENAMEAT2:
 		to, ok := second(a[2], a[3])
 		if !ok {
-			return memOp{}, argsFailed
+			return layerOp{}, argsFailed
 		}
-		op := memOp{kind: opRename, path: vpath, path2: to}
+		op := layerOp{kind: opRename, path: vpath, path2: to}
 		if nr == unix.SYS_RENAMEAT2 {
 			op.flags = uint32(a[4])
 		}
 		return op, argsRead
 	case sysChmod:
-		return memOp{kind: opChmod, path: vpath, follow: true, mode: uint32(a[1])}, argsRead
+		return layerOp{kind: opChmod, path: vpath, follow: true, mode: uint32(a[1])}, argsRead
 	case unix.SYS_FCHMODAT:
-		return memOp{kind: opChmod, path: vpath, follow: true, mode: uint32(a[2])}, argsRead
+		return layerOp{kind: opChmod, path: vpath, follow: true, mode: uint32(a[2])}, argsRead
 	case sysFchmodat2:
 		if a[3]&^unix.AT_SYMLINK_NOFOLLOW != 0 {
 			return fail(syscall.EINVAL)
 		}
-		return memOp{kind: opChmod, path: vpath, follow: a[3]&unix.AT_SYMLINK_NOFOLLOW == 0, mode: uint32(a[2])}, argsRead
+		return layerOp{kind: opChmod, path: vpath, follow: a[3]&unix.AT_SYMLINK_NOFOLLOW == 0, mode: uint32(a[2])}, argsRead
 	case sysChown:
-		return memOp{kind: opChown, path: vpath, follow: true, uid: uint32(a[1]), gid: uint32(a[2])}, argsRead
+		return layerOp{kind: opChown, path: vpath, follow: true, uid: uint32(a[1]), gid: uint32(a[2])}, argsRead
 	case sysLchown:
-		return memOp{kind: opChown, path: vpath, uid: uint32(a[1]), gid: uint32(a[2])}, argsRead
+		return layerOp{kind: opChown, path: vpath, uid: uint32(a[1]), gid: uint32(a[2])}, argsRead
 	case unix.SYS_FCHOWNAT:
 		if a[4]&^(unix.AT_SYMLINK_NOFOLLOW|unix.AT_EMPTY_PATH) != 0 {
 			return fail(syscall.EINVAL)
 		}
-		return memOp{kind: opChown, path: vpath, follow: a[4]&unix.AT_SYMLINK_NOFOLLOW == 0, uid: uint32(a[2]), gid: uint32(a[3])}, argsRead
+		return layerOp{kind: opChown, path: vpath, follow: a[4]&unix.AT_SYMLINK_NOFOLLOW == 0, uid: uint32(a[2]), gid: uint32(a[3])}, argsRead
 	case sysUtime, sysUtimes, sysFutimesat:
 		return s.timesOp(ctx, regs, vpath)
 	case unix.SYS_UTIMENSAT:
@@ -148,7 +148,7 @@ func (s *supervisor) memOpOf(ctx *simulation.SyscallCtx, regs *ptraceRegs, nr ui
 		case isNarrow(ctx):
 			length = int64(int32(a[1]))
 		}
-		return memOp{kind: opTruncate, path: vpath, follow: true, length: length}, argsRead
+		return layerOp{kind: opTruncate, path: vpath, follow: true, length: length, busy: s.textBusy}, argsRead
 	case unix.SYS_SETXATTR, unix.SYS_LSETXATTR:
 		name, errno := readPath(ctx.ReadMem, a[1])
 		if errno != 0 {
@@ -163,19 +163,19 @@ func (s *supervisor) memOpOf(ctx *simulation.SyscallCtx, regs *ptraceRegs, nr ui
 				return fail(syscall.EFAULT)
 			}
 		}
-		return memOp{kind: opSetxattr, path: vpath, follow: nr == unix.SYS_SETXATTR, name: name, value: value, flags: uint32(a[4])}, argsRead
+		return layerOp{kind: opSetxattr, path: vpath, follow: nr == unix.SYS_SETXATTR, name: name, value: value, flags: uint32(a[4])}, argsRead
 	case unix.SYS_REMOVEXATTR, unix.SYS_LREMOVEXATTR:
 		name, errno := readPath(ctx.ReadMem, a[1])
 		if errno != 0 {
 			return fail(errno)
 		}
-		return memOp{kind: opRemovexattr, path: vpath, follow: nr == unix.SYS_REMOVEXATTR, name: name}, argsRead
+		return layerOp{kind: opRemovexattr, path: vpath, follow: nr == unix.SYS_REMOVEXATTR, name: name}, argsRead
 	}
-	return memOp{}, argsUnserved
+	return layerOp{}, argsUnserved
 }
 
 // heldForLink reads a linkat that names the file by a descriptor of the guest's: by its link in /proc, with AT_SYMLINK_FOLLOW (the way a file made with O_TMPFILE is given a name), or with an empty path and AT_EMPTY_PATH, which the kernel lets only a caller that can read any file (root, here).  argsUnserved is any other: a name, or a descriptor that holds no file of a tree, which are linked, or refused, as before.
-func (s *supervisor) heldForLink(ctx *simulation.SyscallCtx, regs *ptraceRegs, newpath string) (memOp, int) {
+func (s *supervisor) heldForLink(ctx *simulation.SyscallCtx, regs *ptraceRegs, newpath string) (layerOp, int) {
 	a := ctx.Args
 	flags := a[4]
 	var fd simulation.VirtualFD
@@ -183,40 +183,40 @@ func (s *supervisor) heldForLink(ctx *simulation.SyscallCtx, regs *ptraceRegs, n
 	case flags&unix.AT_EMPTY_PATH != 0:
 		old, errno := readPath(ctx.ReadMem, a[1])
 		if errno != 0 || old != "" {
-			return memOp{}, argsUnserved // the read fails, or it is a name, for the usual path to say
+			return layerOp{}, argsUnserved // the read fails, or it is a name, for the usual path to say
 		}
-		if resolveOpts(ctx.Process, true).Creds.EUID != 0 {
+		if !resolveOpts(ctx.Process, true).Creds.Privileged() {
 			s.intercept(ctx.Thread, regs, negErrno(syscall.ENOENT))
-			return memOp{}, argsFailed
+			return layerOp{}, argsFailed
 		}
 		fd = simulation.VirtualFD(int32(a[0]))
 	case flags&unix.AT_SYMLINK_FOLLOW != 0:
 		old, _, ok := s.virtualPath(ctx, regs, a[0], a[1], false)
 		if !ok {
-			return memOp{}, argsFailed
+			return layerOp{}, argsFailed
 		}
 		r, err := ctx.Sim.VFS.Resolve(old, resolveOpts(ctx.Process, true))
 		if err != nil || !r.Magic {
-			return memOp{}, argsUnserved
+			return layerOp{}, argsUnserved
 		}
 		var own bool
 		if fd, own = ownDescriptor(ctx.Process, r.HostPath); !own {
-			return memOp{}, argsUnserved
+			return layerOp{}, argsUnserved
 		}
 	default:
-		return memOp{}, argsUnserved
+		return layerOp{}, argsUnserved
 	}
 	e, found := ctx.Process.GetFD(fd)
 	if !found || e.Hold == nil {
-		return memOp{}, argsUnserved
+		return layerOp{}, argsUnserved
 	}
-	return memOp{kind: opLinkHeld, path2: newpath, held: e.Hold.Handle(), heldTree: e.Hold.Tree}, argsRead
+	return layerOp{kind: opLinkHeld, path2: newpath, held: e.Hold.Handle(), heldTree: e.Hold.Tree}, argsRead
 }
 
 // timesOp reads the times of utime, utimes, futimesat and utimensat, in the layout of the task's ABI.
-func (s *supervisor) timesOp(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string) (memOp, int) {
+func (s *supervisor) timesOp(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string) (layerOp, int) {
 	a := ctx.Args
-	op := memOp{kind: opUtimens, path: vpath, follow: true}
+	op := layerOp{kind: opUtimens, path: vpath, follow: true}
 	var addr uintptr
 	switch ctx.Nr {
 	case sysUtime, sysUtimes:
@@ -227,7 +227,7 @@ func (s *supervisor) timesOp(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath
 		addr = a[2]
 		if a[3]&^(unix.AT_SYMLINK_NOFOLLOW|unix.AT_EMPTY_PATH) != 0 {
 			s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
-			return memOp{}, argsFailed
+			return layerOp{}, argsFailed
 		}
 		op.follow = a[3]&unix.AT_SYMLINK_NOFOLLOW == 0
 	}
@@ -246,7 +246,7 @@ func (s *supervisor) timesOp(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath
 	}
 	if err := ctx.ReadMem(addr, buf[:n]); err != nil {
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT))
-		return memOp{}, argsFailed
+		return layerOp{}, argsFailed
 	}
 	field := func(i int) int64 {
 		if word == 8 {
@@ -272,7 +272,7 @@ func (s *supervisor) timesOp(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath
 			}
 			if frac < 0 || frac >= 1e9 {
 				s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
-				return memOp{}, argsFailed
+				return layerOp{}, argsFailed
 			}
 			t := time.Unix(sec, frac)
 			op.times[i] = &t
@@ -281,15 +281,21 @@ func (s *supervisor) timesOp(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath
 	return op, argsRead
 }
 
-// mutateMemByDescriptor serves the change that a syscall makes to the file open as fd, if that is a file of an in-memory layer: the by-descriptor syscalls take the arguments of the by-path ones with the descriptor in the place of the path.  A file the supervisor holds for the descriptor is changed as it is, whatever it is called now, or if it is called nothing; any other, a directory, by the name it was opened by, if it still has it.  ftruncate is the kernel's, since the guest holds the file.
-func (s *supervisor) mutateMemByDescriptor(ctx *simulation.SyscallCtx, regs *ptraceRegs, fd uintptr) bool {
+// mutateLayerByDescriptor serves the change that a syscall makes to the file open as fd, if that is a file of an in-memory layer: the by-descriptor syscalls take the arguments of the by-path ones with the descriptor in the place of the path.  A file the supervisor holds for the descriptor is changed as it is, whatever it is called now, or if it is called nothing; any other, a directory, by the name it was opened by, if it still has it.  ftruncate is the kernel's, since the guest holds the file.
+func (s *supervisor) mutateLayerByDescriptor(ctx *simulation.SyscallCtx, regs *ptraceRegs, fd uintptr) bool {
 	e, ok := ctx.Process.GetFD(simulation.VirtualFD(int32(fd)))
 	if !ok || e.Hold == nil && e.VFSPath == "" {
 		return false
 	}
 	if e.Hold == nil {
-		if r, err := ctx.Sim.VFS.Resolve(e.VFSPath, resolveOpts(ctx.Process, true)); err != nil || r.Mem == nil {
+		// a file of a layer that guests change, the tree of an in-memory one or a directory of the host (by its name: a host file's data is the kernel's, which the guest holds)
+		if _, err := ctx.Sim.VFS.FindEntry(e.VFSPath, resolveOpts(ctx.Process, true)); err != nil {
 			return false
+		}
+		if ctx.Nr == unix.SYS_FTRUNCATE {
+			if r, err := ctx.Sim.VFS.Resolve(e.VFSPath, resolveOpts(ctx.Process, true)); err == nil && r.Mem == nil {
+				return true // the kernel does it, to the descriptor it holds, which it holds to being open for writing
+			}
 		}
 	}
 	nr := ctx.Nr
@@ -305,7 +311,7 @@ func (s *supervisor) mutateMemByDescriptor(ctx *simulation.SyscallCtx, regs *ptr
 	case unix.SYS_FTRUNCATE:
 		return s.limitTruncate(ctx, regs, e.Hold) // the kernel does it, if the file may be that long
 	}
-	op, state := s.memOpOf(ctx, regs, nr, e.VFSPath)
+	op, state := s.layerOpOf(ctx, regs, nr, e.VFSPath)
 	switch state {
 	case argsFailed:
 		return true
@@ -324,9 +330,9 @@ func (s *supervisor) mutateMemByDescriptor(ctx *simulation.SyscallCtx, regs *ptr
 		if err != nil {
 			return false // it is closed: not this descriptor's any longer
 		}
-		errno, handled = changeAttributes(opts.Creds, vfs.HeldResolved(info), h, func() syscall.Errno { return 0 }, op)
+		errno, handled = changeAttributes(opts.Creds, vfs.HeldResolved(info), h, func(bool) syscall.Errno { return 0 }, op)
 	} else {
-		handled, errno = serveMemOp(ctx.Sim.VFS, opts, guestUmask(ctx.Process.HostTGID()), op)
+		handled, errno = serveLayerOp(ctx.Sim.VFS, opts, guestUmask(ctx.Process.HostTGID()), op)
 	}
 	if handled {
 		s.intercept(ctx.Thread, regs, negErrno(errno))

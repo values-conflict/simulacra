@@ -25,7 +25,18 @@ import (
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"github.com/values-conflict/simulacra/pkg/supervisor"
+	"github.com/values-conflict/simulacra/pkg/vfs/inode"
 )
+
+// mustResidual loads the Residual that the layer directory dir holds, as it is now.
+func mustResidual(t *testing.T, dir string) *inode.Residual {
+	t.Helper()
+	r, err := inode.Load(inode.PathOf(dir), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
 
 func TestMain(m *testing.M) {
 	// Bootstrap must be the first call: if _SIMULACRA_FUNC is set this process is a re-exec'd guest worker and Bootstrap will dispatch and os.Exit.
@@ -172,7 +183,7 @@ var fnVFSReport = supervisor.RegisterFunc("vfs/report", func() error {
 		out("chdir-enoent-ok", true)
 	}
 
-	// read-only VFS: mutations are EROFS
+	// a change goes to the writable upper layer, or is EROFS where there is none
 	if err := os.Mkdir("/newdir", 0o755); err != nil {
 		out("mkdir-errno", errnoName(err))
 	} else {
@@ -521,12 +532,36 @@ func TestVFSTier2(t *testing.T) {
 		t.Errorf("chdir /nonexistent = %q, want ENOENT", got)
 	}
 
-	// read-only VFS
-	if got := get("mkdir-errno"); got != "read-only file system" {
-		t.Errorf("mkdir /newdir = %q, want EROFS (phase 2 read-only)", got)
+	// the changes land in the upper layer, owned (by the Residual) by virtual root, which the guest is
+	if get("mkdir-ok") != "true" || get("write-ok") != "true" {
+		t.Errorf("mkdir /newdir, write /newfile = %q, %q, want both to succeed in the writable upper layer", rep["mkdir-ok"], rep["write-ok"])
 	}
-	if got := get("write-errno"); got != "read-only file system" {
-		t.Errorf("write /newfile = %q, want EROFS (phase 2 read-only)", got)
+	if b, err := os.ReadFile(filepath.Join(upper, "newfile")); err != nil || string(b) != "x" {
+		t.Errorf("the file the guest wrote is %q, %v in the upper layer, want x", b, err)
+	}
+	if fi, err := os.Stat(filepath.Join(upper, "newdir")); err != nil || !fi.IsDir() {
+		t.Errorf("the directory the guest made is %v, %v in the upper layer", fi, err)
+	}
+	for _, name := range []string{"/newdir", "/newfile"} {
+		if rec := mustResidual(t, upper).Get(name); rec == nil || rec.UID == nil || *rec.UID != 0 || rec.GID == nil || *rec.GID != 0 {
+			t.Errorf("Residual of %s = %+v, want the owner virtual root (the host's file is the supervisor's)", name, rec)
+		}
+	}
+}
+
+// TestVFSReadOnly is the same battery with every mount read-only, as --read-only has it: a change is EROFS, and nothing lands in the upper layer.
+func TestVFSReadOnly(t *testing.T) {
+	lower, upper := buildTrees(t, buildReportUID(t))
+	rep := runGuest(t, lower, upper, fnVFSReport, func(cfg *simulation.Config) { cfg.ReadOnly = true })
+	for _, key := range []string{"mkdir-errno", "write-errno"} {
+		if got := rep[key]; got != "read-only file system" {
+			t.Errorf("%s = %q, want EROFS (every mount is read-only)", key, got)
+		}
+	}
+	for _, name := range []string{"newdir", "newfile"} {
+		if _, err := os.Lstat(filepath.Join(upper, name)); err == nil {
+			t.Errorf("%s was made in the upper layer of a read-only simulation", name)
+		}
 	}
 }
 

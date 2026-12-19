@@ -91,8 +91,11 @@ func (s *supervisor) pinDescriptor(ctx *simulation.SyscallCtx, fd uintptr) (stri
 
 // writableOnReadOnly reports why r may not be opened for writing, if it may not: only pipes, devices, and the like leave the filesystem alone.  Where r was reached through a /proc magic link, host is the path to open in its place.
 func (s *supervisor) writableOnReadOnly(thread *simulation.TracedThread, r *vfs.Resolved) (host string, errno syscall.Errno) {
-	if r.Mem != nil && !r.Magic && r.Mount.Layers[r.Layer].Writable { // an in-memory layer's tree can be written
-		return r.HostPath, 0
+	// a layer that guests change (an in-memory tree, or a directory of the host), or one of a directory below it, whose regular files are copied up before they are written (what is not one is not written to the filesystem at all)
+	if !r.Magic && !r.Synthetic && r.Mount != nil {
+		if w := r.Mount.WritableIndex(); w >= 0 && (r.Layer == w || r.Mem == nil) {
+			return r.HostPath, 0
+		}
 	}
 	if r.Magic {
 		return s.pinChangeable(thread, r.HostPath)
@@ -117,7 +120,7 @@ var byPath = map[uintptr]uintptr{
 
 // changeDescriptor serves a syscall that would change the file open as fd: it fails EROFS on a file of the tree, and is otherwise made to act on the pinned file.
 func (s *supervisor) changeDescriptor(ctx *simulation.SyscallCtx, regs *ptraceRegs, fd uintptr) {
-	if s.mutateMemByDescriptor(ctx, regs, fd) { // a file of an in-memory layer is changed in the tree, not in the descriptor the guest holds
+	if s.mutateLayerByDescriptor(ctx, regs, fd) { // a file of an in-memory layer is changed in the tree, not in the descriptor the guest holds
 		return
 	}
 	path, errno := s.pinDescriptor(ctx, fd)
@@ -228,7 +231,6 @@ const (
 var refused = map[uintptr]syscall.Errno{
 	// the mount table and root directory (phase 9; mount and umount2 of a tmpfs are served: mount_linux.go)
 	unix.SYS_PIVOT_ROOT:    syscall.EPERM,
-	unix.SYS_CHROOT:        syscall.EPERM,
 	unix.SYS_OPEN_TREE:     syscall.ENOSYS,
 	sysOpenTreeAttr:        syscall.ENOSYS,
 	unix.SYS_MOVE_MOUNT:    syscall.ENOSYS,

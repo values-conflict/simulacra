@@ -74,6 +74,8 @@ func (s *supervisor) createInMemory(ctx *simulation.SyscallCtx, regs *ptraceRegs
 		return false
 	case err != nil:
 		return fail(vfs.ErrnoOf(err))
+	case target.Mem == nil:
+		return false // a directory layer of the host: createOnHost
 	case target.Slash:
 		return fail(syscall.EISDIR) // a file is not made with a slash after its name
 	case !target.Parent.HasAccessPerm(creds, 0o222) || !target.Parent.HasAccessPerm(creds, 0o111):
@@ -103,14 +105,17 @@ func (s *supervisor) openTemp(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *v
 	case r.Mode&unix.S_IFMT != unix.S_IFDIR:
 		return fail(syscall.ENOTDIR)
 	}
-	e, err := ctx.Sim.VFS.FindMemEntry(r.VPath, opts)
+	e, err := ctx.Sim.VFS.FindEntry(r.VPath, opts)
 	switch {
-	case err == syscall.EROFS:
+	case err == syscall.EROFS: // nothing here that is changed: the kernel refuses it as it does a read-only one
 		return false
 	case err != nil:
 		return fail(vfs.ErrnoOf(err))
 	case !mayChangeDirectory(opts.Creds, e.Entry):
 		return fail(syscall.EACCES)
+	case e.Mem == nil:
+		// a directory layer's files are the host's, and a file with no name is a host file that has no name for the Residual to record the owner and mode the guest sees against: it would be somebody else's at the host and the supervisor's at once.  What the kernel says of a filesystem that has no such file is what the libraries that ask for one (glibc's tmpfile, Python's TemporaryFile, mkstemp's callers) take as the cue to make a named file and remove it, which the layer takes
+		return fail(syscall.EOPNOTSUPP)
 	}
 	creds := opts.Creds
 	gid := creds.EGID
@@ -144,6 +149,9 @@ func (s *supervisor) openMemFile(ctx *simulation.SyscallCtx, regs *ptraceRegs, r
 		return
 	case access != unix.O_WRONLY && !r.HasAccessPerm(creds, 0o444) || access != unix.O_RDONLY && !r.HasAccessPerm(creds, 0o222):
 		fail(syscall.EACCES)
+		return
+	case writes && s.textBusy(r):
+		fail(syscall.ETXTBSY)
 		return
 	}
 	h, err := r.Mem.Open(r.Rel)
@@ -427,12 +435,14 @@ func (s *supervisor) copyUpForWrite(ctx *simulation.SyscallCtx, r *vfs.Resolved,
 		return nil, syscall.ENOTDIR
 	case access != unix.O_RDONLY && !r.HasAccessPerm(opts.Creds, 0o222):
 		return nil, syscall.EACCES
+	case s.textBusy(r): // before a copy is made of what cannot be written
+		return nil, syscall.ETXTBSY
 	}
-	e, err := ctx.Sim.VFS.FindMemEntry(vpath, opts)
+	e, err := ctx.Sim.VFS.FindEntry(vpath, opts)
 	if err != nil || e.InTree {
-		return r, 0 // no tree to copy it into: it is refused as a read-only one is, below
+		return r, 0 // no layer to copy it into, or it is there: it is refused as a read-only one is, or opened, below
 	}
-	if err := ctx.Sim.VFS.CopyUpToTree(e); err != nil {
+	if err := ctx.Sim.VFS.CopyUpEntry(e, false); err != nil {
 		return nil, vfs.ErrnoOf(err)
 	}
 	copied, err := ctx.Sim.VFS.Resolve(vpath, opts)

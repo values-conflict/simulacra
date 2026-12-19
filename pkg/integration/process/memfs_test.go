@@ -1293,7 +1293,7 @@ int main(int argc, char **argv) {
 	for (int i = 0; i < 8; i++) bad += waitpid(kids[i], &status, 0) != kids[i] || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
 	CHECK(30, bad == 0);
 
-	// a program that is written over while it runs goes on as it was
+	// a program that runs is not written over, as Linux has it; one that is replaced by name goes on as it was, since what is run is another file
 	int gate[2], ready[2];
 	char c;
 	CHECK(31, pipe(gate) == 0 && pipe(ready) == 0);
@@ -1313,7 +1313,10 @@ int main(int argc, char **argv) {
 	CHECK(37, read(ready[0], &c, 1) == 1); // it has been run
 	char junk[65536];
 	memset(junk, 'X', sizeof junk);
-	int w = open("/mnt/copy", O_WRONLY | O_TRUNC);
+	errno = 0;
+	CHECK(38, open("/mnt/copy", O_WRONLY | O_TRUNC) == -1 && errno == ETXTBSY);
+	CHECK(39, unlink("/mnt/copy") == 0);
+	int w = open("/mnt/copy", O_WRONLY | O_CREAT | O_TRUNC, 0755);
 	CHECK(32, w >= 0);
 	for (int i = 0; i < 20; i++) CHECK(33, write(w, junk, sizeof junk) == sizeof junk);
 	CHECK(34, close(w) == 0 && write(gate[1], "g", 1) == 1);

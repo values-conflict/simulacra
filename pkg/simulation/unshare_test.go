@@ -67,35 +67,3 @@ func TestCloneSharesDirectoryUnderCloneFS(t *testing.T) {
 		})
 	}
 }
-
-func TestSetIDKeeps(t *testing.T) {
-	// as left by running a set-user-ID root program as user 1000
-	creds := &SharedCreds{VirtualRUID: 1000, VirtualEUID: 0, VirtualSUID: 0, VirtualRGID: 5, VirtualEGID: 5, VirtualSGID: 5, VirtualGroups: []uint32{4, 20}}
-	const keep = KeepID
-	tests := []struct {
-		name string
-		got  bool
-		kept bool
-	}{
-		{"setuid to the effective ID would move the real one", creds.SetuidKeeps(0), false},
-		{"setuid to the real ID would move the effective one", creds.SetuidKeeps(1000), false},
-		{"setgid to the only group ID", creds.SetgidKeeps(5), true},
-		{"setgid to another", creds.SetgidKeeps(6), false},
-		{"setreuid of nothing", creds.SetreuidKeeps(keep, keep), true},
-		{"setreuid of the effective ID alone", creds.SetreuidKeeps(keep, 0), true},
-		{"setreuid naming the real ID, saved already effective", creds.SetreuidKeeps(1000, keep), true},
-		{"setreuid changing the effective ID", creds.SetreuidKeeps(keep, 1000), false},
-		{"setregid as it is", creds.SetregidKeeps(5, 5), true},
-		{"setresuid as it is", creds.SetresuidKeeps(1000, 0, 0), true},
-		{"setresuid dropping the saved ID", creds.SetresuidKeeps(keep, keep, 1000), false},
-		{"setresgid as it is", creds.SetresgidKeeps(5, keep, 5), true},
-		{"setgroups reordered", creds.SetgroupsKeeps([]uint32{20, 4}), true},
-		{"setgroups dropping one", creds.SetgroupsKeeps([]uint32{4}), false},
-		{"setreuid that would move the saved ID", (&SharedCreds{VirtualRUID: 1, VirtualEUID: 1, VirtualSUID: 2}).SetreuidKeeps(1, keep), false},
-	}
-	for _, tt := range tests {
-		if tt.got != tt.kept {
-			t.Errorf("%s: kept = %t, want %t", tt.name, tt.got, tt.kept)
-		}
-	}
-}

@@ -16,6 +16,9 @@ type Limits struct {
 	NoSymlinks   bool // following any link is ELOOP
 	NoMagicLinks bool // following a /proc magic link is ELOOP
 	NoXDev       bool // leaving the starting mount is EXDEV
+
+	// Chroot says that InRoot is the root directory of the task (chroot(2)) and not the limit of one call: what a task does with a /proc magic link is its own, whatever its root.
+	Chroot bool
 }
 
 // up applies ".." at the directory dir, reporting whether dir is as far up as these limits go.
@@ -51,7 +54,7 @@ func (l *Limits) magic() error {
 	switch {
 	case l == nil:
 		return nil
-	case l.Beneath || l.InRoot:
+	case l.Beneath || l.InRoot && !l.Chroot:
 		return syscall.EXDEV
 	case l.NoMagicLinks || l.NoSymlinks:
 		return syscall.ELOOP

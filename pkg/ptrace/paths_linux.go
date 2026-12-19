@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
@@ -74,7 +75,7 @@ func (s *supervisor) virtualPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, d
 		return "", true, true
 	}
 	if name[0] == '/' {
-		return name, false, true // dirfd is not consulted
+		return anchored(ctx.Process, name), false, true // dirfd is not consulted
 	}
 	base, errno := dirfdBase(ctx.Process, dirfd)
 	if errno != 0 {
@@ -84,14 +85,32 @@ func (s *supervisor) virtualPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, d
 	return joinVPath(base, name), false, true
 }
 
-// resolveOpts is the context in which proc's paths resolve: its credentials, and its own identity for /proc/self.
+// anchored is the virtual path of the absolute name, which a task that has had its root moved (chroot) takes from there.
+func anchored(proc *simulation.Process, name string) string {
+	if root := proc.Root(); root != "/" {
+		return underRoot(root, name)
+	}
+	return name
+}
+
+// underRoot is the virtual path of the absolute name as seen from the root directory root: where the name, which starts with a slash, is below it.  Dot segments are left for resolution, which stops ".." at the root.
+func underRoot(root, name string) string {
+	return strings.TrimSuffix(root, "/") + name
+}
+
+// resolveOpts is the context in which proc's paths resolve: its credentials, its root directory, and its own identity for /proc/self.
 func resolveOpts(proc *simulation.Process, follow bool) vfs.ResolveOpts {
-	return vfs.ResolveOpts{
+	root := proc.Root()
+	opts := vfs.ResolveOpts{
 		Follow: follow,
 		Creds:  toVFSCreds(proc.Creds()),
 		// the kernel's working directory is where the process started, and its root the host's: both links are the guest's own
-		Self: &vfs.Self{TGID: proc.HostTGID(), TID: proc.HostPID(), Exe: proc.Exe(), Cwd: proc.CWD(), Root: "/"},
+		Self: &vfs.Self{TGID: proc.HostTGID(), TID: proc.HostPID(), Exe: proc.Exe(), Cwd: seenFromRoot(root, proc.CWD()), Root: "/"},
 	}
+	if root != "/" { // ".." at the root stays there, and a link to an absolute path starts there
+		opts.Limits = &vfs.Limits{Root: root, InRoot: true, Chroot: true}
+	}
+	return opts
 }
 
 // resolve resolves vpath for the calling task, failing the syscall if it cannot.
@@ -195,7 +214,7 @@ func (s *supervisor) handleMutation(ctx *simulation.SyscallCtx, regs *ptraceRegs
 		s.changeDescriptor(ctx, regs, dirfd)
 		return
 	}
-	if s.mutateMem(ctx, regs, vpath) { // the tree of an in-memory layer can be changed
+	if s.mutateLayer(ctx, regs, vpath) { // the tree of an in-memory layer can be changed
 		return
 	}
 	errno := syscall.EROFS
@@ -280,4 +299,12 @@ func (s *supervisor) accessErrno(thread *simulation.TracedThread, r *vfs.Resolve
 		}
 	}
 	return 0
+}
+
+// guestJoin anchors name as the guest names it, at the directory base, or from the root of the task that opts are of if it is absolute.
+func guestJoin(opts vfs.ResolveOpts, base, name string) string {
+	if opts.Limits != nil && opts.Limits.Chroot && path.IsAbs(name) {
+		return underRoot(opts.Limits.Root, name)
+	}
+	return joinVPath(base, name)
 }

@@ -1,58 +1,204 @@
 package simulation
 
-import "slices"
+import (
+	"slices"
+	"syscall"
+)
 
-// The setuid family's decisions.  Changing an identity arrives with phase 4; until then these say which calls ask only for what a process already has, and so can succeed.
+// The identity of a process, and how setuid(2) and its relatives change it.  The kernel's own credentials are never touched (the supervisor's user is the only one the host knows): what changes is the virtual identity, by the rules of kernel/sys.c.  The privileged case of each rule is that of CAP_SETUID and CAP_SETGID, which until capabilities are virtualized (phase 6) virtual root has and nobody else does.
 
 // KeepID, as an argument to setreuid(2), setresuid(2) and their group counterparts, leaves an ID as it is.
 const KeepID = ^uint32(0)
 
-// keeps reports whether asking for want leaves an ID that is have unchanged.
-func keeps(want, have uint32) bool { return want == KeepID || want == have }
+// ngroupsMax is the kernel's NGROUPS_MAX.
+const ngroupsMax = 65536
 
-// SetuidKeeps reports whether setuid(id) would change nothing.
-func (c *SharedCreds) SetuidKeeps(id uint32) bool {
-	return id == c.VirtualRUID && id == c.VirtualEUID && id == c.VirtualSUID
+// Credentials is a consistent copy of the identity of a process.
+type Credentials struct {
+	RUID, EUID, SUID, FsUID uint32
+	RGID, EGID, SGID, FsGID uint32
+	Groups                  []uint32 // supplementary groups, in the order getgroups(2) lists them
 }
 
-// SetgidKeeps reports whether setgid(id) would change nothing.
-func (c *SharedCreds) SetgidKeeps(id uint32) bool {
-	return id == c.VirtualRGID && id == c.VirtualEGID && id == c.VirtualSGID
+// Snapshot returns the identity as it is now.
+func (c *SharedCreds) Snapshot() Credentials {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return Credentials{
+		RUID: c.VirtualRUID, EUID: c.VirtualEUID, SUID: c.VirtualSUID, FsUID: c.VirtualFsUID,
+		RGID: c.VirtualRGID, EGID: c.VirtualEGID, SGID: c.VirtualSGID, FsGID: c.VirtualFsGID,
+		Groups: slices.Clone(c.VirtualGroups),
+	}
 }
 
-// SetreuidKeeps reports whether setreuid(r, e) would change nothing.
-func (c *SharedCreds) SetreuidKeeps(r, e uint32) bool {
-	return setreKeeps(r, e, c.VirtualRUID, c.VirtualEUID, c.VirtualSUID)
+// Privileged reports whether the identity may change those of the system: virtual root.
+func (c Credentials) Privileged() bool { return c.EUID == 0 }
+
+// Setuid is setuid(2): a privileged process sets all three IDs, and any other only the effective one, to its real or saved ID.
+func (c *SharedCreds) Setuid(uid uint32) syscall.Errno {
+	if uid == KeepID {
+		return syscall.EINVAL
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case c.VirtualEUID == 0:
+		c.VirtualRUID, c.VirtualSUID = uid, uid
+	case uid != c.VirtualRUID && uid != c.VirtualSUID:
+		return syscall.EPERM
+	}
+	c.VirtualEUID, c.VirtualFsUID = uid, uid
+	return 0
 }
 
-// SetregidKeeps reports whether setregid(r, e) would change nothing.
-func (c *SharedCreds) SetregidKeeps(r, e uint32) bool {
-	return setreKeeps(r, e, c.VirtualRGID, c.VirtualEGID, c.VirtualSGID)
+// Setgid is setgid(2), by the same rule.
+func (c *SharedCreds) Setgid(gid uint32) syscall.Errno {
+	if gid == KeepID {
+		return syscall.EINVAL
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case c.VirtualEUID == 0:
+		c.VirtualRGID, c.VirtualSGID = gid, gid
+	case gid != c.VirtualRGID && gid != c.VirtualSGID:
+		return syscall.EPERM
+	}
+	c.VirtualEGID, c.VirtualFsGID = gid, gid
+	return 0
 }
 
-// setreKeeps is the shared rule, which also moves the saved ID: to the effective one, whenever the real ID is given or the effective one is set to other than the real.
-func setreKeeps(r, e, real, effective, saved uint32) bool {
-	savedMoves := r != KeepID || (e != KeepID && e != real)
-	return keeps(r, real) && keeps(e, effective) && (!savedMoves || saved == effective)
+// setre is setreuid(2) and setregid(2): the real ID may be set to the real or effective one, and the effective ID to any of the three; and the saved ID follows the effective one when the real ID is set, or the effective one is set to other than the real.
+func setre(r, e uint32, real, effective, saved *uint32, fs *uint32, privileged bool) syscall.Errno {
+	newReal, newEffective, newSaved := *real, *effective, *saved
+	if r != KeepID {
+		newReal = r
+		if r != *real && r != *effective && !privileged {
+			return syscall.EPERM
+		}
+	}
+	if e != KeepID {
+		newEffective = e
+		if e != *real && e != *effective && e != *saved && !privileged {
+			return syscall.EPERM
+		}
+	}
+	if r != KeepID || e != KeepID && e != *real {
+		newSaved = newEffective
+	}
+	*real, *effective, *saved, *fs = newReal, newEffective, newSaved, newEffective
+	return 0
 }
 
-// SetresuidKeeps reports whether setresuid(r, e, s) would change nothing.
-func (c *SharedCreds) SetresuidKeeps(r, e, s uint32) bool {
-	return keeps(r, c.VirtualRUID) && keeps(e, c.VirtualEUID) && keeps(s, c.VirtualSUID)
+// Setreuid is setreuid(2).
+func (c *SharedCreds) Setreuid(r, e uint32) syscall.Errno {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return setre(r, e, &c.VirtualRUID, &c.VirtualEUID, &c.VirtualSUID, &c.VirtualFsUID, c.VirtualEUID == 0)
 }
 
-// SetresgidKeeps reports whether setresgid(r, e, s) would change nothing.
-func (c *SharedCreds) SetresgidKeeps(r, e, s uint32) bool {
-	return keeps(r, c.VirtualRGID) && keeps(e, c.VirtualEGID) && keeps(s, c.VirtualSGID)
+// Setregid is setregid(2).
+func (c *SharedCreds) Setregid(r, e uint32) syscall.Errno {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return setre(r, e, &c.VirtualRGID, &c.VirtualEGID, &c.VirtualSGID, &c.VirtualFsGID, c.VirtualEUID == 0)
 }
 
-// MaySetGroups reports whether the process may call setgroups(2) at all: virtual root alone may.
-func (c *SharedCreds) MaySetGroups() bool { return c.VirtualEUID == 0 }
+// setres is setresuid(2) and setresgid(2): each ID that is given is set, and the unprivileged may only name one they have.
+func setres(r, e, s uint32, real, effective, saved, fs *uint32, privileged bool) syscall.Errno {
+	if !privileged {
+		for _, id := range []uint32{r, e, s} {
+			if id != KeepID && id != *real && id != *effective && id != *saved {
+				return syscall.EPERM
+			}
+		}
+	}
+	if r != KeepID {
+		*real = r
+	}
+	if e != KeepID {
+		*effective = e
+	}
+	if s != KeepID {
+		*saved = s
+	}
+	*fs = *effective
+	return 0
+}
 
-// SetgroupsKeeps reports whether setting the supplementary groups to list, in any order, would change nothing.
-func (c *SharedCreds) SetgroupsKeeps(list []uint32) bool {
-	want, have := slices.Clone(list), c.Groups()
-	slices.Sort(want)
-	slices.Sort(have)
-	return slices.Equal(want, have)
+// Setresuid is setresuid(2).
+func (c *SharedCreds) Setresuid(r, e, s uint32) syscall.Errno {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return setres(r, e, s, &c.VirtualRUID, &c.VirtualEUID, &c.VirtualSUID, &c.VirtualFsUID, c.VirtualEUID == 0)
+}
+
+// Setresgid is setresgid(2).
+func (c *SharedCreds) Setresgid(r, e, s uint32) syscall.Errno {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return setres(r, e, s, &c.VirtualRGID, &c.VirtualEGID, &c.VirtualSGID, &c.VirtualFsGID, c.VirtualEUID == 0)
+}
+
+// Setfsuid is setfsuid(2): it sets the ID that files are checked by if it is one the process has, or it is privileged, and says what the ID was in either case.
+func (c *SharedCreds) Setfsuid(uid uint32) (was uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	was = c.VirtualFsUID
+	if uid != KeepID && (c.VirtualEUID == 0 || uid == c.VirtualRUID || uid == c.VirtualEUID || uid == c.VirtualSUID || uid == c.VirtualFsUID) {
+		c.VirtualFsUID = uid
+	}
+	return was
+}
+
+// Setfsgid is setfsgid(2).
+func (c *SharedCreds) Setfsgid(gid uint32) (was uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	was = c.VirtualFsGID
+	if gid != KeepID && (c.VirtualEUID == 0 || gid == c.VirtualRGID || gid == c.VirtualEGID || gid == c.VirtualSGID || gid == c.VirtualFsGID) {
+		c.VirtualFsGID = gid
+	}
+	return was
+}
+
+// Setgroups is setgroups(2): privileged only, and the list is kept sorted, as the kernel keeps it.
+func (c *SharedCreds) Setgroups(list []uint32) syscall.Errno {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case c.VirtualEUID != 0:
+		return syscall.EPERM
+	case len(list) > ngroupsMax:
+		return syscall.EINVAL
+	}
+	c.VirtualGroups = slices.Sorted(slices.Values(list))
+	return 0
+}
+
+// MaySetGroups reports whether the process may call setgroups(2) at all, which is for the privileged.
+func (c *SharedCreds) MaySetGroups() bool { return c.Snapshot().Privileged() }
+
+// Groups returns a copy of the supplementary group list (the caller may mutate it).
+func (c *SharedCreds) Groups() []uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.VirtualGroups)
+}
+
+// Exec is what execve(2) does to the identity of a process that runs a program whose file is owned by uid and gid, and has the set-user-ID bit if setuid, the set-group-ID bit if setgid: the saved and file-system IDs become the effective ones, which the bits of the file first set to the file's.  It reports whether the effective IDs are other than they were, which the new image is not dumpable for.
+func (c *SharedCreds) Exec(uid, gid uint32, setuid, setgid bool) (changed bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if setuid {
+		changed = c.VirtualEUID != uid
+		c.VirtualEUID = uid
+	}
+	if setgid {
+		changed = changed || c.VirtualEGID != gid
+		c.VirtualEGID = gid
+	}
+	c.VirtualSUID, c.VirtualFsUID = c.VirtualEUID, c.VirtualEUID
+	c.VirtualSGID, c.VirtualFsGID = c.VirtualEGID, c.VirtualEGID
+	return changed
 }

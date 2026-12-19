@@ -8,7 +8,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"log/slog"
 	"os"
+	"path"
 	"syscall"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
@@ -56,12 +58,12 @@ func (s *supervisor) hostAddress(ctx *simulation.SyscallCtx, regs *ptraceRegs, a
 		return address, true
 	}
 	opts := resolveOpts(ctx.Process, !binding)
-	r, err := ctx.Sim.VFS.Resolve(joinVPath(ctx.Process.CWD(), name), opts)
+	r, err := ctx.Sim.VFS.Resolve(guestJoin(opts, ctx.Process.CWD(), name), opts)
 	switch {
 	case binding && err == nil:
 		return fail(syscall.EADDRINUSE)
 	case binding:
-		return s.bindInTree(ctx, regs, joinVPath(ctx.Process.CWD(), name), name, opts)
+		return s.bindInTree(ctx, regs, guestJoin(opts, ctx.Process.CWD(), name), name, opts)
 	case err != nil:
 		return fail(vfs.ErrnoOf(err))
 	case !r.HasAccessPerm(opts.Creds, 0o222):
@@ -102,6 +104,8 @@ func (s *supervisor) bindInTree(ctx *simulation.SyscallCtx, regs *ptraceRegs, vp
 		return fail(syscall.ENOENT)
 	case !mayChangeDirectory(opts.Creds, target.Parent):
 		return fail(syscall.EACCES)
+	case target.Mem == nil:
+		return s.bindOnHost(ctx, regs, target, name, opts)
 	}
 	host, err := s.backings.path()
 	if err != nil || len(host) > sunPathMax-1 {
@@ -124,6 +128,41 @@ func (s *supervisor) bindInTree(ctx *simulation.SyscallCtx, regs *ptraceRegs, vp
 	ctx.Thread.OnExit = func(result int64) {
 		if result != 0 {
 			tree.Unlink(rel) //nolint:errcheck // the bind failed: there is no socket, and the name is free again
+		}
+	}
+	return unixAddress(host), true
+}
+
+// bindOnHost has the kernel make the socket that a bind to a name in a directory layer of the host makes, as a real socket at the real path, and returns that path as the address to bind.  Whose it is, as the guest sees it, is recorded when the bind has succeeded.  The kernel gives it the mode the guest's umask leaves, which may leave the supervisor's user nothing to connect with, so it is given the owner's access.
+func (s *supervisor) bindOnHost(ctx *simulation.SyscallCtx, regs *ptraceRegs, target *vfs.WriteTarget, name string, opts vfs.ResolveOpts) ([]byte, bool) {
+	if target.Layer < 0 { // the synthetic /dev has no directory of the host to bind in
+		s.intercept(ctx.Thread, regs, negErrno(syscall.EROFS))
+		return nil, false
+	}
+	host := path.Join(target.Mount.Layers[target.Layer].Backend.Dir(), target.Rel)
+	if len(host) > sunPathMax-1 {
+		s.intercept(ctx.Thread, regs, negErrno(syscall.ENAMETOOLONG))
+		return nil, false
+	}
+	gid := opts.Creds.EGID
+	if target.Parent.Mode&unix.S_ISGID != 0 {
+		gid = target.Parent.GID
+	}
+	claimer, ok := target.Store.(interface {
+		Claim(rel string, mode, uid, gid uint32) error
+	})
+	if !ok { // coverage exception: a directory layer's store is one
+		s.intercept(ctx.Thread, regs, negErrno(syscall.EROFS))
+		return nil, false
+	}
+	mode := 0o777 &^ guestUmask(ctx.Process.HostTGID())
+	uid, rel := opts.Creds.EUID, target.Rel
+	s.backings.name(host, name) // which is what getsockname is to say
+	ctx.Thread.OnExit = func(result int64) {
+		if result == 0 {
+			if err := claimer.Claim(rel, unix.S_IFSOCK|mode, uid, gid); err != nil {
+				slog.Warn("a socket was bound, and what the guest is to see of it could not be recorded", "path", host, "err", err)
+			}
 		}
 	}
 	return unixAddress(host), true

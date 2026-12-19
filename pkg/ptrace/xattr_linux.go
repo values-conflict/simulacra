@@ -112,6 +112,12 @@ func (s *supervisor) handleXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs) b
 		}
 	}
 	switch {
+	case r.Synthetic && r.HostPath == "": // a node that the guest made in /dev has no attributes, and no file of the host's to ask
+		if c.list {
+			s.answerXattr(ctx, regs, c, nil)
+		} else {
+			s.intercept(ctx.Thread, regs, negErrno(syscall.ENODATA))
+		}
 	case r.Synthetic:
 		real()
 	case r.Mem != nil:

@@ -1,6 +1,8 @@
 package simulation
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -137,5 +139,82 @@ func TestAMountThatCannotBeBuiltLeavesNothingOpen(t *testing.T) {
 	if v, err := BuildVFS(cfg); err == nil {
 		v.Close() //nolint:errcheck
 		t.Error("BuildVFS succeeded")
+	}
+}
+
+func TestTheTopmostWritableOverlayIsMadeWhereItIsMissing(t *testing.T) {
+	base := t.TempDir()
+	missing := func() string { return filepath.Join(t.TempDir(), "a", "b", "upper") }
+	build := func(cfg Config) error {
+		v, err := BuildVFS(cfg)
+		if err == nil {
+			v.Close() //nolint:errcheck // a test's
+		}
+		return err
+	}
+
+	// the topmost writable overlay is made, and so is the path to it, private to the supervisor's user
+	upper := missing()
+	if err := build(Config{Mounts: []MountSpec{BindMount(base, "/"), BindMount(upper, "/").AsOverlay()}}); err != nil {
+		t.Fatalf("a topmost overlay that is not there is %v, want it made", err)
+	}
+	if fi, err := os.Stat(upper); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+		t.Errorf("the upper layer is %v, %v, want a directory of mode 0700", fi, err)
+	}
+
+	// where it is not the topmost, is read-only, is below an in-memory layer, or is the base, a missing directory is the user's mistake
+	for name, cfg := range map[string]Config{
+		"a lower overlay":            {Mounts: []MountSpec{BindMount(base, "/"), BindMount(missing(), "/").AsOverlay(), BindMount(t.TempDir(), "/").AsOverlay()}},
+		"a read-only overlay":        {Mounts: []MountSpec{BindMount(base, "/"), BindMount(missing(), "/").AsOverlay().RO()}},
+		"under --read-only":          {ReadOnly: true, Mounts: []MountSpec{BindMount(base, "/"), BindMount(missing(), "/").AsOverlay()}},
+		"under --in-memory":          {InMemory: true, Mounts: []MountSpec{BindMount(base, "/"), BindMount(missing(), "/").AsOverlay()}},
+		"a base":                     {Mounts: []MountSpec{BindMount(missing(), "/")}},
+		"a mount that is no overlay": {Mounts: []MountSpec{BindMount(base, "/"), BindMount(missing(), "/mnt")}},
+	} {
+		if err := build(cfg); err == nil {
+			t.Errorf("%s: a missing directory was made, want an error", name)
+		}
+	}
+
+	// and one that is not a directory, or cannot be made, is not made
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := build(Config{Mounts: []MountSpec{BindMount(base, "/"), BindMount(filepath.Join(file, "upper"), "/").AsOverlay()}}); err == nil {
+		t.Error("an upper layer below a file was made")
+	}
+}
+
+func TestShmIsATmpfsUnlessTheUserMountedSomething(t *testing.T) {
+	limit := func(cfg Config) (int64, string, uint32, int) {
+		v, err := BuildVFS(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v.Close() //nolint:errcheck // a test's
+		m := v.MountForPath("/dev/shm/x")
+		count := 0
+		for _, other := range v.Mounts() {
+			if other.Target == "/dev/shm" {
+				count++
+			}
+		}
+		r, err := v.Resolve("/dev/shm", vfs.ResolveOpts{Follow: true})
+		if err != nil || m == nil || !m.Layers[0].IsMem() {
+			t.Fatalf("/dev/shm = %+v, %v, mount %+v, want a tmpfs", r, err, m)
+		}
+		_, limit := m.Layers[0].Mem.Usage()
+		return limit, string(m.FSType), r.Mode, count
+	}
+	if l, fs, mode, count := limit(Config{}); l != 64<<20 || fs != string(vfs.FSTypeTmpfs) || mode != unix.S_IFDIR|0o1777 || count != 1 {
+		t.Errorf("the default /dev/shm = %d bytes, %s, %o, %d mounts, want 64 MiB of tmpfs, 1777, one", l, fs, mode, count)
+	}
+	if l, _, _, count := limit(Config{Mounts: []MountSpec{TmpfsMount("/dev/shm").WithSize(1 << 20)}}); l != 1<<20 || count != 1 {
+		t.Errorf("the user's /dev/shm = %d bytes, %d mounts, want theirs, alone", l, count)
+	}
+	// a read-only simulation still has it to write, as a container with a read-only root does
+	if l, _, _, _ := limit(Config{ReadOnly: true}); l != 64<<20 {
+		t.Errorf("/dev/shm of a read-only simulation = %d bytes", l)
 	}
 }

@@ -214,6 +214,7 @@ func init() {
 	serve(allABIs, (*supervisor).handleMmap, sysMmap)         // only the protection, flags, and descriptor matter to it, in the same places
 	serve(allABIs, (*supervisor).handleAccess, sysAccess, unix.SYS_FACCESSAT, unix.SYS_FACCESSAT2)
 	serve(allABIs, (*supervisor).handleChdir, unix.SYS_CHDIR, unix.SYS_FCHDIR)
+	serve(allABIs, (*supervisor).handleChroot, unix.SYS_CHROOT)
 	serve(allABIs, (*supervisor).handleGetcwd, unix.SYS_GETCWD)
 }
 

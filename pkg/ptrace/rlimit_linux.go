@@ -61,7 +61,7 @@ func applyRlimit(caller, target *simulation.Process, resource int, rl unix.Rlimi
 	if rl.Cur > rl.Max {
 		return syscall.EINVAL
 	}
-	if rl.Max > target.GetRlimit(resource).Max && caller.VirtualEUID() != 0 && !simulation.UlimitResource(resource).VirtualOnly() {
+	if rl.Max > target.GetRlimit(resource).Max && !caller.Creds().Snapshot().Privileged() && !simulation.UlimitResource(resource).VirtualOnly() {
 		// raising a hard limit takes CAP_SYS_RESOURCE, which the guest has only as virtual root; the native prlimit below would check the supervisor's own capabilities instead, so where the supervisor has it any guest could raise the limit for itself
 		return syscall.EPERM
 	}

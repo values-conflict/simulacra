@@ -4,6 +4,9 @@ import "os"
 
 // Config holds all construction-time settings for a [Simulation].  Pass to [NewSimulation]; the zero value produces a simulation with sensible defaults.
 type Config struct {
+	// ForceCaps, if it is not nil, is what the supervisor is taken to have of the host's capabilities, in place of what the host says: for tests of what is done where the supervisor has one, and where it does not.
+	ForceCaps *RuntimeCaps
+
 	// InMemory adds a position-independent writable tmpfs as the topmost dst=/ overlay layer.  At most one InMemory layer is permitted per simulation; [NewSimulation] returns an error if it is set more than once.
 	InMemory bool
 

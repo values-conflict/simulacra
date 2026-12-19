@@ -9,12 +9,19 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // DirBackend is one host-directory VFS layer.  All paths are layer-relative virtual paths ("/" rooted or empty); os.Root confines every operation to the layer directory.
 type DirBackend struct {
 	root *os.Root
 	dir  string // the layer's host directory (for error messages and COW source lookup)
+
+	mu sync.Mutex // serializes the changes made to the layer (see Mutate)
 }
 
 // New opens dir as a DirBackend.  dir must exist and be a directory.
@@ -35,6 +42,13 @@ func New(dir string) (*DirBackend, error) {
 
 // Dir returns the layer's host directory path.
 func (b *DirBackend) Dir() string { return b.dir }
+
+// Mutate runs fn with every other change to the layer held off, so that a change that is a file made and a record of it kept beside it is never seen by another half done.  fn must not call Mutate.
+func (b *DirBackend) Mutate(fn func() error) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return fn()
+}
 
 // normalize maps a virtual path ("/" rooted, possibly empty) to the os.Root-relative form.  Leading slashes are stripped; os.Root's own ..-confinement handles the rest.
 func (b *DirBackend) normalize(p string) string {
@@ -128,6 +142,76 @@ func (b *DirBackend) MknodAsRegular(p string, perm os.FileMode) error {
 		return err
 	}
 	return f.Close()
+}
+
+// Link makes new another name of the file old, both in this layer: a symbolic link is linked itself, not what it leads to.
+func (b *DirBackend) Link(old, new string) error {
+	return b.root.Link(b.normalize(old), b.normalize(new))
+}
+
+// Chmod sets the permission bits of the file at p, which is not a symbolic link.  Only the nine bits of the owner, group and others are the host file's to have: what the guest sees besides them (setuid, setgid, sticky) is the Residual's.
+func (b *DirBackend) Chmod(p string, perm os.FileMode) error {
+	return b.root.Chmod(b.normalize(p), perm&0o777)
+}
+
+// Lchown gives the file at p, a symbolic link itself and not what it leads to, an owner and a group (-1 leaves one as it is).  The host lets only a privileged user give a file to another.
+func (b *DirBackend) Lchown(p string, uid, gid int) error {
+	return b.root.Lchown(b.normalize(p), uid, gid)
+}
+
+// Truncate sets the size of the regular file at p.
+func (b *DirBackend) Truncate(p string, size int64) error {
+	f, err := b.root.OpenFile(b.normalize(p), os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
+	if err != nil {
+		return err
+	}
+	if err := f.Truncate(size); err != nil {
+		f.Close() //nolint:errcheck // the failure being returned says more
+		return err
+	}
+	return f.Close()
+}
+
+// withParent runs fn with a descriptor of the directory that holds p, opened inside the root, and the final name of p, which is for the *at calls the root has no method for.  The name is a single component, so nothing in it can lead out of the root.
+func (b *DirBackend) withParent(p string, fn func(dirfd int, name string) error) error {
+	dir, name := path.Split(b.normalize(p))
+	dir = strings.TrimSuffix(dir, "/")
+	if dir == "" {
+		dir = "."
+	}
+	d, err := b.root.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close() //nolint:errcheck // read only
+	return fn(int(d.Fd()), name)
+}
+
+// Mkfifo makes a FIFO at p.
+func (b *DirBackend) Mkfifo(p string, perm os.FileMode) error {
+	return b.withParent(p, func(dirfd int, name string) error {
+		return unix.Mkfifoat(dirfd, name, uint32(perm&0o777))
+	})
+}
+
+// MknodSocket makes a socket node at p: the name a program binds, which nothing listens on.
+func (b *DirBackend) MknodSocket(p string, perm os.FileMode) error {
+	return b.withParent(p, func(dirfd int, name string) error {
+		return unix.Mknodat(dirfd, name, unix.S_IFSOCK|uint32(perm&0o777), 0)
+	})
+}
+
+// Utimens sets the access and modification times of the file at p, a symbolic link itself and not what it leads to; a nil time is left as it is.
+func (b *DirBackend) Utimens(p string, atime, mtime *time.Time) error {
+	ts := []unix.Timespec{{Nsec: unix.UTIME_OMIT}, {Nsec: unix.UTIME_OMIT}}
+	for i, t := range []*time.Time{atime, mtime} {
+		if t != nil {
+			ts[i] = unix.NsecToTimespec(t.UnixNano())
+		}
+	}
+	return b.withParent(p, func(dirfd int, name string) error {
+		return unix.UtimesNanoAt(dirfd, name, ts, unix.AT_SYMLINK_NOFOLLOW)
+	})
 }
 
 // cowTemp creates the temp file for a COW at p: same directory as the destination (so the final rename is atomic on one filesystem), O_EXCL with a numeric suffix on collision.

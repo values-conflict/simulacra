@@ -38,11 +38,8 @@ func (v *VirtualFS) ReadDirMerged(p string, creds *Creds) ([]DirEntry, error) {
 
 // readDirSynthetic lists a devtmpfs directory (guest state merged over the static defaults, whiteouts applied).
 func (v *VirtualFS) readDirSynthetic(r *Resolved) ([]DirEntry, error) {
-	if r.VPath != "/dev" {
-		// /dev/pts, /dev/shm, /dev/net, ...: empty in phase 2 (PTY allocation and the tmpfs/mqueue backends arrive in phases 3 and 6)
-		return nil, nil
-	}
-	list := r.Mount.DevFS.list()
+	// /dev/pts, /dev/net, ...: what a guest has made in them (PTY allocation and the mqueue backend arrive in phase 6)
+	list := r.Mount.DevFS.list(devName(pathWithin(r.Mount.Target, r.VPath)))
 	out := make([]DirEntry, 0, len(list))
 	for _, e := range list {
 		out = append(out, DirEntry{

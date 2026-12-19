@@ -76,7 +76,7 @@ func (s *supervisor) planExec(target *vfs.Resolved, named, cwd string, argv0 exe
 	cur, name := target, named
 	opts.Follow = true
 	lookup := func(interp string) (*vfs.Resolved, error) {
-		r, err := s.sim.VFS.Resolve(joinVPath(cwd, interp), opts)
+		r, err := s.sim.VFS.Resolve(guestJoin(opts, cwd, interp), opts)
 		if err != nil {
 			return nil, fmt.Errorf("interpreter %s: %w", interp, vfs.ErrnoOf(err))
 		}
@@ -488,28 +488,25 @@ func (s *supervisor) layoutArgv(ctx *simulation.SyscallCtx, i int, head []execAr
 	return addr, 0, true
 }
 
-// applyExecTransition applies what execve does to a process's identity for the program at the virtual path name ("" if it has none): SUID sets euid = suid = file uid; SGID on a regular file sets egid = sgid = file gid; fsuid/fsgid track them.  nosuid mounts suppress the transition.  The new image is dumpable unless its identity changed.
+// applyExecTransition applies what execve does to a process's identity for the program at the virtual path name ("" if it has none): SUID sets euid = file uid; SGID on a regular file sets egid = file gid; and the saved and file-system IDs become the effective ones, whatever the file is.  nosuid mounts suppress the bits.  The new image is dumpable unless its identity changed.
 func (s *supervisor) applyExecTransition(proc *simulation.Process, name string) {
-	dumpable := 1
-	defer func() { proc.SetDumpable(dumpable) }()
-	if name == "" {
-		return
-	}
-	r, err := s.sim.VFS.Resolve(name, resolveOpts(proc, true))
-	if err != nil || r.Mount.NoSUID {
-		return
-	}
-	c := proc.Creds()
-	if r.Mode&unix.S_ISUID != 0 && c.VirtualEUID != r.UID {
-		c.VirtualEUID, dumpable = r.UID, 0
-	}
-	if r.Mode&unix.S_ISUID != 0 {
-		c.VirtualSUID, c.VirtualFsUID = r.UID, r.UID
-	}
-	if r.Mode&unix.S_ISGID != 0 && r.Mode&unix.S_IFMT == unix.S_IFREG {
-		if c.VirtualEGID != r.GID {
-			dumpable = 0
+	var uid, gid uint32
+	var setuid, setgid bool
+	proc.SetExeFile(0, 0, false)
+	if name != "" {
+		if r, err := s.sim.VFS.Resolve(name, resolveOpts(proc, true)); err == nil {
+			if st, err := r.StatT(); err == nil { // what the process runs, which nobody may open for writing while it does
+				proc.SetExeFile(uint64(st.Dev), uint64(st.Ino), true)
+			}
+			if !r.Mount.NoSUID {
+				uid, gid = r.UID, r.GID
+				setuid, setgid = r.Mode&unix.S_ISUID != 0, r.Mode&unix.S_ISGID != 0 && r.Mode&unix.S_IFMT == unix.S_IFREG
+			}
 		}
-		c.VirtualEGID, c.VirtualSGID, c.VirtualFsGID = r.GID, r.GID, r.GID
 	}
+	dumpable := 1
+	if proc.Creds().Exec(uid, gid, setuid, setgid) {
+		dumpable = 0
+	}
+	proc.SetDumpable(dumpable)
 }

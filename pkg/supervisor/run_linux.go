@@ -38,5 +38,7 @@ func runSim(ctx context.Context, sim *simulation.Simulation, binary string, args
 	if hostBinary {
 		run = ptrace.RunHostBinary
 	}
-	return run(ctx, sim, preRaiseRlimits, startupUmask, binary, args) // read only after captureRlimits
+	result, err := run(ctx, sim, preRaiseRlimits, startupUmask, binary, args) // read only after captureRlimits
+	sim.Close()                                                               // what the layers kept back is written, and what they hold is let go
+	return result, err
 }

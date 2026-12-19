@@ -3,6 +3,7 @@ package simulation
 
 import (
 	"context"
+	"log/slog"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -182,6 +183,9 @@ type Simulation struct {
 	// VFS is the virtual filesystem: the mount table, overlay layers, Residuals, and the synthetic /dev.
 	VFS *vfs.VirtualFS
 
+	// Caps is what the supervisor has of the host's capabilities.
+	Caps RuntimeCaps
+
 	// dirCursors holds merged/synthetic directory cursors (key = cursor uint64, value = *dirCursor).
 	dirCursors sync.Map
 
@@ -283,8 +287,14 @@ func NewSimulation(cfg Config) (*Simulation, error) {
 	if err != nil {
 		return nil, err
 	}
+	caps := DetectRuntimeCaps()
+	if cfg.ForceCaps != nil {
+		caps = *cfg.ForceCaps
+	}
+	vfs.SetCaps(caps)
 	sim := &Simulation{
 		VFS:                 vfs,
+		Caps:                caps,
 		Processes:           make(map[int]*Process),
 		LoadedModules:       make(map[string]struct{}),
 		GapLog:              &GapLogger{},
@@ -314,7 +324,9 @@ func NewSimulation(cfg Config) (*Simulation, error) {
 // Close releases the Simulation's VFS (all layer backends).
 func (s *Simulation) Close() {
 	if s.VFS != nil {
-		s.VFS.Close()
+		if err := s.VFS.Close(); err != nil {
+			slog.Warn("closing the layers failed", "err", err)
+		}
 	}
 }
 

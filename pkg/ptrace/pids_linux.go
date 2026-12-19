@@ -24,12 +24,14 @@ var (
 	ioprioSelectors = selectors{process: 1, group: 2, user: 3} // IOPRIO_WHO_{PROCESS,PGRP,USER}
 )
 
-// handlePriority serves getpriority, setpriority, ioprio_get, and ioprio_set.  A single process is translated; group and user selectors are refused, because the host's groups and users reach processes outside the simulation.  Phases 4 (users) and 6 (groups) replace the refusal with selection over supervised processes.
+// handlePriority serves getpriority, setpriority, ioprio_get, and ioprio_set.  A single process is translated; a user is selected over the supervised tasks whose real user it is (userPriority); a group is refused, because the host's groups reach processes outside the simulation, until phase 6 selects over supervised processes.
 func (s *supervisor) handlePriority(ctx *simulation.SyscallCtx, regs *ptraceRegs, which selectors) {
 	switch uintptr(uint32(ctx.Args[0])) {
 	case which.process:
 		s.translatePIDs(ctx, regs, secondArg)
-	case which.group, which.user:
+	case which.user:
+		s.userPriority(ctx, regs, which == ioprioSelectors)
+	case which.group:
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EPERM))
 	}
 	// anything else: the kernel rejects it
@@ -131,4 +133,135 @@ func (s *supervisor) isGuestZombie(hostPID int) bool {
 	}
 	_, supervised := s.sim.LoadProcess(ppid)
 	return supervised
+}
+
+// the I/O priority of a task, as one value: a class above bit 13, and data below it
+const (
+	ioprioClassShift = 13
+	ioprioClassNone  = 0
+	ioprioClassBE    = 2
+	ioprioDefault    = ioprioClassBE<<ioprioClassShift | 4 // best effort, at the middle
+)
+
+// ioprioBest is the higher of two I/O priorities, as the kernel says: a task that has none is of the default, and of two classes the lower number is higher, except that none counts as best effort.
+func ioprioBest(a, b uint16) uint16 {
+	if a>>ioprioClassShift == ioprioClassNone {
+		a = ioprioDefault
+	}
+	if b>>ioprioClassShift == ioprioClassNone {
+		b = ioprioDefault
+	}
+	switch ac, bc := a>>ioprioClassShift, b>>ioprioClassShift; {
+	case ac == bc:
+		return min(a, b)
+	case ac > bc:
+		return b
+	}
+	return a
+}
+
+// userPriority serves the PRIO_USER and IOPRIO_WHO_USER forms of getpriority, setpriority, ioprio_get and ioprio_set: it makes the call, as the kernel does for every task of the user, for each supervised task whose real user is the one named (the caller's, for 0).  The host's own users are another matter, and reach processes of other simulations and of nobody's; the kernel is asked of the host IDs of the tasks only.
+func (s *supervisor) userPriority(ctx *simulation.SyscallCtx, regs *ptraceRegs, io bool) {
+	caller := ctx.Process.Creds().Snapshot()
+	who := uint32(ctx.Args[1])
+	if who == 0 {
+		who = caller.RUID
+	}
+	var tasks []*simulation.Process
+	for _, p := range ctx.Sim.RootPIDNS.Tasks() {
+		if p.Creds().Snapshot().RUID == who {
+			tasks = append(tasks, p)
+		}
+	}
+	// ISOLATION: native syscall naming a task by host ID.
+	// Checked against: the isolation invariant -- no resource shared outside the supervised process tree is modified.
+	// Safe because: only the host IDs of tasks of this simulation are named, which the supervisor's table has.
+	whoTask := uintptr(0) // PRIO_PROCESS
+	if io {
+		whoTask = 1 // IOPRIO_WHO_PROCESS
+	}
+	call := func(nr, tid, arg uintptr) (uintptr, syscall.Errno) {
+		which := whoTask
+		if nr == unix.SYS_GETPRIORITY || nr == unix.SYS_SETPRIORITY {
+			which = 0
+		}
+		r, _, errno := syscall.Syscall(nr, which, tid, arg)
+		return r, errno
+	}
+	var nr uintptr = unix.SYS_GETPRIORITY
+	setting := false
+	switch {
+	case !io && ctx.Nr == unix.SYS_SETPRIORITY:
+		nr, setting = unix.SYS_SETPRIORITY, true
+	case io && ctx.Nr == unix.SYS_IOPRIO_GET:
+		nr = unix.SYS_IOPRIO_GET
+	case io:
+		nr, setting = unix.SYS_IOPRIO_SET, true
+	}
+	var (
+		errno syscall.Errno = syscall.ESRCH
+		best  uintptr
+		have  bool
+	)
+	for _, p := range tasks {
+		tid := uintptr(p.HostPID())
+		target := p.Creds().Snapshot()
+		switch {
+		case !setting:
+			r, e := call(nr, tid, 0)
+			if e != 0 {
+				continue // gone since it was listed
+			}
+			if !have {
+				best, have = r, true
+			} else if io {
+				best = uintptr(ioprioBest(uint16(best), uint16(r)))
+			} else {
+				best = max(best, r) // 20 - nice, so the highest priority is the greatest
+			}
+			errno = 0
+		case io:
+			if target.RUID != caller.EUID && target.RUID != caller.RUID && !caller.Privileged() {
+				errno = syscall.EPERM
+				continue
+			}
+			if _, e := call(nr, tid, ctx.Args[2]); e != 0 {
+				errno = e
+			} else if errno == syscall.ESRCH {
+				errno = 0
+			}
+		default:
+			nice := int(int32(ctx.Args[2]))
+			nice = max(-20, min(19, nice))
+			switch {
+			case target.RUID != caller.EUID && target.EUID != caller.EUID && !caller.Privileged():
+				errno = syscall.EPERM
+			case !caller.Privileged() && 20-nice > int(p.GetRlimit(unix.RLIMIT_NICE).Cur) && nice < niceOf(call, tid):
+				errno = syscall.EACCES // a higher priority than the limit allows, to one that has not got it already
+			default:
+				if _, e := call(nr, tid, uintptr(nice)); e != 0 {
+					errno = e
+				} else if errno == syscall.ESRCH {
+					errno = 0
+				}
+			}
+		}
+	}
+	switch {
+	case errno != 0:
+		s.intercept(ctx.Thread, regs, negErrno(errno))
+	case !setting:
+		s.intercept(ctx.Thread, regs, uint64(best))
+	default:
+		s.intercept(ctx.Thread, regs, 0)
+	}
+}
+
+// niceOf is the nice value of the task tid, 20 for a task that is gone.
+func niceOf(call func(nr, tid, arg uintptr) (uintptr, syscall.Errno), tid uintptr) int {
+	r, errno := call(unix.SYS_GETPRIORITY, tid, 0)
+	if errno != 0 {
+		return 20
+	}
+	return 20 - int(r)
 }

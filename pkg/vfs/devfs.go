@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"path"
 	"strings"
 	"sync"
 
@@ -186,8 +187,8 @@ type devListEntry struct {
 	entry DevEntry
 }
 
-// list merges guest-state entries with the static defaults: guest entries win on name collision; DevWhiteout entries hide the name entirely.  Result is name-sorted for deterministic getdents.
-func (d *DevFS) list() []devListEntry {
+// list merges guest-state entries with the static defaults: guest entries win on name collision; DevWhiteout entries hide the name entirely.  Result is name-sorted for deterministic getdents.  dir is the directory, "" for /dev itself, whose entries are listed: those that are directly in it, which only /dev has defaults of.
+func (d *DevFS) list(dir string) []devListEntry {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
@@ -197,6 +198,9 @@ func (d *DevFS) list() []devListEntry {
 	}
 	merged := make(map[string]acc, len(devDefaults)+len(d.entries))
 	for name, def := range devDefaults {
+		if dir != "" {
+			break // the defaults are all of /dev itself
+		}
 		switch def.kind {
 		case DevSymlink:
 			merged[name] = acc{DevEntry{Kind: DevSymlink, Mode: def.mode, UID: 0, GID: 0, Symlink: def.symlink}, true}
@@ -207,6 +211,11 @@ func (d *DevFS) list() []devListEntry {
 		}
 	}
 	for name, e := range d.entries {
+		if parent, base := path.Split(name); strings.TrimSuffix(parent, "/") != dir {
+			continue
+		} else {
+			name = base
+		}
 		if e.Kind == DevWhiteout {
 			delete(merged, name)
 			continue
@@ -246,4 +255,66 @@ func splitDevPath(p string) (name string, ok bool) {
 		return "", false
 	}
 	return p[len("/dev/"):], true
+}
+
+// ---- what the writes of a guest need of the table ----
+
+// drop removes the guest entry for name, and no more (a default of the name is back).
+func (d *DevFS) drop(name string) {
+	d.mu.Lock()
+	delete(d.entries, name)
+	d.mu.Unlock()
+}
+
+// dropTree removes the guest entries for name and for the names below it.
+func (d *DevFS) dropTree(name string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for k := range d.entries {
+		if k == name || strings.HasPrefix(k, name+"/") {
+			delete(d.entries, k)
+		}
+	}
+}
+
+// hasBelow reports whether a name below the directory name is in the table, and not hidden: the defaults have none.
+func (d *DevFS) hasBelow(name string) bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	for k, e := range d.entries {
+		if strings.HasPrefix(k, name+"/") && e.Kind != DevWhiteout {
+			return true
+		}
+	}
+	return false
+}
+
+// hasEntry reports whether the table, and not a default, has the name.
+func (d *DevFS) hasEntry(name string) bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	e, ok := d.entries[name]
+	return ok && e.Kind != DevWhiteout
+}
+
+// rename moves the entry for from, and what is below it, to the name to, which is hidden as it was where a default has it.  A default of from is hidden.
+func (d *DevFS) rename(from, to string) {
+	e, _ := d.lookup(from)
+	moved := map[string]DevEntry{to: e}
+	d.mu.Lock()
+	for k, v := range d.entries {
+		if strings.HasPrefix(k, from+"/") {
+			moved[to+strings.TrimPrefix(k, from)] = v
+			delete(d.entries, k)
+		}
+	}
+	delete(d.entries, to)
+	delete(d.entries, from)
+	for k, v := range moved {
+		d.entries[k] = v
+	}
+	if _, isDefault := devDefaults[from]; isDefault {
+		d.entries[from] = DevEntry{Kind: DevWhiteout}
+	}
+	d.mu.Unlock()
 }

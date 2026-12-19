@@ -297,6 +297,8 @@ func (v *VirtualFS) resolveDev(m *Mount, p string) (*Resolved, string, error) {
 	if e.Kind != DevDir { // links were returned by the walk above
 		if hp := defaultHostPath(name); hp != "" {
 			r.HostPath = hp
+		} else if e.Kind == DevChar { // a node the guest made is the host's device of those numbers, if the host has one to give
+			r.HostPath, _ = DeviceHostPath(e.Major, e.Minor)
 		}
 	} else {
 		r.HostPath = m.Target
@@ -414,6 +416,7 @@ type layerHit struct {
 	devMinor uint32
 	Rec      *inode.ResidualRecord // the whole-record-residual winner (nil if none)
 	RecLay   int
+	RecPath  string // the path the winning record is of: the name itself, or the first name of the file where this is another one (see [inode.ResidualRecord.Link])
 }
 
 // visibleLayers returns how many of m's layers, from the top, can supply rel: an opaque directory above it hides every layer below the one that marks it.
@@ -453,7 +456,10 @@ func (v *VirtualFS) lookupComponent(m *Mount, rel string) (*layerHit, error) {
 			for j, lj := range m.Layers[:i+1] { // a layer below the owner has nothing to say of a file that is not its own
 				if lj.Residual != nil {
 					if rec := lj.Residual.Get(rel); rec != nil {
-						hit.Rec, hit.RecLay = rec, j
+						hit.Rec, hit.RecLay, hit.RecPath = rec, j, rel
+						if rec.Link != "" { // another name of a file: the record of its first name is the file's
+							hit.Rec, hit.RecPath = lj.Residual.Get(rec.Link), rec.Link
+						}
 						break
 					}
 				}

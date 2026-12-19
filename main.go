@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -309,9 +310,9 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 		var err error
 		switch m.flag {
 		case "--root":
-			ms, err = rootMount("--root", m.value)
+			ms, err = rootMount("--root", m.value, false, f.readOnly)
 		case "--overlay":
-			if ms, err = rootMount("--overlay", m.value); err == nil {
+			if ms, err = rootMount("--overlay", m.value, i == lastOverlay && !f.inMemory, f.readOnly); err == nil {
 				if i < lastOverlay && ms.ReadOnly != nil && !*ms.ReadOnly {
 					slog.Info(fmt.Sprintf("overlay %s: :rw has no effect -- writes go to the upper layer, not to this layer", ms.Source))
 				}
@@ -449,8 +450,8 @@ func explicitPath(path string) error {
 	return fmt.Errorf("ambiguous path '%s': use './%s' for relative to workdir or '/%s' for absolute", path, path, path)
 }
 
-// rootMount parses a --root or --overlay value into a bind mount at / of the host directory it names.  A :ro or :rw suffix sets the mount's mode, which otherwise follows --read-only.
-func rootMount(flag, value string) (simulation.MountSpec, error) {
+// rootMount parses a --root or --overlay value into a bind mount at / of the host directory it names.  A :ro or :rw suffix sets the mount's mode, which otherwise follows --read-only (readOnly).  A directory that is not there yet is let through when upper is set (the topmost overlay, with nothing over it) and the mount is writable: that layer is where the guest's changes go, so it starts empty, and simulation.BuildVFS makes it.
+func rootMount(flag, value string, upper, readOnly bool) (simulation.MountSpec, error) {
 	path, suffix := value, ""
 	if i := strings.LastIndexByte(value, ':'); i > 0 {
 		path, suffix = value[:i], value[i+1:]
@@ -465,8 +466,11 @@ func rootMount(flag, value string) (simulation.MountSpec, error) {
 	if err != nil {
 		return simulation.MountSpec{}, fmt.Errorf("%s %s: %w", flag, path, err)
 	}
+	writable := suffix == "rw" || suffix == "" && !readOnly
 	if fi, err := os.Stat(abs); err != nil || !fi.IsDir() {
-		return simulation.MountSpec{}, fmt.Errorf("%s %s: not a directory", flag, path)
+		if !(upper && writable && errors.Is(err, fs.ErrNotExist)) {
+			return simulation.MountSpec{}, fmt.Errorf("%s %s: not a directory", flag, path)
+		}
 	}
 	ms := simulation.BindMount(abs, "/")
 	switch suffix {

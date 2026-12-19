@@ -471,62 +471,6 @@ func TestWritableIndexAndDirNeedsMerge(t *testing.T) {
 	}
 }
 
-// TestCopyUp covers the COW primitive: a lower-layer file copied into the writable upper, the already-upper no-op, and the no-writable-layer no-op.
-func TestCopyUp(t *testing.T) {
-	lower := t.TempDir()
-	layerTree(t, lower)
-	upperDir := t.TempDir()
-	v := buildTestVFS(t, lower, upperDir, nil, nil)
-
-	// lower-owned file: the copy lands in the upper with content and the upper's host path is returned
-	r, err := v.V.Resolve("/file1", ResolveOpts{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r.Layer != 1 {
-		t.Fatalf("file1 must resolve in the lower layer (layer %d)", r.Layer)
-	}
-	newPath, err := v.V.CopyUp(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(newPath, upperDir) {
-		t.Errorf("CopyUp returned %q, want a path under the upper", newPath)
-	}
-	if b, err := os.ReadFile(newPath); err != nil || string(b) != "hello" {
-		t.Errorf("copied file content = %q err %v, want hello", b, err)
-	}
-
-	// now the same virtual path resolves in the upper: CopyUp is a no-op returning the current path
-	r2, err := v.V.Resolve("/file1", ResolveOpts{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r2.Layer != 0 {
-		t.Fatalf("file1 must resolve in the upper after copy-up (layer %d)", r2.Layer)
-	}
-	same, err := v.V.CopyUp(r2)
-	if err != nil || same != r2.HostPath {
-		t.Errorf("CopyUp no-op = (%q, %v), want (%q, nil)", same, err, r2.HostPath)
-	}
-
-	// no writable layer: no-op
-	lowerOnly := New()
-	lb, err := upper.New(lower)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lowerOnly.AddMount(&Mount{FSType: FSTypeBind, Target: "/", Layers: []Layer{{Backend: lb}}, SupervisorOwned: true})
-	r3, err := lowerOnly.Resolve("/file1", ResolveOpts{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	same3, err := lowerOnly.CopyUp(r3)
-	if err != nil || same3 != r3.HostPath {
-		t.Errorf("CopyUp without a writable layer = (%q, %v), want no-op", same3, err)
-	}
-}
-
 // TestDevPathBranches covers the devfs resolution branches: an intermediate dev symlink returned for following, the final-lookup ENOENT, and a dev directory's passthrough host path.
 func TestDevPathBranches(t *testing.T) {
 	lower := t.TempDir()
@@ -631,21 +575,6 @@ func TestDirNeedsMergeWhiteoutSkip(t *testing.T) {
 	}
 	if v.V.DirNeedsMerge(r) {
 		t.Error("a directory visible in exactly one (non-whiteout) layer must not need merge")
-	}
-}
-
-// TestCopyUpFailure covers the CopyUp error path: a lower-layer file whose parent directory does not exist in the writable upper.
-func TestCopyUpFailure(t *testing.T) {
-	lower := t.TempDir()
-	layerTree(t, lower)
-	upperDir := t.TempDir() // no /subdirectory
-	v := buildTestVFS(t, lower, upperDir, nil, nil)
-	r, err := v.V.Resolve("/dir/inner", ResolveOpts{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := v.V.CopyUp(r); err == nil {
-		t.Error("CopyUp of /dir/inner without a /dir in the upper must fail")
 	}
 }
 

@@ -107,7 +107,7 @@ func realID(claimed uint32, supervisors int, own ...uint32) uint32 {
 
 // handleSend makes outgoing credential messages real for the duration of the syscall, reporting false after failing it when they cannot be.
 func (s *supervisor) handleSend(ctx *simulation.SyscallCtx, regs *ptraceRegs) bool {
-	c := ctx.Process.Creds()
+	c := ctx.Process.Creds().Snapshot()
 	l := msgLayoutOf(abi(ctx.Thread.ABI))
 	for _, addr := range messageHeaders(ctx, l) {
 		control, controlAddr, ok := readControl(ctx.ReadMem, addr, l)
@@ -125,8 +125,8 @@ func (s *supervisor) handleSend(ctx *simulation.SyscallCtx, regs *ptraceRegs) bo
 				}
 			}
 			ucred := binary.LittleEndian.AppendUint32(nil, hostPID)
-			ucred = binary.LittleEndian.AppendUint32(ucred, realID(binary.LittleEndian.Uint32(control[off+4:]), os.Getuid(), c.VirtualRUID, c.VirtualEUID, c.VirtualSUID))
-			ucred = binary.LittleEndian.AppendUint32(ucred, realID(binary.LittleEndian.Uint32(control[off+8:]), os.Getgid(), c.VirtualRGID, c.VirtualEGID, c.VirtualSGID))
+			ucred = binary.LittleEndian.AppendUint32(ucred, realID(binary.LittleEndian.Uint32(control[off+4:]), os.Getuid(), c.RUID, c.EUID, c.SUID))
+			ucred = binary.LittleEndian.AppendUint32(ucred, realID(binary.LittleEndian.Uint32(control[off+8:]), os.Getgid(), c.RGID, c.EGID, c.SGID))
 			if err := rewriteMem(ctx, controlAddr+uintptr(off), ucred); err != nil {
 				s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT))
 				return false
@@ -160,16 +160,16 @@ func (s *supervisor) finishRecv(hostPID int, receiver *simulation.Process, addrs
 		}
 		for _, off := range credentialOffsets(control, l) {
 			vpid, _ := ns.VirtualID(int(int32(binary.LittleEndian.Uint32(control[off:])))) // zero when unknown: never leak a host PID
-			c := receiver.Creds()
+			c := receiver.Creds().Snapshot()
 			if sender, ok := ns.Lookup(vpid); ok {
-				c = sender.Creds()
+				c = sender.Creds().Snapshot()
 			}
 			uid, gid := binary.LittleEndian.Uint32(control[off+4:]), binary.LittleEndian.Uint32(control[off+8:])
 			if uid == uint32(os.Getuid()) {
-				uid = c.VirtualRUID
+				uid = c.RUID
 			}
 			if gid == uint32(os.Getgid()) {
-				gid = c.VirtualRGID
+				gid = c.RGID
 			}
 			ucred := binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint32(nil, uint32(vpid)), uid), gid)
 			if err := s.writeMem(hostPID, controlAddr+uintptr(off), ucred); err != nil {

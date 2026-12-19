@@ -205,6 +205,20 @@ jobs:
           # ... and a guest that is root makes (and removes) a tmpfs of its own with the real mount and umount
           [ "$(/tmp/simulacra run sh -c 'mount -t tmpfs -o size=4k tmpfs /mnt && echo mounted > /mnt/f && cat /mnt/f && umount /mnt && ls /mnt | wc -l' 2>/dev/null | tr '\n' ' ')" = 'mounted 0 ' ]
 
+          # Phase 4 (writes): a guest that is root makes a file in a directory of the host, which is the runner's as far as the host says, and root's as far as the guest sees
+          rm -rf /tmp/smoke-upper
+          [ "$(/tmp/simulacra run --overlay /tmp/smoke-upper sh -c 'touch /smoke-x; ls -l /smoke-x' 2>/dev/null | awk '{print $3, $4}')" = 'root root' ]
+          [ "$(stat -c %U /tmp/smoke-upper/smoke-x)" = "$(id -un)" ]
+          # ... which names that are links of one file, one owner for all of them
+          [ "$(/tmp/simulacra run --overlay /tmp/smoke-upper sh -c 'echo x > /smoke-a; ln /smoke-a /smoke-b; chown 7:8 /smoke-b; stat -c "%h %u" /smoke-a' 2>/dev/null)" = '2 7' ]
+          # ... and a program that runs is not written, as on Linux
+          [ "$(/tmp/simulacra run --overlay /tmp/smoke-upper sh -c 'cp /bin/sleep /smoke-sleep; /smoke-sleep 5 & sleep 1; cp /bin/true /smoke-sleep 2>&1 | grep -c "Text file busy"; kill %1 2>/dev/null; wait' 2>/dev/null | head -1)" = 1 ]
+          # ... the shared memory of POSIX is a tmpfs, and the synthetic /dev takes a node
+          [ "$(/tmp/simulacra run sh -c 'echo shm > /dev/shm/smoke; cat /dev/shm/smoke' 2>/dev/null)" = shm ]
+          [ "$(/tmp/simulacra run sh -c 'mknod /dev/smoke c 1 3 && ls -l /dev/smoke' 2>/dev/null | cut -c1)" = c ]
+          # ... and a bare run still changes nothing of the host's
+          [ "$(/tmp/simulacra run sh -c 'touch /tmp/smoke-bare 2>&1 | grep -c "Read-only"' 2>/dev/null)" = 1 ]
+
           # Phase 2 (VFS): --root confines the guest, so a command that is only on the host is not found
           mkdir -p /tmp/empty-root
           rc=0
