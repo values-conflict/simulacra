@@ -8,6 +8,7 @@ package ptrace
 
 import (
 	"os"
+	"path"
 	"strings"
 	"syscall"
 	"time"
@@ -53,6 +54,7 @@ type layerOp struct {
 	length   int64        // the new size of a truncate
 	times    []*time.Time // the new access and modification times of a utimens, nil for now, or for no change where omit says so
 	omit     [2]bool
+	invalid  bool   // the times of a utimens have a fraction that is no fraction of a second, which the kernel says once it has found the file
 	name     string // the extended attribute
 	value    []byte
 
@@ -70,6 +72,9 @@ const utimeNow, utimeOmit = (1 << 30) - 1, (1 << 30) - 2
 func serveLayerOp(v *vfs.VirtualFS, opts vfs.ResolveOpts, umask uint32, op layerOp) (handled bool, errno syscall.Errno) {
 	creds := opts.Creds
 	opts.Follow = op.follow
+	if errno := dotName(v, opts, op); errno != 0 {
+		return true, errno
+	}
 	switch op.kind {
 	case opMkdir, opMknod, opSymlink:
 		return makeEntry(v, opts, umask, op)
@@ -91,6 +96,67 @@ func serveLayerOp(v *vfs.VirtualFS, opts vfs.ResolveOpts, umask uint32, op layer
 	own := func(metadataOnly bool) syscall.Errno { return errnoOf(v.CopyUpEntry(e, metadataOnly)) }
 	errno, handled = changeAttributes(creds, e.Entry, pathTarget{e.Store, e.Rel}, own, op)
 	return handled, errno
+}
+
+// setIDBits is the setuid and setgid bits of mode that a write, a truncate or a change of owner takes away from a file: the setuid bit always, and the setgid bit if the group may execute the file (without that it marks a file for locking).
+func setIDBits(mode uint32) uint32 {
+	kill := mode & unix.S_ISUID
+	if mode&(unix.S_ISGID|unix.S_IXGRP) == unix.S_ISGID|unix.S_IXGRP {
+		kill |= unix.S_ISGID
+	}
+	return kill
+}
+
+// dropSetID takes the setuid and setgid bits from the regular file r, which a task that may not keep them opens to write: the kernel does it at the write, which the supervisor does not see (the guest's own kernel does the writes, on a descriptor it holds), so it is done at the open.  A program that opens a file to write and never does loses the bits it should have kept, which none does that is known.  Nothing is done for a file that is not in a layer that guests change, which the open is refused for.
+func dropSetID(v *vfs.VirtualFS, opts vfs.ResolveOpts, r *vfs.Resolved) {
+	kill := setIDBits(r.Mode)
+	if kill == 0 || r.Mode&unix.S_IFMT != unix.S_IFREG || opts.Creds.Privileged() {
+		return
+	}
+	opts.Follow = true
+	e, err := v.FindEntry(r.VPath, opts)
+	if err != nil || v.CopyUpEntry(e, true) != nil {
+		return
+	}
+	e.Store.Chmod(e.Rel, r.Mode&0o7777&^kill) //nolint:errcheck // the open goes on, with what is there
+}
+
+// dotName is what the kernel says of a name that is made, removed or moved, when its last part is "." or ".." (which name no entry of a directory), once the directory before it is found: the names that are made are there already, a directory with such a name is not removed (EINVAL for ".", ENOTEMPTY for ".."), nothing else is removed under it (EISDIR), and neither is moved (EBUSY).
+func dotName(v *vfs.VirtualFS, opts vfs.ResolveOpts, op layerOp) syscall.Errno {
+	paths := []string{op.path}
+	var errno syscall.Errno
+	switch op.kind {
+	case opMkdir, opMknod, opSymlink:
+		errno = syscall.EEXIST
+	case opLink:
+		paths, errno = []string{op.path2}, syscall.EEXIST
+	case opUnlink:
+		errno = syscall.EISDIR
+	case opRmdir:
+		errno = syscall.EINVAL
+	case opRename:
+		paths, errno = []string{op.path, op.path2}, syscall.EBUSY
+	default:
+		return 0
+	}
+	opts.Follow = true
+	for _, p := range paths {
+		p = strings.TrimRight(p, "/")
+		last := p[strings.LastIndexByte(p, '/')+1:]
+		if last != "." && last != ".." {
+			continue
+		}
+		if dir, err := v.Resolve(path.Dir(p), opts); err != nil {
+			return errnoOf(err)
+		} else if dir.Mode&unix.S_IFMT != unix.S_IFDIR {
+			return syscall.ENOTDIR
+		}
+		if op.kind == opRmdir && last == ".." {
+			return syscall.ENOTEMPTY
+		}
+		return errno
+	}
+	return 0
 }
 
 // attributeTarget is what an attribute of a file of a tree is changed on: an entry found by its name, or a file a handle holds.
@@ -149,11 +215,15 @@ func changeAttributes(creds *vfs.Creds, r *vfs.Resolved, t attributeTarget, own 
 		if err := t.Chown(op.uid, op.gid); err != nil { // coverage exception: the entry was found a moment ago
 			return errnoOf(err), true
 		}
-		if r.Mode&unix.S_IFMT == unix.S_IFREG && r.Mode&(unix.S_ISUID|unix.S_ISGID) != 0 && (op.uid != ^uint32(0) || op.gid != ^uint32(0)) {
-			return errnoOf(t.Chmod(r.Mode & 0o7777 &^ (unix.S_ISUID | unix.S_ISGID))), true // a change of owner takes the setuid and setgid bits away
+		// a change of owner takes the setuid bit away, and the setgid bit if the group may execute it (a setgid file that the group may not is a mark for locking, which is left), and it does so whatever it changes: even a chown that names no one
+		if kill := setIDBits(r.Mode); r.Mode&unix.S_IFMT == unix.S_IFREG && kill != 0 {
+			return errnoOf(t.Chmod(r.Mode & 0o7777 &^ kill)), true
 		}
 		return 0, true
 	case opUtimens:
+		if op.invalid {
+			return syscall.EINVAL, true
+		}
 		now := op.times == nil || op.times[0] == nil && op.times[1] == nil && !op.omit[0] && !op.omit[1]
 		explicit := op.times != nil && (op.times[0] != nil || op.times[1] != nil)
 		switch {
@@ -186,7 +256,13 @@ func changeAttributes(creds *vfs.Creds, r *vfs.Resolved, t attributeTarget, own 
 		if errno := own(false); errno != 0 {
 			return errno, true
 		}
-		return errnoOf(t.Truncate(op.length)), true
+		if err := t.Truncate(op.length); err != nil {
+			return errnoOf(err), true
+		}
+		if kill := setIDBits(r.Mode); kill != 0 && !creds.Privileged() { // as a write does, a truncate takes the bits from one who may not keep them
+			return errnoOf(t.Chmod(r.Mode & 0o7777 &^ kill)), true
+		}
+		return 0, true
 	case opSetxattr, opRemovexattr:
 		if errno := mayChangeXattr(creds, r, op.name); errno != 0 {
 			return errno, true
@@ -337,6 +413,8 @@ func makeEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, umask uint32, op layerOp)
 			return true, syscall.EPERM
 		}
 	case unix.S_IFIFO, unix.S_IFSOCK:
+	case unix.S_IFDIR:
+		return true, syscall.EPERM // a directory is made by mkdir, which the kernel says to any who ask
 	default:
 		return true, syscall.EINVAL
 	}

@@ -247,7 +247,11 @@ func (s *supervisor) handleFstat(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	if !ok || e.VFSPath == "" {
 		return
 	}
-	if r, ok := s.resolve(ctx, regs, e.VFSPath, false); ok {
+	vpath, state := s.heldNameOf(ctx, ctx.Args[0], e)
+	if state == heldNone {
+		return // the kernel's own answer is the file's: its size, times and the links it has left, whose owner and mode are the host's
+	}
+	if r, ok := s.resolve(ctx, regs, vpath, false); ok {
 		s.serveResolvedStat(ctx.Thread, regs, r, ctx.Args[1], false)
 	}
 }
@@ -328,6 +332,12 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 		if errno != syscall.ENOENT || flags&unix.O_CREAT == 0 || pathOnly {
 			return fail(errno)
 		}
+		if flags&unix.O_NOFOLLOW == 0 { // a name that is a link to nothing is made where the link leads
+			var lerr error
+			if vpath, lerr = ctx.Sim.VFS.CreationPath(vpath, opts); lerr != nil {
+				return fail(vfs.ErrnoOf(lerr))
+			}
+		}
 		if ctx.Sim.VFS.Reserved(vpath, opts) {
 			return fail(syscall.EACCES)
 		}
@@ -347,10 +357,13 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 			exclusive = false
 		}
 	}
+	if flags&unix.O_DIRECTORY != 0 && flags&unix.O_TMPFILE != unix.O_TMPFILE && !r.Magic && r.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return fail(syscall.ENOTDIR) // also with O_PATH, which the kernel does not let ignore it (mv asks whether a name is a directory this way)
+	}
 	if flags&unix.O_TMPFILE == unix.O_TMPFILE && !pathOnly && !r.Magic && s.openTemp(ctx, regs, r, flags, mode, opts) {
 		return false, guestFlags // a file with no name, in a tree, or the refusal of one
 	}
-	if r.Mem == nil && !pathOnly && !r.Magic && !r.Synthetic && r.Mode&unix.S_IFMT == unix.S_IFREG && (flags&unix.O_ACCMODE != unix.O_RDONLY || flags&unix.O_TRUNC != 0) {
+	if r.Mem == nil && !made && !pathOnly && !r.Magic && !r.Synthetic && r.Mode&unix.S_IFMT == unix.S_IFREG && (flags&unix.O_ACCMODE != unix.O_RDONLY || flags&unix.O_TRUNC != 0) {
 		// a file of a layer below an in-memory tree is copied into the tree to be written
 		copied, errno := s.copyUpForWrite(ctx, r, vpath, flags, exclusive, opts)
 		if errno != 0 {
@@ -377,6 +390,9 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 		if host, errno = s.openTarget(ctx.Thread, r, opts.Creds, flags, exclusive, made); errno != 0 {
 			return fail(errno)
 		}
+		if !made && !r.Synthetic && !r.Magic && r.Mem == nil && r.Mount != nil && (flags&unix.O_ACCMODE != unix.O_RDONLY || flags&unix.O_TRUNC != 0) {
+			dropSetID(ctx.Sim.VFS, opts, r) // a file of a directory layer that the guest writes
+		}
 	}
 
 	// merged/synthetic directories need a supervisor-served getdents64: materialize the listing now (phase 2 is read-only: it cannot change under an open fd)
@@ -395,6 +411,7 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 	}
 	ctx.Thread.PendingOpenRecord = true
 	ctx.Thread.PendingOpenDirCursor = cursor
+	ctx.Thread.PendingOpenPathOnly = pathOnly
 	if !r.Magic {
 		ctx.Thread.PendingOpenVFSPath = r.VPath
 	} else if fd, ok := ownDescriptor(ctx.Process, r.HostPath); ok { // reopening keeps what the descriptor was
@@ -570,6 +587,10 @@ func (s *supervisor) handleChdir(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 
 // handleGetcwd serves getcwd(2) from the tracked virtual CWD: it writes the path plus NUL into the buffer and returns the byte count, or ERANGE if the buffer is too small.
 func (s *supervisor) handleGetcwd(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	if !s.exists(ctx, ctx.Process.CWD()) { // a directory that has no name has no path
+		s.intercept(ctx.Thread, regs, negErrno(syscall.ENOENT))
+		return
+	}
 	cwd := seenFromRoot(ctx.Process.Root(), ctx.Process.CWD()) // as the task sees it, from its root
 	size := int(ctx.Args[1])
 	if len(cwd)+1 > size {

@@ -371,15 +371,12 @@ func (s *dirStore) SetOpaque(rel string, opaque bool) error {
 }
 
 func (s *dirStore) Rename(oldRel, newRel string, flags uint32) error {
+	exchange := flags&unix.RENAME_EXCHANGE != 0
 	switch {
+	case flags&^(unix.RENAME_NOREPLACE|unix.RENAME_EXCHANGE) != 0, exchange && flags&unix.RENAME_NOREPLACE != 0:
+		return syscall.EINVAL
 	case oldRel == newRel && flags == 0:
 		return nil // the same name: nothing is moved, and nothing that is recorded of it is lost
-	case flags&^unix.RENAME_NOREPLACE != 0:
-		return syscall.EINVAL // an exchange swaps two entries of one layer, which a layer below would show through
-	case flags&unix.RENAME_NOREPLACE != 0:
-		if _, err := s.l.Backend.Lstat(newRel); err == nil {
-			return syscall.EEXIST
-		}
 	}
 	return s.l.Backend.Mutate(func() error {
 		oldSt, err := s.stat(oldRel)
@@ -387,20 +384,25 @@ func (s *dirStore) Rename(oldRel, newRel string, flags uint32) error {
 			return err
 		}
 		// a file moved onto another name of itself stays as it is, both names (rename(2) says so)
-		if newSt, err := s.stat(newRel); err == nil && newSt.Dev == oldSt.Dev && newSt.Ino == oldSt.Ino && oldSt.Mode&unix.S_IFMT != unix.S_IFDIR {
+		if newSt, err := s.stat(newRel); err == nil && flags == 0 && newSt.Dev == oldSt.Dev && newSt.Ino == oldSt.Ino && oldSt.Mode&unix.S_IFMT != unix.S_IFDIR {
 			return nil
 		}
 		fromDir := oldSt.Mode&unix.S_IFMT == unix.S_IFDIR
 		moving := fromDir || oldSt.Nlink > 1 // names may point to what moves
-		replacedShared := s.linked(newRel)
+		replacedShared := s.linked(newRel) && !exchange
 		toDir := s.isDir(newRel) // of what a name hides, or has, there may be records below
-		if err := s.l.Backend.Rename(oldRel, newRel); err != nil {
+		// the kernel's own rename, with its errnos (a directory over an empty one, a file over a directory), and its exchange
+		if err := s.l.Backend.RenameFlags(oldRel, newRel, flags); err != nil {
 			return err
 		}
 		if s.l.Residual == nil {
 			return nil
 		}
 		return s.record(func(t *inode.Txn) {
+			if exchange {
+				swapRecords(t, oldRel, newRel, fromDir, toDir)
+				return
+			}
 			if replacedShared {
 				takeOver(t, newRel)
 			}
@@ -429,6 +431,43 @@ func (s *dirStore) Rename(oldRel, newRel string, flags uint32) error {
 			}
 		})
 	})
+}
+
+// swapRecords exchanges what is recorded of the entries at a and b, with everything recorded under either that is a directory, and the names that pointed to what is at one to point to what is at the other.
+func swapRecords(t *inode.Txn, a, b string, aDir, bDir bool) {
+	moved := make(map[string]*inode.ResidualRecord)
+	for _, side := range []struct {
+		from, to string
+		dir      bool
+	}{{a, b, aDir}, {b, a, bDir}} {
+		for _, p := range recordsOf(t, side.from, side.dir) {
+			moved[side.to+strings.TrimPrefix(p, side.from)] = t.Get(p)
+		}
+	}
+	for _, side := range []struct {
+		from string
+		dir  bool
+	}{{a, aDir}, {b, bDir}} {
+		for _, p := range recordsOf(t, side.from, side.dir) {
+			t.Set(p, nil)
+		}
+	}
+	for p, rec := range moved {
+		t.Set(p, rec)
+	}
+	for _, p := range t.Under("/") {
+		if rec := t.Get(p); rec != nil && rec.Link != "" {
+			t.Edit(p, func(cur *inode.ResidualRecord) *inode.ResidualRecord {
+				switch {
+				case cur.Link == a || strings.HasPrefix(cur.Link, a+"/"):
+					cur.Link = b + strings.TrimPrefix(cur.Link, a)
+				case cur.Link == b || strings.HasPrefix(cur.Link, b+"/"):
+					cur.Link = a + strings.TrimPrefix(cur.Link, b)
+				}
+				return cur
+			})
+		}
+	}
 }
 
 // change changes what the guest sees of the entry at rel: set says how, and real, if there is one, what the host's file is to have done to it.  An entry of a layer below has no file here, so the record of this layer says it all.

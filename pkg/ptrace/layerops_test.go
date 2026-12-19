@@ -173,7 +173,8 @@ func TestMakingEntries(t *testing.T) {
 	do(t, v, user, layerOp{kind: opMknod, path: "/mnt/dir/sock", mode: unix.S_IFSOCK | 0o600}, 0)
 	do(t, v, user, layerOp{kind: opMknod, path: "/mnt/dir/dev", mode: unix.S_IFBLK | 0o600}, syscall.EPERM)
 	do(t, v, root, layerOp{kind: opMknod, path: "/mnt/dir/blk", mode: unix.S_IFBLK | 0o600, dev: 0x801}, 0)
-	do(t, v, root, layerOp{kind: opMknod, path: "/mnt/dir/d", mode: unix.S_IFDIR | 0o600}, syscall.EINVAL)
+	do(t, v, root, layerOp{kind: opMknod, path: "/mnt/dir/d", mode: unix.S_IFDIR | 0o600}, syscall.EPERM) // mkdir makes directories, and the kernel says so to root too
+	do(t, v, root, layerOp{kind: opMknod, path: "/mnt/dir/bad", mode: unix.S_IFMT}, syscall.EINVAL)
 	do(t, v, user, layerOp{kind: opSymlink, path: "/mnt/dir/l", target: "x"}, 0)
 	do(t, v, user, layerOp{kind: opMkdir, path: "/mnt/dir/d", mode: 0o1777}, 0) // the sticky bit is kept
 	if info, _ := b.Lstat("/dir/d"); info.Mode&0o7777 != 0o1755 {
@@ -414,4 +415,85 @@ func TestRemovalAndReplacementNeedTheDirectory(t *testing.T) {
 	do(t, v, user, layerOp{kind: opUnlink, path: "/mnt/ro/f"}, syscall.EACCES)
 	do(t, v, user, layerOp{kind: opRename, path: "/mnt/open/f", path2: "/mnt/ro/f"}, syscall.EACCES)
 	do(t, v, user, layerOp{kind: opRename, path: "/mnt/sticky/mine", path2: "/mnt/sticky/theirs"}, syscall.EPERM)
+}
+
+// The last part of a name that is "." or ".." names no entry of a directory to make, remove or move: the kernel says so once it has found the directory before it.
+func TestNamesThatAreDots(t *testing.T) {
+	v, b := tmpfsVFS(t, false)
+	user := creds(1000, 1000)
+	mustMem(t, b.Mkdir("/d", 0o755, 1000, 1000))
+	mustFile(t, b, "/f", 0o644, 1000, 1000)
+	for _, tc := range []struct {
+		op   layerOp
+		want syscall.Errno
+	}{
+		{layerOp{kind: opMkdir, path: "/mnt/d/."}, syscall.EEXIST},
+		{layerOp{kind: opMknod, path: "/mnt/d/.."}, syscall.EEXIST},
+		{layerOp{kind: opSymlink, path: "/mnt/d/./", target: "x"}, syscall.EEXIST},
+		{layerOp{kind: opLink, path: "/mnt/f", path2: "/mnt/d/."}, syscall.EEXIST},
+		{layerOp{kind: opUnlink, path: "/mnt/d/."}, syscall.EISDIR},
+		{layerOp{kind: opRmdir, path: "/mnt/d/."}, syscall.EINVAL},
+		{layerOp{kind: opRmdir, path: "/mnt/d/.."}, syscall.ENOTEMPTY},
+		{layerOp{kind: opRename, path: "/mnt/d/.", path2: "/mnt/x"}, syscall.EBUSY},
+		{layerOp{kind: opRename, path: "/mnt/f", path2: "/mnt/d/.."}, syscall.EBUSY},
+		{layerOp{kind: opRmdir, path: "/mnt/nowhere/."}, syscall.ENOENT}, // the directory before it is looked for first
+		{layerOp{kind: opRmdir, path: "/mnt/f/."}, syscall.ENOTDIR},
+	} {
+		do(t, v, user, tc.op, tc.want)
+	}
+	if _, err := b.Lstat("/d"); err != nil {
+		t.Errorf("/d after a removal of d/. : %v", err)
+	}
+}
+
+// A write, a truncate and a change of owner take the setuid bit of a file from one who may not keep it, and the setgid bit if the group may execute the file; a setgid file that it may not is a mark for locking, which is left.
+func TestSetIDBitsAreTakenAway(t *testing.T) {
+	v, b := tmpfsVFS(t, false)
+	owner, root := creds(1000, 1000), creds(0, 0)
+	for name, mode := range map[string]uint32{"/su": 0o4755, "/sg": 0o2755, "/mark": 0o2644} {
+		mustFile(t, b, name, mode, 1000, 1000)
+	}
+	do(t, v, owner, layerOp{kind: opChown, path: "/mnt/su", follow: true, uid: ^uint32(0), gid: ^uint32(0)}, 0)
+	do(t, v, owner, layerOp{kind: opChown, path: "/mnt/sg", follow: true, uid: ^uint32(0), gid: ^uint32(0)}, 0)
+	do(t, v, owner, layerOp{kind: opChown, path: "/mnt/mark", follow: true, uid: ^uint32(0), gid: ^uint32(0)}, 0)
+	for name, want := range map[string]uint32{"/su": 0o755, "/sg": 0o755, "/mark": 0o2644} {
+		if info, _ := b.Lstat(name); info.Mode&0o7777 != want {
+			t.Errorf("%s after a chown that names no one: %#o, want %#o", name, info.Mode&0o7777, want)
+		}
+	}
+	mustFile(t, b, "/t", 0o4755, 1000, 1000)
+	do(t, v, owner, layerOp{kind: opTruncate, path: "/mnt/t", follow: true, length: 1}, 0)
+	if info, _ := b.Lstat("/t"); info.Mode&0o7777 != 0o755 {
+		t.Errorf("/t after a truncate by its owner: %#o, want 0755", info.Mode&0o7777)
+	}
+	mustFile(t, b, "/kept", 0o4755, 0, 0)
+	do(t, v, root, layerOp{kind: opTruncate, path: "/mnt/kept", follow: true, length: 1}, 0)
+	if info, _ := b.Lstat("/kept"); info.Mode&0o7777 != 0o4755 {
+		t.Errorf("/kept after a truncate by root: %#o, want the setuid bit kept (CAP_FSETID)", info.Mode&0o7777)
+	}
+	// a write is not seen, so it is the open that does it
+	mustFile(t, b, "/w", 0o4755, 1000, 1000)
+	e, err := v.Resolve("/mnt/w", owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dropSetID(v, creds(1000, 1000), e)
+	if info, _ := b.Lstat("/w"); info.Mode&0o7777 != 0o755 {
+		t.Errorf("/w opened to write by its owner: %#o, want 0755", info.Mode&0o7777)
+	}
+	mustFile(t, b, "/rw", 0o4755, 0, 0)
+	e, _ = v.Resolve("/mnt/rw", root)
+	dropSetID(v, root, e)
+	if info, _ := b.Lstat("/rw"); info.Mode&0o7777 != 0o4755 {
+		t.Errorf("/rw opened to write by root: %#o, want the setuid bit kept", info.Mode&0o7777)
+	}
+}
+
+// The fractions of a utimens that are no fractions of a second are said to be so once the file is found, as the kernel does.
+func TestTimesThatAreInvalid(t *testing.T) {
+	v, b := tmpfsVFS(t, false)
+	owner := creds(1000, 1000)
+	mustFile(t, b, "/f", 0o644, 1000, 1000)
+	do(t, v, owner, layerOp{kind: opUtimens, path: "/mnt/f", follow: true, invalid: true}, syscall.EINVAL)
+	do(t, v, owner, layerOp{kind: opUtimens, path: "/mnt/nowhere", follow: true, invalid: true}, syscall.ENOENT)
 }

@@ -250,7 +250,9 @@ func TestDirStoreRenames(t *testing.T) {
 	if rec := f.Res.Get("/a/b/f"); rec == nil || rec.UID == nil || *rec.UID != 7 && hostUID(t, f.Upper) != 7 {
 		t.Errorf("record of /a/b/f after a move onto itself = %+v", rec)
 	}
-	wantErrno(t, "an exchange", f.S.Rename("/a", "/target", unix.RENAME_EXCHANGE), syscall.EINVAL)
+	wantErrno(t, "an exchange that may not replace", f.S.Rename("/a", "/target", unix.RENAME_EXCHANGE|unix.RENAME_NOREPLACE), syscall.EINVAL)
+	wantErrno(t, "a flag there is none of", f.S.Rename("/a", "/target", 1<<20), syscall.EINVAL)
+	wantErrno(t, "an exchange with nothing", f.S.Rename("/a", "/nothing", unix.RENAME_EXCHANGE), syscall.ENOENT)
 	wantErrno(t, "a move that may not replace, to a name that is taken", f.S.Rename("/a", "/target", unix.RENAME_NOREPLACE), syscall.EEXIST)
 	wantErrno(t, "a move of nothing", f.S.Rename("/nothing", "/x", 0), syscall.ENOENT)
 
@@ -276,6 +278,48 @@ func TestDirStoreRenames(t *testing.T) {
 	must(t, f.S.Rename("/src", "/target", 0))
 	if r := f.resolve(t, "/target"); r.UID != 11 || r.Mode != unix.S_IFREG|0o600 {
 		t.Errorf("/target after being replaced = %d %o, want what was moved onto it", r.UID, r.Mode)
+	}
+}
+
+// A directory moved over an empty one, and a file over a directory or a directory over a file, are what the kernel says (os.Root.Rename says EEXIST for any directory that is there).
+func TestDirStoreRenamesAsTheKernelDoes(t *testing.T) {
+	f := newDirFixture(t)
+	must(t, f.S.Mkdir("/src", 0o755, 5, 5))
+	must(t, f.S.Mkdir("/empty", 0o755, 6, 6))
+	must(t, f.S.Mkdir("/full", 0o755, 7, 7))
+	must(t, f.S.Mknod("/full/x", unix.S_IFREG|0o644, 0, 7, 7))
+	must(t, f.S.Mknod("/file", unix.S_IFREG|0o644, 0, 8, 8))
+	wantErrno(t, "a directory over one that has something in it", f.S.Rename("/src", "/full", 0), syscall.ENOTEMPTY)
+	wantErrno(t, "a file over a directory", f.S.Rename("/file", "/empty", 0), syscall.EISDIR)
+	wantErrno(t, "a directory over a file", f.S.Rename("/src", "/file", 0), syscall.ENOTDIR)
+	wantErrno(t, "a directory into itself", f.S.Rename("/full", "/full/in", 0), syscall.EINVAL)
+	must(t, f.S.Rename("/src", "/empty", 0))
+	if r := f.resolve(t, "/empty"); r.UID != 5 {
+		t.Errorf("/empty is owned by %d after a directory was moved onto it, want 5: the moved directory's record", r.UID)
+	}
+	if f.Res.Get("/src") != nil {
+		t.Error("the record of /src is kept after it was moved")
+	}
+}
+
+// Two names exchanged have each other's records, and what is under them if they are directories, and the names of one file that pointed to a name point to where the file is now.
+func TestDirStoreExchanges(t *testing.T) {
+	f := newDirFixture(t)
+	must(t, f.S.Mkdir("/d", 0o755, 5, 5))
+	must(t, f.S.Mknod("/d/f", unix.S_IFREG|0o644, 0, 7, 7))
+	must(t, f.S.Mknod("/g", unix.S_IFREG|0o600, 0, 8, 8))
+	must(t, f.S.Link("/g", "/g2"))
+	must(t, f.S.Rename("/d", "/g", unix.RENAME_EXCHANGE))
+	for name, want := range map[string]struct {
+		uid  uint32
+		kind uint32
+	}{"/g": {5, unix.S_IFDIR}, "/g/f": {7, unix.S_IFREG}, "/d": {8, unix.S_IFREG}, "/g2": {8, unix.S_IFREG}} {
+		if r := f.resolve(t, name); r.UID != want.uid || r.Mode&unix.S_IFMT != want.kind {
+			t.Errorf("%s after the exchange: owner %d, type %o, want %d, %o", name, r.UID, r.Mode&unix.S_IFMT, want.uid, want.kind)
+		}
+	}
+	if rec := f.Res.Get("/g2"); rec == nil || rec.Link != "/d" {
+		t.Errorf("the name that was a link to /g is %+v, want a link to /d, where the file is", rec)
 	}
 }
 

@@ -2,7 +2,7 @@
 
 Every place where the supervisor uses a resource of the host that guests share, or that a guest's choice could reach, carries an `// ISOLATION:` comment next to it, which says what it uses, which invariant of [DESIGN.md](DESIGN.md)'s "The Isolation Invariant" it was checked against, and why it is safe.  This file is generated from those comments by `go generate` (`gen_isolation.go`): do not edit it, change the comment.  A comment that is missing a part, or cites an invariant that DESIGN.md does not have, makes the generation fail.
 
-49 places.
+53 places.
 
 ## the isolation invariant
 
@@ -151,6 +151,22 @@ Every place where the supervisor uses a resource of the host that guests share, 
 - `pkg/ptrace/fds_linux.go`, `supervisor.execFDs`: existence check in the host's /proc for a guest descriptor.
   - Checked: the path is built from a supervised PID and a tracked descriptor number.
   - Safe because: nothing is opened or modified.
+
+- `pkg/ptrace/heldname_linux.go`, `sameFile`: stat of what a supervised task's descriptor leads to, and of the host path the VFS resolved a name to.
+  - Checked: the first is built from a stopped tracee's ID, the second is what the VFS resolved.
+  - Safe because: nothing is read of either but who they are (device and inode number).
+
+- `pkg/ptrace/heldname_linux.go`, `supervisor.heldNameOf`: read of where a supervised task's descriptor leads, in the host's /proc.
+  - Checked: the path is built from the ID of a stopped tracee and a descriptor number, and what is read is only compared with the directories of the layers.
+  - Safe because: nothing is modified, and the answer decides only which path the supervisor looks up the metadata of the guest's file by.
+
+- `pkg/ptrace/heldname_linux.go`, `supervisor.inDirLayer`: read of where a descriptor of the supervisor's own leads.
+  - Checked: the path is that of a descriptor the supervisor opened a moment ago.
+  - Safe because: nothing is modified, and the answer is compared with the directories of the layers.
+
+- `pkg/ptrace/heldname_linux.go`, `supervisor.namelessFileOf`: O_PATH open of what a guest descriptor leads to.
+  - Checked: the path is built from the ID of a stopped tracee and a descriptor number, and the file is used only if it is in a directory layer that guests change.
+  - Safe because: O_PATH gives no access to the file, and the supervisor changes it only through the descriptor it pinned, after it has been seen to be the layer's.
 
 - `pkg/ptrace/memopen_linux.go`, `guestUmask`: read of the host's /proc for one process.
   - Checked: the path is built from the ID of a supervised process, not from guest input.

@@ -154,6 +154,9 @@ func (s *supervisor) openMemFile(ctx *simulation.SyscallCtx, regs *ptraceRegs, r
 		fail(syscall.ETXTBSY)
 		return
 	}
+	if writes {
+		dropSetID(ctx.Sim.VFS, resolveOpts(ctx.Process, true), r)
+	}
 	h, err := r.Mem.Open(r.Rel)
 	if err != nil {
 		fail(vfs.ErrnoOf(err))

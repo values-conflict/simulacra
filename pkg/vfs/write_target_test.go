@@ -195,3 +195,64 @@ func TestWhatALayerHidesIsNotThereForTheOnesBelow(t *testing.T) {
 		t.Errorf("CreateTarget in a directory above the layer that is changed = %v, want EROFS", err)
 	}
 }
+
+// A name that an open with O_CREAT makes is where a link at its end leads, along as many as there are; a name that is made below a link to a directory is made in the directory.
+func TestCreationPathFollowsTheLinksAtTheEnd(t *testing.T) {
+	f := newDirFixture(t)
+	must(t, f.S.Mkdir("/real", 0o755, 5, 5))
+	must(t, f.S.Symlink("real", "/dirlink", 5, 5))
+	must(t, f.S.Symlink("/real/made", "/abs", 5, 5)) // to a name that is not there, by an absolute path
+	must(t, f.S.Symlink("abs", "/chain", 5, 5))      // and a link to that
+	must(t, f.S.Symlink("loop2", "/loop1", 5, 5))
+	must(t, f.S.Symlink("loop1", "/loop2", 5, 5))
+	must(t, f.S.Mknod("/plain", unix.S_IFREG|0o644, 0, 5, 5))
+	for name, want := range map[string]string{
+		"/nothing":   "/nothing",   // not there: it is the name
+		"/plain":     "/plain",     // a file: it is the name (the open finds it)
+		"/abs":       "/real/made", // one link
+		"/chain":     "/real/made", // two
+		"/dirlink/x": "/dirlink/x", // a link in the middle is the resolution's, not this
+	} {
+		if got, err := f.V.CreationPath(name, ResolveOpts{}); err != nil || got != want {
+			t.Errorf("CreationPath(%s) = %q, %v, want %q", name, got, err, want)
+		}
+	}
+	if _, err := f.V.CreationPath("/loop1", ResolveOpts{}); err != syscall.ELOOP {
+		t.Errorf("CreationPath of links that lead to each other = %v, want ELOOP", err)
+	}
+	// and a name made below a link to a directory is made in the directory
+	target, err := f.V.CreateTarget("/dirlink/new", ResolveOpts{})
+	if err != nil || target.Rel != "/real/new" {
+		t.Errorf("CreateTarget(/dirlink/new) = %+v, %v, want the name in /real", target, err)
+	}
+	// where the limits say that a link is not followed, it is not
+	if _, err := f.V.CreationPath("/abs", ResolveOpts{Limits: &Limits{NoSymlinks: true}}); err != syscall.ELOOP {
+		t.Errorf("CreationPath of a link under NoSymlinks = %v, want ELOOP", err)
+	}
+}
+
+// The kernel says where a file of the host is by its path, with " (deleted)" after the last one it had: DirLayerOf says whether it is in a layer that guests change, and where.
+func TestDirLayerOfAHostPath(t *testing.T) {
+	f := newDirFixture(t)
+	for _, tc := range []struct {
+		host    string
+		rel     string
+		deleted bool
+		ok      bool
+	}{
+		{f.Upper + "/a/b", "/a/b", false, true},
+		{f.Upper + "/a/b (deleted)", "/a/b", true, true},
+		{f.Upper, "/", false, true},
+		{f.Upper + "x/y", "", false, false}, // another directory that has the layer's for a prefix
+		{f.Lower + "/file1", "", false, false},
+		{"/memfd:x (deleted)", "", false, false},
+	} {
+		m, rel, deleted, ok := f.V.DirLayerOf(tc.host)
+		if ok != tc.ok || rel != tc.rel || deleted != tc.deleted && ok {
+			t.Errorf("DirLayerOf(%q) = %v, %q, %t, %t; want %q, deleted %t, %t", tc.host, m != nil, rel, deleted, ok, tc.rel, tc.deleted, tc.ok)
+		}
+		if ok && VPathOfRel(m, rel) != rel { // the mount is at /
+			t.Errorf("VPathOfRel(%q) = %q", rel, VPathOfRel(m, rel))
+		}
+	}
+}

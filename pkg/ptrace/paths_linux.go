@@ -25,6 +25,12 @@ const (
 	sysRemovexattrat = 466
 )
 
+// exists reports whether the guest's view has a directory at vpath (of a task's working directory, which it can remove).
+func (s *supervisor) exists(ctx *simulation.SyscallCtx, vpath string) bool {
+	_, err := ctx.Sim.VFS.Resolve(vpath, resolveOpts(ctx.Process, true))
+	return err == nil
+}
+
 // atCWD reports whether dirfd is AT_FDCWD.  gcc zero-extends the 32-bit constant instead of sign-extending it; the kernel truncates to int either way, so both encodings must be recognized.
 func atCWD(dirfd uintptr) bool { return int32(dirfd) == int32(unix.AT_FDCWD) }
 
@@ -81,6 +87,15 @@ func (s *supervisor) virtualPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, d
 	if errno != 0 {
 		s.intercept(ctx.Thread, regs, negErrno(errno))
 		return "", false, false
+	}
+	if atCWD(dirfd) && (name == ".." || strings.HasPrefix(name, "../")) {
+		// a directory that has been removed still has the one it was in, which ".." leads to (the lookup goes through the directory, which is not there, and so would find nothing)
+		for (name == ".." || strings.HasPrefix(name, "../")) && base != "/" && !s.exists(ctx, base) {
+			base, name = path.Dir(base), strings.TrimPrefix(strings.TrimPrefix(name, ".."), "/")
+		}
+		if name == "" {
+			return base, false, true
+		}
 	}
 	return joinVPath(base, name), false, true
 }

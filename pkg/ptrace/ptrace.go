@@ -923,6 +923,7 @@ func (s *supervisor) finishVFSExit(hostPID int, proc *simulation.Process, thread
 			}
 			entry := simulation.NewPassthroughFDEntry(fd, thread.PendingOpenVFSPath, thread.PendingOpenDirCursor)
 			entry.Hold, thread.PendingOpenHold = thread.PendingOpenHold, nil // the descriptor has it now
+			entry.PathOnly = thread.PendingOpenPathOnly
 			proc.SetFD(fd, entry)
 		} else {
 			s.sim.ReleaseDirCursor(thread.PendingOpenDirCursor)

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"strings"
 	"syscall"
 	"time"
 
@@ -51,6 +52,8 @@ func (v *VirtualFS) CreateTarget(vpath string, opts ResolveOpts) (*WriteTarget, 
 	if parent.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return nil, syscall.ENOTDIR
 	}
+	// the name is made in the directory that was found, which is not where its path says when a link led to it (a layer's tree has no links in the paths it is given)
+	vpath = path.Join(parent.VPath, path.Base(vpath))
 	m := parent.Mount
 	if m != nil && m.DevFS != nil && parent.Synthetic && !parent.Magic { // the synthetic /dev, whose table takes what is made in it
 		return &WriteTarget{Store: devStore{m.DevFS}, Rel: pathWithin(m.Target, vpath), Mount: m, Layer: -1, Parent: parent, Slash: slash}, nil
@@ -291,3 +294,42 @@ func (v *VirtualFS) MakeOpaqueIfBelow(m *Mount, store Store, w int, rel string) 
 	}
 	return store.SetOpaque(rel, true)
 }
+
+// CreationPath is where a file that an open with O_CREAT makes at vpath is: vpath itself, unless its last name is a symbolic link, which the open follows (to a name that is not there, since the open found nothing), and so on along the links it leads to (ELOOP after as many as the resolver follows).  The path is an absolute one of the guest's view, which CreateTarget takes.
+func (v *VirtualFS) CreationPath(vpath string, opts ResolveOpts) (string, error) {
+	opts.Follow = false
+	for hops := maxSymlinkHops; hops >= 0; hops-- {
+		r, err := v.Resolve(vpath, opts)
+		if err != nil || !r.IsSymlink {
+			return vpath, nil // not there, or not a link: the name is the file's
+		}
+		if vpath, err = opts.Limits.link(joinSymlinkTarget(r, r.SymlinkTarget), r.SymlinkTarget, ""); err != nil {
+			return "", err
+		}
+	}
+	return "", syscall.ELOOP
+}
+
+// DirLayerOf says which directory layer of the host a path that the host's kernel gives for a file (a descriptor's link in /proc) is in, if it is in one that guests change: the mount, and the path of the file in the layer.  A path that is no file of one (the host's own, or a file of a layer that is below) is not found.  A file that is gone says so by the " (deleted)" the kernel puts after its last path, which is taken off.
+func (v *VirtualFS) DirLayerOf(hostPath string) (m *Mount, rel string, deleted, ok bool) {
+	deleted = strings.HasSuffix(hostPath, " (deleted)")
+	hostPath = strings.TrimSuffix(hostPath, " (deleted)")
+	for _, m := range v.Mounts() {
+		w := m.WritableIndex()
+		if w < 0 || m.Layers[w].Backend == nil {
+			continue
+		}
+		dir := strings.TrimSuffix(m.Layers[w].Backend.Dir(), "/")
+		if hostPath == dir || strings.HasPrefix(hostPath, dir+"/") {
+			rel = strings.TrimPrefix(hostPath, dir)
+			if rel == "" {
+				rel = "/"
+			}
+			return m, rel, deleted, true
+		}
+	}
+	return nil, "", false, false
+}
+
+// VPathOfRel is the path of the guest's view for the path rel in a layer of the mount m.
+func VPathOfRel(m *Mount, rel string) string { return path.Clean(mountVPath(m, rel)) }

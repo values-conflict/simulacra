@@ -125,9 +125,31 @@ func (b *DirBackend) Rmdir(p string) error {
 	return b.root.Remove(b.normalize(p))
 }
 
-// Rename moves old to new within this layer.
+// Rename moves old to new within this layer.  A directory is not moved over one that is there (EEXIST, which is os.Root's rule and not the kernel's); [DirBackend.RenameFlags] is the kernel's.
 func (b *DirBackend) Rename(old, new string) error {
 	return b.root.Rename(b.normalize(old), b.normalize(new))
+}
+
+// RenameFlags is renameat2(2) of old to new within this layer, with its flags (RENAME_NOREPLACE, RENAME_EXCHANGE) and every errno the kernel gives: a directory is moved over an empty one, a file is not moved over a directory (EISDIR), and so on.  The directories that the names are in are opened within the layer, and the names are then single ones, which the kernel does not follow when one is a link.
+func (b *DirBackend) RenameFlags(old, new string, flags uint32) error {
+	od, oldName, err := b.parent(old)
+	if err != nil {
+		return err
+	}
+	defer od.Close() //nolint:errcheck // a directory, read only
+	nd, newName, err := b.parent(new)
+	if err != nil {
+		return err
+	}
+	defer nd.Close() //nolint:errcheck // a directory, read only
+	return unix.Renameat2(int(od.Fd()), oldName, int(nd.Fd()), newName, uint(flags))
+}
+
+// parent opens the directory that p is in, within the layer, and returns the last name of p.
+func (b *DirBackend) parent(p string) (dir *os.File, name string, err error) {
+	d, name := path.Split(b.normalize(p))
+	dir, err = b.root.Open(path.Clean(d))
+	return dir, name, err
 }
 
 // Symlink creates a symlink at p pointing to target.

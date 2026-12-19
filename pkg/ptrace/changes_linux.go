@@ -50,8 +50,11 @@ func (s *supervisor) changeable(pinned int) bool {
 	}
 	switch st.Mode & unix.S_IFMT {
 	case unix.S_IFREG:
-		if st.Nlink == 0 {
-			if name, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", pinned)); err == nil && strings.HasPrefix(name, "/memfd:") {
+		if name, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", pinned)); err == nil {
+			if st.Nlink == 0 && strings.HasPrefix(name, "/memfd:") {
+				return true
+			}
+			if _, _, _, ok := s.sim.VFS.DirLayerOf(name); ok { // a file of a directory layer, which has lost its name or has another: the layer is the guest's to change
 				return true
 			}
 		}
@@ -120,6 +123,10 @@ var byPath = map[uintptr]uintptr{
 
 // changeDescriptor serves a syscall that would change the file open as fd: it fails EROFS on a file of the tree, and is otherwise made to act on the pinned file.
 func (s *supervisor) changeDescriptor(ctx *simulation.SyscallCtx, regs *ptraceRegs, fd uintptr) {
+	if e, ok := ctx.Process.GetFD(simulation.VirtualFD(int32(fd))); ok && e.PathOnly && ctx.Nr != unix.SYS_UTIMENSAT && ctx.Nr != unix.SYS_FCHOWNAT && ctx.Nr != sysFchmodat2 { // utimensat and the *at calls take a path, or an empty one for this descriptor
+		s.intercept(ctx.Thread, regs, negErrno(syscall.EBADF))
+		return
+	}
 	if s.mutateLayerByDescriptor(ctx, regs, fd) { // a file of an in-memory layer is changed in the tree, not in the descriptor the guest holds
 		return
 	}

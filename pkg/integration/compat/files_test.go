@@ -1,0 +1,352 @@
+//go:build linux && !posix_trap
+
+package compat
+
+import (
+	"context"
+	_ "embed"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
+	"golang.org/x/sys/unix"
+)
+
+// commonSource is what the programs that say what they saw have in common, which is put before each.
+//
+//go:embed testdata/common.h
+var commonSource string
+
+//go:embed testdata/files.c
+var filesSource string
+
+//go:embed testdata/fds.c
+var fdsSource string
+
+//go:embed testdata/layers.c
+var layersSource string
+
+//go:embed testdata/procs.c
+var procsSource string
+
+//go:embed testdata/tools.sh
+var toolsSource string
+
+//go:embed testdata/dev.sh
+var devSource string
+
+//go:embed testdata/walk.c
+var walkSource string
+
+// knownDifferences are the things a program sees differently on simulacra than on the real kernel, which are not yet put right: for each program, and each backend, the label of what it printed, and why.  A label that is here and no longer differs fails the test, so that the list says what is true.
+var knownDifferences = map[string]map[string]map[string]string{
+	"fds": {
+		"in-memory":       inBoth(),
+		"directory-layer": without(inBoth(), "fstat-dir-removed"), // a directory of a directory layer has a host directory to ask
+	},
+	// what the first process of a guest is: the init of a PID namespace, which has no parent to say
+	"procs": {
+		"in-memory":       initHasNoParent(),
+		"directory-layer": initHasNoParent(),
+	},
+	// what a layer over another is, which a copy of the tree on the host is not: these are the ways that an overlay differs from the filesystem it is over, and the ones of the supervisor not being the host's root
+	"layers": {
+		"in-memory": merge(overlayDifferences(), map[string]string{
+			"chmod-lower-no-access": unreadable,
+			"open-after-chmod":      unreadable,
+			"after ./mode0":         unreadable,
+		}),
+		"directory-layer": merge(overlayDifferences(), map[string]string{
+			"open-after-chmod": "the guest's record gives the file a mode that its user may read, and the host's file is still one that the host user may not: the kernel is asked to open the host's",
+		}),
+	},
+}
+
+func initHasNoParent() map[string]string {
+	return map[string]string{"ppid-positive": "the first process of a guest is the init of its PID namespace, whose parent is 0, as a container's is; on the host it is the test's"}
+}
+
+// unreadable is the reason that a file of the layer below that the host user may not read cannot be copied, which a change of its mode is the first to need.
+const unreadable = "a file that the host user may not read cannot be copied into the tree to be changed (the kernel copies up with the rights of the kernel; the supervisor has the host user's)"
+
+// overlayDifferences are those of an overlay that has no redirects and no index, which is what overlayfs is by default: a directory of the layer below is not moved (EXDEV), and a name of a file that has others in the layer below is another file once it is written to.
+func overlayDifferences() map[string]string {
+	const hardlinks = "a file of the layer below that has more than one name is copied for the name that is written to, as overlayfs does without an index: the other names are the file as it was"
+	const rename = "a directory of the layer below is not moved (EXDEV), as overlayfs does without redirects: the programs that rename a directory fall back to a copy"
+	return map[string]string{
+		"hl2-after-write-to-hl1":         hardlinks,
+		"hl1-after-write":                hardlinks,
+		"hl2-after-write":                hardlinks,
+		"after ./hl1":                    hardlinks,
+		"after ./hl2":                    hardlinks,
+		"rename-lower-dir":               rename,
+		"rename-lower-dir-with-contents": rename,
+		"after ./d/sub2":                 rename,
+		"after ./g2":                     rename,
+		"after ./g2/h":                   rename,
+		"after ./d/sub":                  rename,
+		"after ./g":                      rename,
+		"after ./g/h":                    rename,
+	}
+}
+
+func merge(a, b map[string]string) map[string]string {
+	for k, v := range b {
+		a[k] = v
+	}
+	return a
+}
+
+// inBoth are the differences of both layers, which are those of what the supervisor keeps of a descriptor.
+func inBoth() map[string]string {
+	return map[string]string{
+		"fstat-dir-removed": "a directory of a tree that a descriptor holds is known by its name, which is gone: fstat is ENOENT, not a directory with no links",
+	}
+}
+
+func without(m map[string]string, labels ...string) map[string]string {
+	for _, l := range labels {
+		delete(m, l)
+	}
+	return m
+}
+
+// build compiles the C program source into dir and returns its path.
+func build(t *testing.T, dir, name, source string) string {
+	t.Helper()
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skip("no C compiler")
+	}
+	src, bin := filepath.Join(dir, name+".c"), filepath.Join(dir, name)
+	if err := os.WriteFile(src, []byte(source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(cc, "-o", bin, src).CombinedOutput(); err != nil {
+		t.Fatalf("cannot compile %s: %v\n%s", name, err, out)
+	}
+	supervisable.Require(t, bin)
+	return bin
+}
+
+// simulacraCommand builds the command from this tree, once for the test that asks.
+func simulacraCommand(t *testing.T, dir string) string {
+	t.Helper()
+	bin := filepath.Join(dir, "simulacra")
+	if out, err := exec.Command("go", "build", "-o", bin, "github.com/values-conflict/simulacra").CombinedOutput(); err != nil {
+		t.Fatalf("cannot build the simulacra command: %v\n%s", err, out)
+	}
+	return bin
+}
+
+// observations splits what a program printed into its lines, by label (what is before the first ": "), keeping the order of the labels.
+func observations(t *testing.T, name, out string) (labels []string, byLabel map[string]string) {
+	t.Helper()
+	byLabel = map[string]string{}
+	for line := range strings.Lines(out) {
+		line = strings.TrimSuffix(line, "\n")
+		label, _, ok := strings.Cut(line, ": ")
+		if !ok {
+			t.Errorf("%s printed a line that is no observation: %q", name, line)
+			continue
+		}
+		if _, dup := byLabel[label]; dup {
+			t.Errorf("%s printed %q twice", name, label)
+			continue
+		}
+		labels = append(labels, label)
+		byLabel[label] = line
+	}
+	return labels, byLabel
+}
+
+// compare runs program on the host's kernel and on each layer of simulacra, and has what it printed be the same.
+func compare(t *testing.T, name, program, command, base string, args ...string) {
+	t.Helper()
+	ctx := context.Background()
+	real, err := HostNative{Base: base}.Run(ctx, program, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if real.ExitCode != 0 {
+		t.Fatalf("the program failed on the host: exit %d\n%s", real.ExitCode, real.Stderr)
+	}
+	wantLabels, want := observations(t, "the host", real.Stdout)
+
+	for _, backend := range []Backend{Simulacra{Binary: command, Layer: InMemory, Base: base}, Simulacra{Binary: command, Layer: Directory, Base: base}} {
+		t.Run(backend.Name(), func(t *testing.T) {
+			got, err := backend.Run(ctx, program, args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.ExitCode != 0 {
+				t.Fatalf("the program failed: exit %d\n%s", got.ExitCode, got.Stderr)
+			}
+			gotLabels, have := observations(t, backend.Name(), got.Stdout)
+			known := knownDifferences[name][backend.Name()]
+			seen := map[string]bool{}
+			for _, label := range append(append([]string{}, wantLabels...), gotLabels...) {
+				if seen[label] {
+					continue
+				}
+				seen[label] = true
+				w, h := want[label], have[label]
+				switch reason, isKnown := known[label]; {
+				case w == h && isKnown:
+					t.Errorf("%s no longer differs (%s): take it off the list of known differences", label, reason)
+				case w != h && !isKnown:
+					t.Errorf("%s\n\thost: %s\n\there: %s", label, orNothing(w), orNothing(h))
+				}
+			}
+			var stale []string
+			for label := range known {
+				if !seen[label] {
+					stale = append(stale, label)
+				}
+			}
+			sort.Strings(stale)
+			if len(stale) > 0 {
+				t.Errorf("known differences that the program no longer prints: %v", stale)
+			}
+		})
+	}
+}
+
+// The files program makes, changes and removes files, and says what each call answered.  Each simulacra layer is to answer as the real kernel does.
+func TestFiles(t *testing.T) {
+	dir := t.TempDir()
+	program := build(t, dir, "files", commonSource+filesSource)
+	compare(t, "files", program, simulacraCommand(t, dir), "")
+}
+
+// The fds program says what a file that is held open is, when it has lost its names or has been moved or replaced, and what the calls that take a directory descriptor do.
+func TestDescriptors(t *testing.T) {
+	dir := t.TempDir()
+	program := build(t, dir, "fds", commonSource+fdsSource)
+	compare(t, "fds", program, simulacraCommand(t, dir), "")
+}
+
+// buildStatic compiles the C program source into dir as a program that has no libraries to find, so that a tree of its own can be its root, and returns its path.
+func buildStatic(t *testing.T, dir, name, source string) string {
+	t.Helper()
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skip("no C compiler")
+	}
+	src, bin := filepath.Join(dir, name+".c"), filepath.Join(dir, name)
+	if err := os.WriteFile(src, []byte(source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(cc, "-static", "-o", bin, src).CombinedOutput(); err != nil {
+		t.Skipf("cannot compile %s as a static program (no static C library?): %v\n%s", name, err, out)
+	}
+	supervisable.Require(t, bin)
+	return bin
+}
+
+// layersTree makes the tree that the layers program is run over, with the program in it, and returns it.
+func layersTree(t *testing.T, program string) string {
+	t.Helper()
+	root := t.TempDir()
+	write := func(name, data string, mode os.FileMode) {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("f1", "one\n", 0o644)
+	write("f2", "two\n", 0o640)
+	write("ro", "ro\n", 0o444)
+	write("mode0", "zero\n", 0o000)
+	write("mode1", "one\n", 0o000)
+	write("hl1", "hl\n", 0o644)
+	must(os.Link(filepath.Join(root, "hl1"), filepath.Join(root, "hl2")))
+	write("d/a", "a\n", 0o644)
+	write("d/b", "b\n", 0o644)
+	write("d/sub/c", "c\n", 0o644)
+	write("x/y/z", "z\n", 0o644)
+	write("g/h", "h\n", 0o644)
+	must(os.Mkdir(filepath.Join(root, "e"), 0o755))
+	must(os.Symlink("f1", filepath.Join(root, "ln1")))
+	must(os.Symlink("f1", filepath.Join(root, "ln2")))
+	must(os.Symlink("nowhere", filepath.Join(root, "dangle")))
+	must(unix.Mkfifo(filepath.Join(root, "fifo"), 0o644))
+	// the program, and the times of what is made, which the program prints only where it set them
+	data, err := os.ReadFile(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	must(os.WriteFile(filepath.Join(root, BaseProgram), data, 0o755))
+	return root
+}
+
+// The layers program changes files of a tree that it is the root of, and the changes go to a layer over it: each is to be what a copy of the tree on the host's kernel says, though the tree is not written.
+func TestLayers(t *testing.T) {
+	dir := t.TempDir()
+	program := buildStatic(t, dir, "layers", commonSource+layersSource)
+	base := layersTree(t, program)
+	compare(t, "layers", program, simulacraCommand(t, dir), base)
+}
+
+// The procs program makes processes and threads, signals them, and passes data between them by pipes and sockets, and says what they saw: how a child ended, what a signal said of who sent it, what a descriptor is after it is copied.
+func TestProcesses(t *testing.T) {
+	dir := t.TempDir()
+	program := build(t, dir, "procs", commonSource+procsSource)
+	compare(t, "procs", program, simulacraCommand(t, dir), "", strconv.Itoa(os.Getuid()))
+}
+
+// The tools script runs what people run to work with files (cp, mv, ln, rm, tar, find, install, touch, chmod, sed, the shell itself), and says what each did: the tools of the host, under simulacra, see what the kernel they were made for would show them.
+func TestTools(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "tools")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+toolsSource), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	compare(t, "tools", script, simulacraCommand(t, dir), "")
+}
+
+// The dev script runs what a developer runs: git (a repository made, changed, branched, merged, packed and cloned), a C compiler by hand and under make, and perl and gzip on what they made.
+func TestDeveloperTools(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "dev")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+devSource), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"git", "cc", "make", "perl", "gzip"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("no %s", tool)
+		}
+	}
+	compare(t, "dev", script, simulacraCommand(t, dir), "")
+}
+
+// The walk program says what is in the trees of the host that a guest sees through a layer: the type, mode, link count, owner, size and time of each, and where its links lead.
+func TestHostTrees(t *testing.T) {
+	dir := t.TempDir()
+	program := build(t, dir, "walk", walkSource)
+	compare(t, "walk", program, simulacraCommand(t, dir), "", "/etc", "/usr/include", "/usr/share/zoneinfo")
+}
+
+func orNothing(line string) string {
+	if line == "" {
+		return "(nothing)"
+	}
+	return line
+}

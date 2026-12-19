@@ -49,6 +49,8 @@ type FDEntry struct {
 	DirCursorKey uint64
 	// Hold is the supervisor's hold on the file of an in-memory tree that the descriptor is of, when it is one: the descriptor the guest holds is of the tree's anonymous file, which it writes through, and the tree is asked for the size it has grown to.
 	Hold *MemHold
+	// PathOnly is that the descriptor was opened with O_PATH, which names a file and is no handle to read, write or change it: the calls that change a file through a descriptor are EBADF for it.
+	PathOnly bool
 }
 
 // NewPassthroughFDEntry constructs the fd-table entry for a passthrough open (VirtualFD == guest kernel fd): the VFS-resolved path for fstat re-resolution and, when the directory needs a merged or synthetic listing, its cursor key.
@@ -344,6 +346,7 @@ type TracedThread struct {
 	PendingOpenHold      *MemHold // the hold on the file being opened, if it is one of an in-memory tree: the descriptor's once the open is done, and let go of if it fails
 	PendingOpenVFSPath   string
 	PendingOpenDirCursor uint64
+	PendingOpenPathOnly  bool // the open is one with O_PATH
 
 	// PendingDup: a dup(2) in flight -- the kernel picks the destination fd; on a successful exit stop the source entry is copied to RAX (refcounting its cursor).  dup2/dup3 set the destination at entry and need no pending state.
 	PendingDupSrc   VirtualFD
@@ -418,6 +421,7 @@ func (t *TracedThread) ClearPendingOpenState() {
 	t.PendingOpenRecord = false
 	t.PendingOpenVFSPath = ""
 	t.PendingOpenDirCursor = 0
+	t.PendingOpenPathOnly = false
 	t.PendingOpenHold.Release()
 	t.PendingOpenHold = nil
 }

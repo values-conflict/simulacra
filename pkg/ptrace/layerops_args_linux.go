@@ -112,6 +112,10 @@ func (s *supervisor) layerOpOf(ctx *simulation.SyscallCtx, regs *ptraceRegs, nr 
 		op := layerOp{kind: opRename, path: vpath, path2: to}
 		if nr == unix.SYS_RENAMEAT2 {
 			op.flags = uint32(a[4])
+			// the flags are looked at before any name is
+			if op.flags&^(unix.RENAME_NOREPLACE|unix.RENAME_EXCHANGE|unix.RENAME_WHITEOUT) != 0 || op.flags&unix.RENAME_EXCHANGE != 0 && op.flags&(unix.RENAME_NOREPLACE|unix.RENAME_WHITEOUT) != 0 {
+				return fail(syscall.EINVAL)
+			}
 		}
 		return op, argsRead
 	case sysChmod:
@@ -207,6 +211,10 @@ func (s *supervisor) heldForLink(ctx *simulation.SyscallCtx, regs *ptraceRegs, n
 		return layerOp{}, argsUnserved
 	}
 	e, found := ctx.Process.GetFD(fd)
+	if found && e.Hold == nil && e.PathOnly && e.VFSPath != "" {
+		// a descriptor that only names a file (O_PATH): the file is the one that its name leads to, which the kernel links if it has one still
+		return layerOp{kind: opLink, path: e.VFSPath, path2: newpath}, argsRead
+	}
 	if !found || e.Hold == nil {
 		return layerOp{}, argsUnserved
 	}
@@ -271,14 +279,49 @@ func (s *supervisor) timesOp(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath
 				frac *= 1000
 			}
 			if frac < 0 || frac >= 1e9 {
-				s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
-				return layerOp{}, argsFailed
+				op.invalid = true // the kernel looks for the file first
+				continue
 			}
 			t := time.Unix(sec, frac)
 			op.times[i] = &t
 		}
 	}
 	return op, argsRead
+}
+
+// changeNameless serves the change that a syscall makes by descriptor to a file of a directory layer that has no name (a file that was made to be used and removed, as a temporary file is), by the rules that a named one has, to the host's file; it reports whether it did.
+func (s *supervisor) changeNameless(ctx *simulation.SyscallCtx, regs *ptraceRegs, fd uintptr) bool {
+	opts := resolveOpts(ctx.Process, true)
+	file, r := s.namelessFileOf(ctx, fd, opts.Creds)
+	if file == nil {
+		return false
+	}
+	defer file.close()
+	nr := ctx.Nr
+	switch nr {
+	case unix.SYS_FCHMOD:
+		nr = sysChmod
+	case unix.SYS_FCHOWN:
+		nr = sysChown
+	case unix.SYS_UTIMENSAT, sysFutimesat:
+		if ctx.Args[1] != 0 { // a name, which is not a file that is held
+			return false
+		}
+	default:
+		return false
+	}
+	op, state := s.layerOpOf(ctx, regs, nr, "")
+	switch state {
+	case argsFailed:
+		return true
+	case argsUnserved:
+		return false
+	}
+	errno, handled := changeAttributes(opts.Creds, r, file, func(bool) syscall.Errno { return 0 }, op)
+	if handled {
+		s.intercept(ctx.Thread, regs, negErrno(errno))
+	}
+	return handled
 }
 
 // mutateLayerByDescriptor serves the change that a syscall makes to the file open as fd, if that is a file of an in-memory layer: the by-descriptor syscalls take the arguments of the by-path ones with the descriptor in the place of the path.  A file the supervisor holds for the descriptor is changed as it is, whatever it is called now, or if it is called nothing; any other, a directory, by the name it was opened by, if it still has it.  ftruncate is the kernel's, since the guest holds the file.
@@ -289,6 +332,14 @@ func (s *supervisor) mutateLayerByDescriptor(ctx *simulation.SyscallCtx, regs *p
 	}
 	if e.Hold == nil {
 		// a file of a layer that guests change, the tree of an in-memory one or a directory of the host (by its name: a host file's data is the kernel's, which the guest holds)
+		vpath, state := s.heldNameOf(ctx, fd, e)
+		if state == heldNone {
+			if ctx.Nr == unix.SYS_FTRUNCATE {
+				return false // the kernel does it, to the descriptor it holds
+			}
+			return s.changeNameless(ctx, regs, fd)
+		}
+		e.VFSPath = vpath
 		if _, err := ctx.Sim.VFS.FindEntry(e.VFSPath, resolveOpts(ctx.Process, true)); err != nil {
 			return false
 		}
