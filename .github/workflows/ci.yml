@@ -210,7 +210,7 @@ jobs:
           # Phase 4 (writes): a guest that is root makes a file in a directory of the host, which is the runner's as far as the host says, and root's as far as the guest sees
           rm -rf /tmp/smoke-upper
           [ "$(/tmp/simulacra run --overlay /tmp/smoke-upper sh -c 'touch /smoke-x; ls -l /smoke-x' 2>/dev/null | awk '{print $3, $4}')" = 'root root' ]
-          [ "$(stat -c %U /tmp/smoke-upper/smoke-x)" = "$(id -un)" ]
+          [ "$(stat -c %u /tmp/smoke-upper/smoke-x)" = "$(id -u)" ]
           # ... which names that are links of one file, one owner for all of them
           [ "$(/tmp/simulacra run --overlay /tmp/smoke-upper sh -c 'echo x > /smoke-a; ln /smoke-a /smoke-b; chown 7:8 /smoke-b; stat -c "%h %u" /smoke-a' 2>/dev/null)" = '2 7' ]
           # ... and a program that runs is not written, as on Linux

@@ -77,7 +77,7 @@ e make make
 e make-runs ./hello
 e make-again make
 e touch-and-make sh -c 'touch -d  add.o && make'
-e make-j make -j2 clean all
+e make-j sh -c 'make clean && make -j2 all'
 e make-clean make clean
 e objects-gone sh -c 'ls *.o 2>&1 | sed "s/.*: //"'
 e cc-object-modes sh -c 'cc -c -o m.o add.c && stat -c %a m.o'

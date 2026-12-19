@@ -38,6 +38,23 @@ func mustResidual(t *testing.T, dir string) *inode.Residual {
 	return r
 }
 
+// ownerSeen is who owns name, a file of the layer directory upper, as a guest sees it: what the Residual records of the file (rec, which may be nil), or else the host's own file.  A supervisor that has CAP_CHOWN (a root one) gives the host's file the owner, and records none; one that has not records it.
+func ownerSeen(t *testing.T, upper string, rec *inode.ResidualRecord, name string) (uid, gid uint32) {
+	t.Helper()
+	var st unix.Stat_t
+	if err := unix.Lstat(filepath.Join(upper, name), &st); err != nil {
+		t.Fatalf("the host's %s: %v", name, err)
+	}
+	uid, gid = st.Uid, st.Gid
+	if rec != nil && rec.UID != nil {
+		uid = *rec.UID
+	}
+	if rec != nil && rec.GID != nil {
+		gid = *rec.GID
+	}
+	return uid, gid
+}
+
 func TestMain(m *testing.M) {
 	// Bootstrap must be the first call: if _SIMULACRA_FUNC is set this process is a re-exec'd guest worker and Bootstrap will dispatch and os.Exit.
 	supervisor.Bootstrap()
@@ -543,8 +560,9 @@ func TestVFSTier2(t *testing.T) {
 		t.Errorf("the directory the guest made is %v, %v in the upper layer", fi, err)
 	}
 	for _, name := range []string{"/newdir", "/newfile"} {
-		if rec := mustResidual(t, upper).Get(name); rec == nil || rec.UID == nil || *rec.UID != 0 || rec.GID == nil || *rec.GID != 0 {
-			t.Errorf("Residual of %s = %+v, want the owner virtual root (the host's file is the supervisor's)", name, rec)
+		rec := mustResidual(t, upper).Get(name)
+		if uid, gid := ownerSeen(t, upper, rec, name); uid != 0 || gid != 0 {
+			t.Errorf("owner of %s = %d:%d (Residual %+v), want virtual root (the host's file is the supervisor's)", name, uid, gid, rec)
 		}
 	}
 }

@@ -6,9 +6,11 @@ export LC_ALL=C
 e() {
 	label=$1
 	shift
-	out=$("$@" 2>&1)
+	# what a command prints and what it says of itself are kept apart: dpkg runs the hooks that its host has (needrestart's, on a runner), whose messages and dpkg's own are written to one pipe by different processes, and where each piece falls in it is the order they were scheduled in
+	"$@" > .out 2> .err
 	rc=$?
-	printf '%s: rc=%s %s\n' "$label" "$rc" "$(printf %s "$out" | tr '\n' '|' | sed "s|$root|ROOT|g")"
+	printf '%s: rc=%s out=%s err=%s\n' "$label" "$rc" "$(tr '\n' '|' < .out | sed "s|$root|ROOT|g")" "$(tr '\n' '|' < .err | sed "s|$root|ROOT|g")"
+	rm -f .out .err
 }
 
 mkdir -p pkg/DEBIAN pkg/usr/bin pkg/usr/share/doc/demo pkg/etc/demo
@@ -33,7 +35,7 @@ e dpkg-deb dpkg-deb --root-owner-group -Zgzip -b pkg demo.deb
 e dpkg-deb-contents sh -c 'dpkg-deb -c demo.deb | sed "s/^\([-dl][rwxs-]*\) [^ ]* *\([0-9]*\) [0-9-]* [0-9:]* /\1 \2 /" | sort | tr -s " "'
 e dpkg-deb-field dpkg-deb -f demo.deb Package Version
 e root-setup sh -c 'mkdir -p inst/var/lib/dpkg inst/etc inst/usr && : > inst/var/lib/dpkg/status && : > inst/var/lib/dpkg/available'
-e dpkg-install sh -c 'dpkg --force-not-root --force-bad-path --force-script-chrootless --root=inst --log=inst/dpkg.log -i demo.deb 2>&1 | grep -v "^(Reading database" | sed "s|$PWD|ROOT|g"'
+e dpkg-install sh -c 'dpkg --force-not-root --force-bad-path --force-script-chrootless --root=inst --log=inst/dpkg.log -i demo.deb | grep -v "^(Reading database" | sed "s|$PWD|ROOT|g"'
 e installed-files sh -c 'cd inst && find usr etc -type f -o -type l | sort | tr "\n" " "'
 e installed-modes sh -c 'cd inst && stat -c "%n %a" usr/bin/demo etc/demo etc/demo/demo.conf | tr "\n" ","'
 e installed-link sh -c 'readlink inst/usr/bin/demo-link'

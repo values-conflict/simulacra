@@ -174,7 +174,8 @@ func TestDirStoreMakingReplacesWhatWasRecorded(t *testing.T) {
 	if r := f.resolve(t, "/file1"); r.Layer != 0 || r.Mode != unix.S_IFREG|0o600 || r.Info.Size() != 0 {
 		t.Errorf("/file1 = layer %d mode %o size %d, want the new file of the upper layer", r.Layer, r.Mode, r.Info.Size())
 	}
-	if rec := f.Res.Get("/file1"); rec == nil || rec.Whiteout {
+	// the new file is virtual root's, which is a record unless the supervisor is root too: then the host's file is already what it should be
+	if rec := f.Res.Get("/file1"); rec == nil && os.Geteuid() != 0 || rec != nil && rec.Whiteout {
 		t.Errorf("record of /file1 = %+v, want the new file's, with no whiteout", rec)
 	}
 

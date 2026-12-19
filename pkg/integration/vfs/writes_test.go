@@ -322,8 +322,11 @@ func TestWritesToADirectoryLayer(t *testing.T) {
 			t.Errorf("Residual still has %s, of a directory that was moved away", name)
 		}
 	}
-	if rec := recs["/caf\xe9\xe9"]; rec == nil || rec.UID == nil || *rec.UID != 5 || string(rec.Xattrs["user.\xff"]) != "v" {
-		t.Errorf("Residual of /caf\xe9\xe9 = %+v, want the owner, and the attribute whose name is not UTF-8", rec)
+	if rec := recs["/caf\xe9\xe9"]; rec == nil || string(rec.Xattrs["user.\xff"]) != "v" {
+		t.Errorf("Residual of /caf\xe9\xe9 = %+v, want the attribute whose name is not UTF-8", rec)
+	}
+	if uid, _ := ownerSeen(t, upper, recs["/caf\xe9\xe9"], "/caf\xe9\xe9"); uid != 5 {
+		t.Errorf("owner of /caf\xe9\xe9 = %d, want 5", uid)
 	}
 	if recs["/caf\xe9"] != nil {
 		t.Error("Residual still has the name that was moved away, which is not UTF-8")
@@ -331,8 +334,11 @@ func TestWritesToADirectoryLayer(t *testing.T) {
 	if rec := recs["/tree/x/y/z"]; rec == nil || rec.UID == nil || *rec.UID != 11 || rec.GID == nil || *rec.GID != 12 || rec.Mode == nil || *rec.Mode != 0o600 {
 		t.Errorf("Residual of /tree/x/y/z = %+v, want the owner and mode the guest gave it", rec)
 	}
-	if rec := recs["/moved/in/g"]; rec == nil || rec.UID == nil || *rec.UID != 1234 || rec.Mode == nil || *rec.Mode != 0o4755 {
+	if rec := recs["/moved/in/g"]; rec == nil || rec.Mode == nil || *rec.Mode != 0o4755 {
 		t.Errorf("Residual of /moved/in/g = %+v, want what was recorded of /up/in/f", rec)
+	}
+	if uid, _ := ownerSeen(t, upper, recs["/moved/in/g"], "/moved/in/g"); uid != 1234 {
+		t.Errorf("owner of /moved/in/g = %d, want what /up/in/f had, 1234", uid)
 	}
 }
 
