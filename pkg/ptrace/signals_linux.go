@@ -92,7 +92,7 @@ func (s *supervisor) translateSender(hostPID int, proc *simulation.Process, sig 
 		return // group-stop: no siginfo to rewrite
 	}
 	raw := unsafe.Slice((*byte)(unsafe.Pointer(&info)), siginfoHeader)
-	if !s.rewriteSender(proc, sig, info.Code, raw[siginfoPIDOffset(abiNative):]) {
+	if !s.rewriteSender(proc, sig, info.Code, raw[siginfoPIDOffset(ptraceSiginfoABI):]) {
 		return
 	}
 	if err := s.ptraceSetSiginfo(hostPID, &info); err != nil {

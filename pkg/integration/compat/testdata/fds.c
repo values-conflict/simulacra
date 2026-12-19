@@ -39,8 +39,10 @@ int main(int argc, char **argv) {
 	fst("fstat-linked", fd);
 	T("unlink-one-name", unlink("f"));
 	fst("fstat-one-name-left", fd);
+	sat("fstatat-empty-one-name-left", fd, "", AT_EMPTY_PATH);
 	T("unlink-the-last-name", unlink("f2"));
 	fst("fstat-no-names", fd);
+	sat("fstatat-empty-no-names", fd, "", AT_EMPTY_PATH);
 	N("write-without-names", pwrite(fd, "!", 1, 11));
 	memset(buf, 0, sizeof buf);
 	N("read-without-names", pread(fd, buf, 12, 0));

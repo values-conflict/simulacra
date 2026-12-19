@@ -41,7 +41,7 @@ func TestNarrowNumbers(t *testing.T) {
 		t.Errorf("number 20 is call %d (%v), want getpid", call, ok)
 	}
 	// a call the table has no number for must never run as another's
-	r.setSyscall(unix.SYS_MOUNT)
+	r.setSyscall(unix.SYS_REBOOT)
 	if nr := r.nr(); nr != ^uint64(0) {
 		t.Errorf("a call with no 32-bit number is set as %#x, want -1 (which no table has)", nr)
 	}
@@ -54,9 +54,9 @@ func TestNarrowNumbers(t *testing.T) {
 		return // a 32-bit build has no other ABI, and serves every call by its rows
 	}
 	n := ptraceRegs{}
-	n.setSyscall(unix.SYS_MOUNT)
-	if call, ok := n.call(); !ok || call != unix.SYS_MOUNT {
-		t.Errorf("native mount is call %d (%v)", call, ok)
+	n.setSyscall(unix.SYS_REBOOT)
+	if call, ok := n.call(); !ok || call != unix.SYS_REBOOT {
+		t.Errorf("native reboot is call %d (%v)", call, ok)
 	}
 }
 

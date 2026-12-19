@@ -32,8 +32,12 @@ func (s *supervisor) handleMemWrite(ctx *simulation.SyscallCtx, regs *ptraceRegs
 
 	if ctx.Nr == unix.SYS_FALLOCATE {
 		// mode 0 makes the file at least offset+length long
-		if !isNarrow(ctx) && ctx.Args[1]&^unix.FALLOC_FL_KEEP_SIZE == 0 && ctx.Args[1]&unix.FALLOC_FL_KEEP_SIZE == 0 {
-			if end := int64(ctx.Args[2]) + int64(ctx.Args[3]); end-size > room {
+		if ctx.Args[1]&^unix.FALLOC_FL_KEEP_SIZE == 0 && ctx.Args[1]&unix.FALLOC_FL_KEEP_SIZE == 0 {
+			length := 3 // the argument the length is, which a 32-bit ABI splits in two after the offset's two
+			if isNarrow(ctx) {
+				length = 4
+			}
+			if end := wideArg(ctx, 2) + wideArg(ctx, length); end-size > room {
 				s.intercept(ctx.Thread, regs, negErrno(syscall.ENOSPC))
 			}
 		}
@@ -47,9 +51,14 @@ func (s *supervisor) handleMemWrite(ctx *simulation.SyscallCtx, regs *ptraceRegs
 	case unix.SYS_WRITE, unix.SYS_WRITEV:
 		pos, known = guestOffset(ctx.Process.HostTGID(), fd, size)
 	case unix.SYS_PWRITE64:
-		pos, known = int64(ctx.Args[3]), !isNarrow(ctx)
+		// a 32-bit ABI passes the offset in two registers, which the EABI starts at an even one
+		first := 3
+		if isNarrow(ctx) && narrowPadsWideArgs {
+			first = 4
+		}
+		pos, known = wideArg(ctx, first), true
 	case unix.SYS_PWRITEV, unix.SYS_PWRITEV2:
-		pos, known = int64(ctx.Args[3]), !isNarrow(ctx)
+		pos, known = wideArg(ctx, 3), true // two longs, which no ABI pads
 	}
 	switch ctx.Nr {
 	case unix.SYS_WRITE, unix.SYS_PWRITE64:
@@ -73,6 +82,14 @@ func (s *supervisor) handleMemWrite(ctx *simulation.SyscallCtx, regs *ptraceRegs
 			s.intercept(ctx.Thread, regs, negErrno(syscall.ENOSPC))
 		}
 	}
+}
+
+// wideArg is the 64-bit argument that starts at argument i of the call: that one, or for a 32-bit ABI the pair of registers from i, low half first.
+func wideArg(ctx *simulation.SyscallCtx, i int) int64 {
+	if !isNarrow(ctx) {
+		return int64(ctx.Args[i])
+	}
+	return int64(uint64(uint32(ctx.Args[i+1]))<<32 | uint64(uint32(ctx.Args[i])))
 }
 
 // guestOffset is the offset of the file open as fd in the process tgid, where its next write goes: the end for a file open for appending.

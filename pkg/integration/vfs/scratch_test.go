@@ -138,7 +138,7 @@ func compileC(t *testing.T, dir, binary, source string, flags ...string) {
 	if err := os.WriteFile(src, []byte(source), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(cc, append(flags, "-pthread", "-o", binary, src)...).CombinedOutput(); err != nil {
+	if out, err := exec.Command(cc, append(flags, "-D_FILE_OFFSET_BITS=64", "-pthread", "-o", binary, src)...).CombinedOutput(); err != nil {
 		t.Fatalf("cannot compile the C guest: %v\n%s", err, out)
 	}
 	supervisable.Require(t, binary)

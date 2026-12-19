@@ -5,6 +5,7 @@ package compat
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
 	"golang.org/x/sys/unix"
@@ -141,7 +143,7 @@ func build(t *testing.T, dir, name, source string) string {
 	if err := os.WriteFile(src, []byte(source), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(cc, "-o", bin, src).CombinedOutput(); err != nil {
+	if out, err := exec.Command(cc, "-D_FILE_OFFSET_BITS=64", "-o", bin, src).CombinedOutput(); err != nil {
 		t.Fatalf("cannot compile %s: %v\n%s", name, err, out)
 	}
 	supervisable.Require(t, bin)
@@ -182,8 +184,13 @@ func observations(t *testing.T, name, out string) (labels []string, byLabel map[
 // compare runs program on the host's kernel and on each layer of simulacra, and has what it printed be the same.
 func compare(t *testing.T, name, program, command, base string, args ...string) {
 	t.Helper()
-	ctx := context.Background()
+	// each run has its own time, which the longest of the programs takes a fraction of on the slowest machine that runs them all
+	within := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), 5*time.Minute)
+	}
+	ctx, cancel := within()
 	real, err := HostNative{Base: base}.Run(ctx, program, args...)
+	cancel()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,6 +201,8 @@ func compare(t *testing.T, name, program, command, base string, args ...string) 
 
 	for _, backend := range []Backend{Simulacra{Binary: command, Layer: InMemory, Base: base}, Simulacra{Binary: command, Layer: Directory, Base: base}} {
 		t.Run(backend.Name(), func(t *testing.T) {
+			ctx, cancel := within()
+			defer cancel()
 			got, err := backend.Run(ctx, program, args...)
 			if err != nil {
 				t.Fatal(err)
@@ -256,7 +265,7 @@ func buildStatic(t *testing.T, dir, name, source string) string {
 	if err := os.WriteFile(src, []byte(source), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(cc, "-static", "-o", bin, src).CombinedOutput(); err != nil {
+	if out, err := exec.Command(cc, "-static", "-D_FILE_OFFSET_BITS=64", "-o", bin, src).CombinedOutput(); err != nil {
 		t.Skipf("cannot compile %s as a static program (no static C library?): %v\n%s", name, err, out)
 	}
 	supervisable.Require(t, bin)
@@ -403,4 +412,18 @@ func orNothing(line string) string {
 		return "(nothing)"
 	}
 	return line
+}
+
+// A program that hangs is stopped when its time is up, whatever it left running with the pipe open, and the error says what it had printed, which is where to look.
+func TestRunStopsAHang(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := run(ctx, exec.CommandContext(ctx, "sh", "-c", "echo started; sleep 60 & sleep 60"))
+	if err == nil || !strings.Contains(err.Error(), `"started"`) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a hang gave %v, want a deadline error that names the last line printed", err)
+	}
+	if took := time.Since(start); took > 20*time.Second {
+		t.Errorf("stopping it took %v, with a background task holding the pipe open", took)
+	}
 }

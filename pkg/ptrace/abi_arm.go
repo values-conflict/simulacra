@@ -33,3 +33,6 @@ func abiOf(arch uint32, nr uintptr) (abi, bool) {
 
 // narrowPadsWideArgs is whether a 32-bit task's 64-bit syscall argument starts at an even register, leaving the one before it unused (the ARM EABI does, i386 does not).
 const narrowPadsWideArgs = true
+
+// ptraceSiginfoABI is the ABI whose siginfo_t layout PTRACE_GETSIGINFO and PTRACE_SETSIGINFO use in this build: a 32-bit tracer sees a task's siginfo in the 32-bit layout.
+const ptraceSiginfoABI = abiNarrow

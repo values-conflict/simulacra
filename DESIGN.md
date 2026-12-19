@@ -2893,7 +2893,7 @@ Cross-layer `rename()` is one of the hardest overlay operations.
 
 - Lower/upper layer files: expose the real host `ino` from `fstat()`.  Numbers from different layers (different host devices) can collide -- accepted limitation matching real overlayfs.  Internal hardlink detection uses `(dev, ino)` pairs so the supervisor is not confused.
 - After COW (lower → upper copy): the upper copy gets a new real inode number.  The inode number changes on first write.  This matches real overlayfs behavior.
-- Synthetic VFS entries (`/proc`, `/sys`, `/dev`): assigned sequentially from a reserved range (`SyntheticInoBase = 0xF000_0000_0000_0000`), via an `atomic.Uint64` counter per Simulation.  Overflow is not a concern (hundreds of synthetic entries per simulation).
+- Synthetic VFS entries (`/proc`, `/sys`, `/dev`): assigned sequentially from a reserved range (`SyntheticInoBase = 0xF000_0000`, the last 268 million numbers that fit 32 bits: a 32-bit program built without large-file support gets EOVERFLOW from `stat` and `readdir` for a number that does not, as those of older 32-bit distributions are), via an `atomic.Uint64` counter per Simulation.  Overflow is not a concern (hundreds of synthetic entries per simulation).
 - Hardlinked files: all names in a group return the same virtual inode number (the inode of the canonical copy in upper or lower layer).
 
 ### Symlink resolution

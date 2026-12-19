@@ -134,7 +134,7 @@ int main(void) {
 	sigqueue(getpid(), SIGTRAP, value);
 	if (count != 3) { fprintf(stderr, "after sigqueue: %d handled\n", count); return 12; }
 	if (sender != getpid()) { fprintf(stderr, "sender %d, want %d\n", sender, getpid()); return 13; }
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__i386__)
 	__asm__ volatile("int3");
 #elif defined(__aarch64__)
 	__asm__ volatile("brk #0");

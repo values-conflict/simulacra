@@ -20,6 +20,27 @@ const (
 	flockPID     = 24 // struct flock
 )
 
+// the lock queries, by the numbers the kernel has for them: x/sys's F_GETLK is not one of them on a 32-bit build, where it is the 64-bit-offset query that those builds' C libraries make (12), so the names here are the kernel's
+const (
+	fGetlk    = 5  // struct flock
+	fGetlk64  = 12 // a 32-bit ABI's only: struct flock64 (x86-64 and arm64 have no such number)
+	fOFDGetlk = 36 // struct flock, or on a 32-bit ABI struct flock64
+)
+
+// flockPIDOffset is where l_pid is in the structure that the lock query cmd of an ABI takes.  A 32-bit ABI's F_GETLK has struct flock of 32-bit offsets, whose l_pid is at 12; the others have 64-bit ones, which i386 packs (l_pid at 20) and the ARM EABI aligns to 8 (24).
+func flockPIDOffset(narrow bool, cmd uint32) uintptr {
+	switch {
+	case !narrow:
+		return flockPID
+	case cmd == fGetlk:
+		return 12
+	case narrowPadsWideArgs:
+		return 24
+	default:
+		return 20
+	}
+}
+
 // types of struct f_owner_ex
 const (
 	ownerTID     = 0
@@ -77,8 +98,12 @@ func (s *supervisor) handleFcntlPIDs(ctx *simulation.SyscallCtx, regs *ptraceReg
 		}
 	case unix.F_GETOWN_EX:
 		ctx.Thread.PendingPID = &simulation.PendingPID{Addr: arg + ownerExPID}
-	case unix.F_GETLK, unix.F_OFD_GETLK:
-		ctx.Thread.PendingPID = &simulation.PendingPID{Addr: arg + flockPID}
+	case fGetlk, fGetlk64, fOFDGetlk:
+		narrow := isNarrow(ctx)
+		if !narrow && uint32(ctx.Args[1]) == fGetlk64 {
+			return false // no such command for a 64-bit task: the kernel refuses it
+		}
+		ctx.Thread.PendingPID = &simulation.PendingPID{Addr: arg + flockPIDOffset(narrow, uint32(ctx.Args[1]))}
 	default:
 		return false
 	}

@@ -23,11 +23,55 @@ const cHelpers = `
 #include <sys/syscall.h>
 #include <unistd.h>
 
+/* A result that is an error is one of the last 4095 values of the register, as the kernel has it: a pointer that a call returns (mmap) is a negative long where a 32-bit address is above 2 GB. */
+#define ERRNO_RANGE(got) ((unsigned long)(got) > (unsigned long)-4096L)
+/* The credential calls that the guests mean are the 32-bit ones of the ABIs that also have 16-bit ones (i386, ARM), which the C library's wrappers call: the 16-bit ones cannot hold an ID above 65535. */
+#if defined(__i386__) || defined(__arm__)
+#undef SYS_setuid
+#undef SYS_setgid
+#undef SYS_setreuid
+#undef SYS_setregid
+#undef SYS_setresuid
+#undef SYS_setresgid
+#undef SYS_setfsuid
+#undef SYS_setfsgid
+#undef SYS_setgroups
+#undef SYS_getgroups
+#undef SYS_getuid
+#undef SYS_getgid
+#undef SYS_geteuid
+#undef SYS_getegid
+#undef SYS_getresuid
+#undef SYS_getresgid
+#undef SYS_chown
+#undef SYS_lchown
+#undef SYS_fchown
+#define SYS_setuid SYS_setuid32
+#define SYS_setgid SYS_setgid32
+#define SYS_setreuid SYS_setreuid32
+#define SYS_setregid SYS_setregid32
+#define SYS_setresuid SYS_setresuid32
+#define SYS_setresgid SYS_setresgid32
+#define SYS_setfsuid SYS_setfsuid32
+#define SYS_setfsgid SYS_setfsgid32
+#define SYS_setgroups SYS_setgroups32
+#define SYS_getgroups SYS_getgroups32
+#define SYS_getuid SYS_getuid32
+#define SYS_getgid SYS_getgid32
+#define SYS_geteuid SYS_geteuid32
+#define SYS_getegid SYS_getegid32
+#define SYS_getresuid SYS_getresuid32
+#define SYS_getresgid SYS_getresgid32
+#define SYS_chown SYS_chown32
+#define SYS_lchown SYS_lchown32
+#define SYS_fchown SYS_fchown32
+#endif
+
 #define WANT(call, err) do { errno = 0; long got = (long)(call); \
-	if ((err) ? (got != -1 || errno != (err)) : got < 0) { fprintf(stderr, "line %d: %s = %ld (%s), want %s\n", __LINE__, #call, got, strerror(errno), (err) ? strerror(err) : "success"); return 1; } } while (0)
+	if ((err) ? (got != -1 || errno != (err)) : ERRNO_RANGE(got)) { fprintf(stderr, "line %d: %s = %ld (%s), want %s\n", __LINE__, #call, got, strerror(errno), (err) ? strerror(err) : "success"); return 1; } } while (0)
 /* A change to a file that is not of the tree is made by the guest's own kernel opening /proc/SUPERVISOR/fd/N, which a non-dumpable supervisor forbids, so it fails EACCES until descriptors are injected (Phase 8; PHASES.md, Phase 2 gaps).  What it must never fail with is EROFS, the answer for a file of the tree. */
 #define PINNED(call) do { errno = 0; long got = (long)(call); \
-	if (got < 0 && errno != EACCES) { fprintf(stderr, "line %d: %s = %ld (%s), want success or EACCES\n", __LINE__, #call, got, strerror(errno)); return 1; } } while (0)
+	if (ERRNO_RANGE(got) && errno != EACCES) { fprintf(stderr, "line %d: %s = %ld (%s), want success or EACCES\n", __LINE__, #call, got, strerror(errno)); return 1; } } while (0)
 `
 
 // changesGuest tries every way a descriptor reaches a task to change the file VICTIM, which it may only read, and checks that what is not a file of the tree stays changeable.  Its standard input is a file it was given to read, and its standard output one it was given to write.

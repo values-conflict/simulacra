@@ -25,7 +25,7 @@ e par-create-same-name sh -c 'for i in 1 2 3 4 5 6 7 8; do (set -C; { echo $i > 
 e par-rename-same-target sh -c 'for i in 1 2 3 4 5 6 7 8; do echo $i > t$i; done; for i in 1 2 3 4 5 6 7 8; do mv t$i target 2>/dev/null & done; wait; wc -l < target; ls t* 2>/dev/null | wc -l'
 e par-unlink-and-create sh -c 'for i in 1 2 3 4; do (j=0; while [ $j -lt 30 ]; do echo x > churn; rm -f churn; j=$((j+1)); done) & done; wait; ls churn 2>/dev/null | wc -l'
 e par-flock sh -c 'echo 0 > counter; for i in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 25 ]; do flock counter.lock sh -c "n=\$(cat counter); echo \$((n+1)) > counter"; j=$((j+1)); done) & done; wait; cat counter'
-e par-fifo sh -c 'mkfifo ff; (for i in 1 2 3 4 5 6 7 8; do (seq 1 50 | sed "s/^/p$i-/" > ff) & done; wait) & cat ff | wc -l; wait'
+e par-fifo sh -c 'mkfifo ff; exec 9<>ff; (for i in 1 2 3 4 5 6 7 8; do (seq 1 50 | sed "s/^/p$i-/" > ff) & done; wait) & head -n 400 ff | wc -l; wait'
 e par-pipelines sh -c 'for i in 1 2 3 4 5 6 7 8; do (seq 1 500 | sort -rn | head -1 > out$i) & done; wait; cat out* | sort | uniq -c | tr -s " " | tr "\n" ","'
 e par-read-tree sh -c 'find /usr/include -type f | head -300 | sort | xargs -P8 -n 20 sha256sum | sort | sha256sum | cut -c1-16'
 e par-cp-tree sh -c 'mkdir src && seq 1 100 | xargs -P8 -I{} sh -c "mkdir -p src/d{} && echo {} > src/d{}/f" && cp -a src dst && diff -r src dst && find dst -type f | wc -l'

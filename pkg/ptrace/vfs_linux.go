@@ -221,7 +221,13 @@ func (s *supervisor) serveStatAt(ctx *simulation.SyscallCtx, regs *ptraceRegs, d
 		if !found || e.VFSPath == "" {
 			return // inherited and anonymous descriptors: the kernel's answer is the right one
 		}
-		vpath, follow = e.VFSPath, false // resolved already: a link here was opened as itself
+		// the file the descriptor holds, which is not what the name it was opened by leads to once that has been moved, replaced or removed (fstat asks the same)
+		var state heldName
+		vpath, state = s.heldNameOf(ctx, dirfd, e)
+		if state == heldNone {
+			return // the kernel's own answer is the file's
+		}
+		follow = false // resolved already: a link here was opened as itself
 	}
 	if r, ok := s.resolve(ctx, regs, vpath, follow); ok {
 		s.serveResolvedStat(ctx.Thread, regs, r, buf, statx)

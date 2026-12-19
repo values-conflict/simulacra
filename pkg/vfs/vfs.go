@@ -26,8 +26,8 @@ const (
 	FSTypeMqueue   FSType = "mqueue"
 )
 
-// SyntheticInoBase is the base of the reserved inode-number range for synthetic (supervisor-generated) entries.  Real layer files use their real host ino; synthetic entries allocate sequentially from here.
-const SyntheticInoBase uint64 = 0xF000_0000_0000_0000
+// SyntheticInoBase is the base of the reserved inode-number range for synthetic (supervisor-generated) entries.  Real layer files use their real host ino; synthetic entries allocate sequentially from here.  The range is below 2^32, so that a 32-bit program built without large-file support, whose `stat` and `readdir` say EOVERFLOW of an inode number that its `ino_t` cannot hold, can list and stat what is synthetic (every entry of /dev, say), as it can on a kernel whose devtmpfs numbers are small.
+const SyntheticInoBase uint64 = 0xF000_0000
 
 // Layer is one directory layer of a mount's read stack, in priority order (index 0 = topmost).  Writable marks the topmost writable overlay (the layer guest writes land in, phase 4); at most one layer per mount is writable, and it is always index 0 when present.
 type Layer struct {

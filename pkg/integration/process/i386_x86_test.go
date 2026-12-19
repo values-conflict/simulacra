@@ -61,14 +61,14 @@ func TestI386ProgramRuns(t *testing.T) {
 	}
 }
 
-// A call the supervisor has no row for is refused, where the kernel would have run it: acct(NULL) would have failed EPERM, so ENOSYS shows it did not get there.  The same for a number that names nothing.
+// A call the supervisor has no row for is refused, where the kernel would have run it: reboot(0, 0) would have failed EINVAL (the magic numbers are wrong), so ENOSYS shows it did not get there.  The same for a number that names nothing.
 func TestI386CallsWithoutARowAreRefused(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 		nr   uint32
 	}{
-		{"acct", 51},
-		{"mount", 21},
+		{"reboot", 88},
+		{"kexec_load", 283},
 		{"no such call", 1000},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

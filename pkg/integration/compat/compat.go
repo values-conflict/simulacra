@@ -15,7 +15,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
+	"time"
 )
 
 // Result is what a program did: what it printed and how it ended.
@@ -50,12 +52,12 @@ func (h HostNative) Run(ctx context.Context, program string, args ...string) (Re
 	}
 	defer os.RemoveAll(dir) //nolint:errcheck // a scratch directory
 	if h.Base == "" {
-		return run(exec.CommandContext(ctx, program, append([]string{filepath.Join(dir, "work")}, args...)...))
+		return run(ctx, exec.CommandContext(ctx, program, append([]string{filepath.Join(dir, "work")}, args...)...))
 	}
 	if err := copyTree(h.Base, dir); err != nil {
 		return Result{}, fmt.Errorf("cannot copy the tree: %w", err)
 	}
-	return run(exec.CommandContext(ctx, filepath.Join(dir, BaseProgram), append([]string{dir}, args...)...))
+	return run(ctx, exec.CommandContext(ctx, filepath.Join(dir, BaseProgram), append([]string{dir}, args...)...))
 }
 
 // Simulacra runs the program under the simulacra command, as the user who is running the test (so that what it sees of owners is what the host kernel would show), in the layer that Layer names.
@@ -102,10 +104,10 @@ func (s Simulacra) Run(ctx context.Context, program string, args ...string) (Res
 		return Result{}, fmt.Errorf("no such layer %d", s.Layer)
 	}
 	if s.Base != "" {
-		return run(exec.CommandContext(ctx, s.Binary, append(append(flags, "/"+BaseProgram, "/"), args...)...))
+		return run(ctx, exec.CommandContext(ctx, s.Binary, append(append(flags, "/"+BaseProgram, "/"), args...)...))
 	}
 	// the host's /tmp is under the layer, and the program makes its directory in it
-	return run(exec.CommandContext(ctx, s.Binary, append(append(flags, program, "/tmp/compat-work"), args...)...))
+	return run(ctx, exec.CommandContext(ctx, s.Binary, append(append(flags, program, "/tmp/compat-work"), args...)...))
 }
 
 // copyTree copies the tree at src into the directory dst, with the modes and times of what is in it, the names of one file that are links of it, symbolic links, and FIFOs, and the data of a file that may not be read (the copy is made readable for as long as it takes).
@@ -169,14 +171,26 @@ func copyTree(src, dst string) error {
 	})
 }
 
-// run runs cmd and gathers what it printed.  A program that ends with a status is a result, not an error.
-func run(cmd *exec.Cmd) (Result, error) {
+// lastLine is the last line of s that is not empty.
+func lastLine(s string) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	return lines[len(lines)-1]
+}
+
+// run runs cmd, which ctx stops, and gathers what it printed.  A program that ends with a status is a result, not an error.
+func run(ctx context.Context, cmd *exec.Cmd) (Result, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	// a program that is cancelled takes its group with it, and what a background task of it holds open does not keep this waiting: a hang is a failure that says where it was, not the ten minutes that `go test` gives it
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 10 * time.Second
 	err := cmd.Run()
 	res := Result{Stdout: stdout.String(), Stderr: stderr.String()}
 	var exit *exec.ExitError
 	switch {
+	case ctx.Err() != nil:
+		return res, fmt.Errorf("%w: the last it printed was %q, so what it was doing is the command after that", ctx.Err(), lastLine(res.Stdout))
 	case errors.As(err, &exit):
 		res.ExitCode = exit.ExitCode()
 		return res, nil
