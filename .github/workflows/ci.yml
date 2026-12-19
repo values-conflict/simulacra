@@ -115,6 +115,8 @@ jobs:
         # switches the whole environment and not a single step is duplicated.
         shell: ${{ startsWith(matrix.go, 'docker-') && format('{0}/scripts/ci-shell-docker-run.sh {1} {2}', github.workspace, matrix.go, '{0}') || 'bash -Eeuo pipefail -x {0}' }}
     steps:
+      - uses: tianon/actions/moby@b8d0159f353dea012542a9ddf45ff4c57f80c09e # HEAD
+        if: startsWith(matrix.go, 'docker-')
       - uses: tianon/actions/checkout/composite@581498642ee39d41dc3a801d22b3f7f42a95acc7 # HEAD
       - uses: tianon/actions/setup-go@581498642ee39d41dc3a801d22b3f7f42a95acc7 # HEAD
         # the docker-* legs' toolchain is the golang image in scripts/ci-shell-docker-run.sh
