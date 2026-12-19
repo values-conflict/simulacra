@@ -1,6 +1,6 @@
 //go:build linux
 
-// Opening the regular files of an in-memory layer.  Their data is an anonymous file the supervisor holds, and the guest's own kernel is to do the reads, writes and mappings on it, so the guest is given a descriptor of it, and that descriptor is the result of its open.  The supervisor makes the file description the open is to make (opening its own /proc link of the file, with the access mode and the other flags that mean something to a file the guest asked for, so that its offset and its flags are its own, as any open's are), and gets it into the guest over a socket: the guest makes one and connects it to a listening socket of the supervisor's (whose name nothing but the supervisor knows, and which accepts only the process it is expecting), the supervisor sends the description, and the guest receives it with a recvmsg.  Those calls, and the buffers they need, are injected before the guest's own syscall, which is then answered with the number of the descriptor and not run.  (A socket pair whose one end the supervisor took a copy of, by pidfd_getfd, would not need the listener, but container runtimes commonly refuse that call.)
+// Opening the regular files of an in-memory layer.  Their data is an anonymous file the supervisor holds, and the guest's own kernel is to do the reads, writes and mappings on it, so the guest is given a descriptor of it, and that descriptor is the result of its open.  The supervisor makes the file description the open is to make (opening its own /proc link of the file, with the access mode and the other flags that mean something to a file the guest asked for, so that its offset and its flags are its own, as any open's are), and gets it into the guest over a socket: the guest makes one and connects it to a listening socket of the supervisor's (whose name nothing but the supervisor knows, one for each description, which accepts only the process it is expecting), the supervisor sends the description, and the guest receives it with a recvmsg.  Those calls, and the buffers they need, are injected before the guest's own syscall, which is then answered with the number of the descriptor and not run.  (A socket pair whose one end the supervisor took a copy of, by pidfd_getfd, would not need the listener, but container runtimes commonly refuse that call.)
 //
 // The supervisor's /proc entry cannot be the way for the guest to open the file itself: the supervisor is not dumpable, on purpose, so that a guest cannot reach into it through /proc, and that closes the descriptors it holds to the guest as well.
 //
@@ -204,9 +204,16 @@ func (s *supervisor) handOverCalls(in *injection, memfd uintptr, flags int32, tg
 			release()
 		}
 	}
+	dl, err := newDescriptorListener() // for this hand-over alone
+	closeListener := sync.OnceFunc(func() {
+		if dl != nil {
+			dl.l.Close() //nolint:errcheck // nobody is to connect to it any more
+		}
+	})
 	die := func(errno syscall.Errno) {
 		if !failed {
 			failed = true
+			closeListener()
 			done()
 			in.fail(s, errno)
 			in.thread.ClearPendingOpenState()
@@ -221,7 +228,6 @@ func (s *supervisor) handOverCalls(in *injection, memfd uintptr, flags int32, tg
 			binary.LittleEndian.PutUint32(buf[off:], uint32(v))
 		}
 	}
-	name, err := s.descriptorSocketName()
 	if err != nil {
 		slog.Error("cannot listen for the descriptors of in-memory files", "err", err)
 		return []injectedCall{{
@@ -232,8 +238,8 @@ func (s *supervisor) handOverCalls(in *injection, memfd uintptr, flags int32, tg
 			finish:  func(int64) { die(syscall.EIO) },
 		}}
 	}
-	addrLen := 2 + 1 + len(name) // the family, and an abstract name: a NUL, then the name
-	return []injectedCall{{      // a page to work in
+	addrLen := 2 + 1 + len(dl.name) // the family, and an abstract name: a NUL, then the name
+	return []injectedCall{{         // a page to work in
 		prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) {
 			// ISOLATION: native mmap in the guest process.
 			// Checked against: the isolation invariant -- it maps anonymous memory of the guest's own, which is unmapped again before the guest's syscall is answered.
@@ -251,7 +257,7 @@ func (s *supervisor) handOverCalls(in *injection, memfd uintptr, flags int32, tg
 			}
 			buf := make([]byte, memControlOffset+memControlSize)
 			binary.LittleEndian.PutUint16(buf[memAddrOffset:], unix.AF_UNIX)
-			copy(buf[memAddrOffset+3:], name) // the byte after the family is the NUL that makes the name abstract
+			copy(buf[memAddrOffset+3:], dl.name) // the byte after the family is the NUL that makes the name abstract
 			// the message the descriptor is received in: one byte of data, and room for the control message that carries it
 			word(buf, memIovecOffset, page+memDataOffset)
 			word(buf, memIovecOffset+w, 1)
@@ -302,8 +308,9 @@ func (s *supervisor) handOverCalls(in *injection, memfd uintptr, flags int32, tg
 				die(syscall.Errno(-result))
 				return
 			}
-			err := s.sendDescription(tgid, memfd, flags)
-			done() // sent, or not: the supervisor needs the file no more
+			err := sendDescription(dl.l, tgid, memfd, flags)
+			closeListener() // there is one connection to a listener
+			done()          // sent, or not: the supervisor needs the file no more
 			if err != nil {
 				slog.Error("cannot give a guest a descriptor of an in-memory file", "pid", tgid, "err", err)
 				die(syscall.EIO)
@@ -352,43 +359,28 @@ func (s *supervisor) handOverCalls(in *injection, memfd uintptr, flags int32, tg
 	}}
 }
 
-// descriptorSocket is the supervisor's listening socket for the descriptors it gives guests, made when the first is wanted: an abstract one with a name made at random, which no path of any guest's view leads to.
-type descriptorSocket struct {
-	once sync.Once
+// descriptorListener is the supervisor's listening socket for one description it gives a guest: an abstract one with a name made at random, which no path of any guest's view leads to.  Each hand-over has one of its own: with one for all of them, the tasks that open files at the same time take each other's connections (a thread of the same process could not be told from another, either), and a guest was given nothing, or the description of another's file.
+type descriptorListener struct {
 	l    *net.UnixListener
-	name string
-	err  error
+	name string // without the NUL
 }
 
-// descriptorSocketName is the abstract name of the supervisor's listening socket, without the NUL.
-func (s *supervisor) descriptorSocketName() (string, error) {
-	s.descriptors.once.Do(func() {
-		var random [16]byte
-		if _, err := rand.Read(random[:]); err != nil { // coverage exception: the system's randomness does not fail
-			s.descriptors.err = err
-			return
-		}
-		name := "simulacra-" + hex.EncodeToString(random[:])
-		l, err := net.ListenUnix("unix", &net.UnixAddr{Name: "@" + name, Net: "unix"})
-		if err != nil {
-			s.descriptors.err = err
-			return
-		}
-		l.SetUnlinkOnClose(false) // abstract: there is no file
-		s.descriptors.l, s.descriptors.name = l, name
-	})
-	return s.descriptors.name, s.descriptors.err
-}
-
-// closeDescriptorSocket closes the listening socket, if it was made.
-func (s *supervisor) closeDescriptorSocket() {
-	if s.descriptors.l != nil {
-		s.descriptors.l.Close() //nolint:errcheck
+func newDescriptorListener() (*descriptorListener, error) {
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil { // coverage exception: the system's randomness does not fail
+		return nil, err
 	}
+	name := "simulacra-" + hex.EncodeToString(random[:])
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: "@" + name, Net: "unix"})
+	if err != nil {
+		return nil, err
+	}
+	l.SetUnlinkOnClose(false) // abstract: there is no file
+	return &descriptorListener{l, name}, nil
 }
 
-// sendDescription sends a new file description of the anonymous file memfd, opened as flags say, to the connection the guest process tgid has made to the listening socket.  A connection from any other process is closed, and the wait for the right one is short, since it has been made already.
-func (s *supervisor) sendDescription(tgid int, memfd uintptr, flags int32) error {
+// sendDescription sends a new file description of the anonymous file memfd, opened as flags say, to the connection that the guest process tgid has made to the listening socket l, which is for this one alone.  The wait for the connection is short, since it has been made already.
+func sendDescription(l *net.UnixListener, tgid int, memfd uintptr, flags int32) error {
 	// ISOLATION: open of the supervisor's own descriptor through its own /proc, and the descriptors of a socket the supervisor listens on.
 	// Checked against: the supervisor file access rule -- the file is the anonymous memfd the supervisor itself holds for the file the guest asked to open, and the connection is the supervisor's own.
 	// Safe because: what is sent is a file the guest was entitled to open, with the access it asked for and was checked for, to the process that asked, and every descriptor made here is closed in this function.
@@ -396,22 +388,18 @@ func (s *supervisor) sendDescription(tgid int, memfd uintptr, flags int32) error
 	if err != nil {
 		return fmt.Errorf("open the file: %w", err)
 	}
-	defer unix.Close(desc) //nolint:errcheck
-	l := s.descriptors.l
+	defer unix.Close(desc)                         //nolint:errcheck
 	l.SetDeadline(time.Now().Add(2 * time.Second)) //nolint:errcheck
-	for range 16 {
-		conn, err := l.AcceptUnix()
-		if err != nil {
-			return fmt.Errorf("accept: %w", err)
-		}
-		if peer, ok := peerPID(conn); ok && peer == tgid {
-			_, _, err := conn.WriteMsgUnix([]byte{0}, unix.UnixRights(desc), nil)
-			conn.Close() //nolint:errcheck // the guest has the description or has not, whatever closing does
-			return err
-		}
-		conn.Close() //nolint:errcheck // not who is expected
+	conn, err := l.AcceptUnix()
+	if err != nil {
+		return fmt.Errorf("accept: %w", err)
 	}
-	return errors.New("no connection from the expected process")
+	defer conn.Close() //nolint:errcheck // the guest has the description or has not, whatever closing does
+	if peer, ok := peerPID(conn); !ok || peer != tgid {
+		return errors.New("the connection is not from the process that is to have the description")
+	}
+	_, _, err = conn.WriteMsgUnix([]byte{0}, unix.UnixRights(desc), nil)
+	return err
 }
 
 // peerPID is the process at the other end of the connection.

@@ -172,7 +172,7 @@ Every place where the supervisor uses a resource of the host that guests share, 
   - Checked: the path is built from the ID of a supervised process, not from guest input.
   - Safe because: nothing is modified, and what is read, a number, decides only the mode a file is made with.
 
-- `pkg/ptrace/memopen_linux.go`, `supervisor.sendDescription`: open of the supervisor's own descriptor through its own /proc, and the descriptors of a socket the supervisor listens on.
+- `pkg/ptrace/memopen_linux.go`, `sendDescription`: open of the supervisor's own descriptor through its own /proc, and the descriptors of a socket the supervisor listens on.
   - Checked: the file is the anonymous memfd the supervisor itself holds for the file the guest asked to open, and the connection is the supervisor's own.
   - Safe because: what is sent is a file the guest was entitled to open, with the access it asked for and was checked for, to the process that asked, and every descriptor made here is closed in this function.
 

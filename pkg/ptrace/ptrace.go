@@ -81,9 +81,7 @@ type supervisor struct {
 	needsSetup sync.Map // tasks whose new image awaits setup -- key: host TID (int)
 	injections sync.Map // setup in progress -- key: host TID (int); value: *injection
 
-	// descriptors is the listening socket for the descriptors given to guests
-	descriptors descriptorSocket
-	backings    backingStore // the real FIFOs and sockets behind those of an in-memory tree
+	backings backingStore // the real FIFOs and sockets behind those of an in-memory tree
 
 	queuedInjections sync.Map // calls a handler has asked to have run before the syscall it is serving -- key: host TID (int); value: func(*injection) []injectedCall
 	arenas           sync.Map // scratch memory of each task's image -- key: host TID (int); value: *scratchArena
@@ -132,7 +130,6 @@ func run(ctx context.Context, sim *simulation.Simulation, preRaiseRlimits [16]un
 		hostBinary:      hostBinary,
 	}
 
-	defer s.closeDescriptorSocket()
 	defer s.backings.close()
 
 	waits.join()

@@ -1464,3 +1464,51 @@ int main(void) {
 `
 
 func TestMemInotifyIsRefused(t *testing.T) { runCGuestIn(t, tmpfsConfig(), memInotifyGuest) }
+
+// Tasks that open files of a tmpfs at the same time are each given the file they asked for: a description is sent over a socket that its own hand-over listens on, so that the tasks do not take one another's connections (they once did, and an open was EIO, or a file that was written was empty).
+const memConcurrentGuest = `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(void) {
+	const int tasks = 8, rounds = 150;
+	for (int k = 0; k < tasks; k++) {
+		if (fork() == 0) {
+			for (int i = 0; i < rounds; i++) {
+				char name[64], data[300];
+				snprintf(name, sizeof name, "/mnt/f-%d-%d", k, i);
+				size_t n = 1 + (i * 7919 + k * 31) % sizeof data;
+				memset(data, 'a' + (i + k) % 26, n);
+				int fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0644);
+				if (fd < 0) { fprintf(stderr, "open %s: %s\n", name, strerror(errno)); _exit(10); }
+				if (write(fd, data, n) != (ssize_t)n) _exit(11);
+				close(fd);
+				fd = open(name, O_RDONLY);
+				if (fd < 0) { fprintf(stderr, "reopen %s: %s\n", name, strerror(errno)); _exit(12); }
+				struct stat s;
+				char back[300];
+				if (fstat(fd, &s) < 0 || (size_t)s.st_size != n || pread(fd, back, n, 0) != (ssize_t)n || memcmp(back, data, n)) {
+					fprintf(stderr, "%s is not what was written\n", name);
+					_exit(13);
+				}
+				close(fd);
+			}
+			_exit(0);
+		}
+	}
+	int bad = 0, status;
+	while (wait(&status) > 0)
+		if (!WIFEXITED(status) || WEXITSTATUS(status)) bad++;
+	return bad ? 1 : 0;
+}
+`
+
+func TestMemConcurrentOpens(t *testing.T) { runCGuestIn(t, tmpfsConfig(), memConcurrentGuest) }
