@@ -120,17 +120,6 @@ func (s *supervisor) handleInotifyAddWatch(ctx *simulation.SyscallCtx, regs *ptr
 	}
 }
 
-// substituteHostPath passes a syscall that only reads through to the kernel with the host path of what the guest named.
-func (s *supervisor) substituteHostPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, dirfd uintptr, pathArg int, follow, emptyPath bool) {
-	vpath, byFD, ok := s.virtualPath(ctx, regs, dirfd, ctx.Args[pathArg], emptyPath)
-	if !ok || byFD {
-		return
-	}
-	if r, ok := s.resolve(ctx, regs, vpath, follow); ok {
-		s.redirectPath(ctx, regs, pathArg, r.HostPath)
-	}
-}
-
 // ---- mutations (a host directory is read-only until phase 4) -----------------
 
 // mutation describes how a syscall that would change the filesystem names its target, so that it can fail the way it would on a read-only mount.

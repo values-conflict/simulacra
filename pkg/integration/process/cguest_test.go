@@ -91,7 +91,7 @@ func runCGuestIn(t *testing.T, cfg simulation.Config, program string) {
 	if err != nil {
 		t.Skip("no C compiler")
 	}
-	dir := t.TempDir()
+	dir := reachable(t, t.TempDir())
 	source, binary := filepath.Join(dir, "guest.c"), filepath.Join(dir, "guest")
 	if err := os.WriteFile(source, []byte(program), 0o600); err != nil {
 		t.Fatal(err)
@@ -109,4 +109,19 @@ func runCGuestIn(t *testing.T, cfg simulation.Config, program string) {
 	if result.ExitCode != 0 {
 		t.Fatalf("guest exited %d (its stderr above names the failure)", result.ExitCode)
 	}
+}
+
+// reachable makes the directory that t.TempDir returned, and the one this test made above it, traversable by every user, and returns dir.  A guest that runs as a virtual user other than the real one reaches host paths through the same permission checks as any other path, and that parent is private to the real user, so a guest that is "uid 1000" cannot walk down to a file that the runner (uid 1001) made, however the file's own mode reads.  (Only those two: what is above them is not this test's, and a test that moves TMPDIR makes os.TempDir a poor place to stop.)
+func reachable(t *testing.T, dir string) string {
+	t.Helper()
+	for _, d := range []string{dir, filepath.Dir(dir)} {
+		fi, err := os.Stat(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(d, fi.Mode().Perm()|0o055); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
 }
