@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"sync"
 	"syscall"
+	"time"
 )
 
 type collector struct {
@@ -20,6 +21,7 @@ type collector struct {
 
 	owners    map[int]*supervisor // by host TID
 	unclaimed map[int][]stop      // events that arrived before their task was claimed
+	firstSeen map[int]time.Time   // when the first of those came, for each
 
 	// wait4 is syscall.Wait4; a test replaces it
 	wait4 func(pid int, wstatus *syscall.WaitStatus, options int, rusage *syscall.Rusage) (int, error)
@@ -27,8 +29,11 @@ type collector struct {
 
 var waits = newCollector()
 
+// clockNow is the time that the collector dates its unclaimed tasks by; a test replaces it.
+var clockNow = time.Now
+
 func newCollector() *collector {
-	c := &collector{owners: make(map[int]*supervisor), unclaimed: make(map[int][]stop), wait4: syscall.Wait4}
+	c := &collector{owners: make(map[int]*supervisor), unclaimed: make(map[int][]stop), firstSeen: make(map[int]time.Time), wait4: syscall.Wait4}
 	c.changed = sync.NewCond(&c.mu)
 	return c
 }
@@ -57,6 +62,7 @@ func (c *collector) leave() {
 	c.active--
 	if c.active == 0 {
 		clear(c.unclaimed)
+		clear(c.firstSeen)
 	}
 	c.notifyLocked()
 }
@@ -70,7 +76,27 @@ func (c *collector) claim(hostTID int, s *supervisor) {
 		c.routeLocked(ev)
 	}
 	delete(c.unclaimed, hostTID)
+	delete(c.firstSeen, hostTID)
 	c.notifyLocked()
+}
+
+// strays are the tasks that have stopped, been waited for, and not been claimed for longer than d: a task that its parent's event was to tell of, and that the event never did (see [supervisor.adoptStrays]).
+func (c *collector) strays(d time.Duration) []int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var tids []int
+	for tid, evs := range c.unclaimed {
+		if clockNow().Sub(c.firstSeen[tid]) < d {
+			continue
+		}
+		for _, ev := range evs {
+			if ev.wstatus.Stopped() { // what is left of a child that is not the simulation's is its exit
+				tids = append(tids, tid)
+				break
+			}
+		}
+	}
+	return tids
 }
 
 // disown forgets a task that vanished without reporting an exit.
@@ -84,6 +110,9 @@ func (c *collector) routeLocked(ev stop) {
 	owner, ok := c.owners[ev.pid]
 	if !ok {
 		if c.active > 0 {
+			if _, waiting := c.unclaimed[ev.pid]; !waiting {
+				c.firstSeen[ev.pid] = clockNow()
+			}
 			c.unclaimed[ev.pid] = append(c.unclaimed[ev.pid], ev)
 		}
 		return

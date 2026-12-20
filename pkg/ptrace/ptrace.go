@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path"
 	"runtime"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -102,6 +103,14 @@ type supervisor struct {
 
 	// threads holds CLONE_THREAD tasks, which do not count as processes -- key: host TID (int); value: *simulation.Process
 	threads sync.Map
+
+	// orphans holds the tasks of a thread group that is being killed, which no handler was told of and which are let go on to their end (orphans_linux.go) -- key: host TID (int)
+	orphans sync.Map
+
+	tracerTID int // the thread that is the tracer of every guest task: T_ptrace's
+
+	// stallSeen is what the watchdog saw at its last check: the stamp of each goroutine that had an event waiting and had made no progress for a second -- key: host PID (int).  Only [supervisor.watchdogCheckStalled] reads and writes it (so it needs no lock), and a goroutine is a stall when it is seen with the same stamp twice.
+	stallSeen map[int]int64
 }
 
 // Run forks and traces the guest command binary under the supervisor's ptrace control, returning once the initial process has exited and everything else with it.  binary names a file in the guest's view, looked up on the guest's PATH if it has no slash.  The context controls the simulation's lifetime: cancelling ctx sends SIGKILL to all guest processes via PTRACE_O_EXITKILL and causes Run to return.
@@ -206,6 +215,7 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 		}
 	}()
 	runtime.LockOSThread()
+	s.tracerTID = unix.Gettid()
 
 	cmd := &exec.Cmd{Path: binary, Args: append([]string{binary}, args...)}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
@@ -472,6 +482,10 @@ func (s *supervisor) dispatchStop(ev stop) {
 	eventChAny, ok1 := s.dispatchCh.Load(ev.pid)
 	doneChAny, ok2 := s.doneCh.Load(ev.pid)
 	if !ok1 || !ok2 {
+		if _, orphan := s.orphans.Load(ev.pid); orphan {
+			s.reapOrphanStop(ev)
+			return
+		}
 		ch, _ := s.pendingStops.LoadOrStore(ev.pid, make(chan ptraceEvent, 256))
 		ch.(chan ptraceEvent) <- e
 		return
@@ -496,22 +510,23 @@ func (s *supervisor) watchdog(ctx context.Context) {
 				// signalled once; Run() will cancel ctx and this goroutine will be torn down along with everything else
 				return
 			}
+			s.adoptStrays()
 		}
 	}
 }
 
-// watchdogCheckStalled scans all live B_pid goroutines for a stall (a
-// non-empty dispatchCh whose owning thread hasn't processed an event in
-// over 1 second) and, if found, reports it via fatalCh.  Returns true if a
-// stall was found.  Split out from watchdog so the detection logic is
-// directly unit-testable without waiting on the real ticker.
+// watchdogCheckStalled scans all live B_pid goroutines for a stall and, if found, reports it via fatalCh.  Returns true if a stall was found.  Split out from watchdog so the detection logic is directly unit-testable without waiting on the real ticker.
+//
+// A stall is a goroutine that has an event waiting (a non-empty dispatchCh), has not gone round its loop for over a second, and is seen so at two checks in a row with the same stamp.  The second sighting is what tells it from a goroutine that was idle: the stamp is of when the goroutine began to wait, so an idle one (a main thread parked in a futex for the length of the guest's life) has an old stamp, and for the moment between an event being queued for it and its being scheduled to receive it, it looks the same as a stuck one, the more so when the host is loaded.  A goroutine that is only slow to be scheduled stamps again (and the stamp it has is a new one at the next check); a stuck one does not.
 func (s *supervisor) watchdogCheckStalled() bool {
 	now := time.Now().UnixMilli()
+	seen := make(map[int]int64)
 	stalled := false
 	s.dispatchCh.Range(func(key, val any) bool {
 		pid := key.(int)
 		ch := val.(chan ptraceEvent)
-		if len(ch) == 0 {
+		waiting := len(ch)
+		if waiting == 0 {
 			return true
 		}
 		proc, ok := s.sim.LoadProcess(pid)
@@ -519,21 +534,29 @@ func (s *supervisor) watchdogCheckStalled() bool {
 			return true
 		}
 		ts := proc.Thread().WatchdogTs.Load()
-		if ts == 0 {
+		if ts == 0 || now-ts <= 1000 {
 			return true
 		}
-		if now-ts > 1000 {
-			slog.Error("watchdog: B_pid stalled", "pid", pid)
-			err := fmt.Errorf("%w: pid %d", simulation.ErrWatchdogStalled, pid)
-			select {
-			case s.fatalCh <- err:
-			default:
-			}
-			stalled = true
-			return false
+		seen[pid] = ts
+		if s.stallSeen[pid] != ts {
+			return true // the first sighting: the next check says whether it has moved
 		}
-		return true
+		slog.Error("watchdog: B_pid stalled", "pid", pid, "waiting", waiting, "quiet", time.Duration(now-ts)*time.Millisecond)
+		// a stall that is not seen again is one that this cannot be told of, so what every goroutine was doing is put with it, the way a test that times out does
+		var stacks strings.Builder
+		if p := pprof.Lookup("goroutine"); p != nil {
+			p.WriteTo(&stacks, 2) //nolint:errcheck // a strings.Builder does not fail
+		}
+		slog.Error("watchdog: goroutines", "stacks", stacks.String())
+		err := fmt.Errorf("%w: pid %d, with %d events waiting, no progress for %s", simulation.ErrWatchdogStalled, pid, waiting, time.Duration(now-ts)*time.Millisecond)
+		select {
+		case s.fatalCh <- err:
+		default:
+		}
+		stalled = true
+		return false
 	})
+	s.stallSeen = seen
 	return stalled
 }
 

@@ -103,6 +103,3 @@
 
 - (Phase 11) `residual=PATH` (DESIGN.md §fakeroot and Permission Virtualization → The Residual, "Future (designed, not built)"): build it when a case needs it, which would be a package's install tree that must stay clean of a Residual, `fakeroot -s`/`-i`, or the host's own `/` with `--user 0:0`
   - an idea, undecided: a named world, `--world NAME`, that keeps a layer and its Residual together under `$XDG_STATE_HOME/simulacra/worlds/NAME`, explicit and by name where a default store would be hidden state
-
-- (Phase 3) the native 386 step of CI hung once (run 77, the `stable` amd64 leg, after `pkg/integration/compat` had finished, so in `pkg/integration/process`): it was still running after five minutes, where it takes under forty seconds on every other leg, and the same code passed in the run before; thirty-two runs of the 386 package at once on a development machine did not hang
-  - the step has a three-minute `-timeout` now, so that a recurrence fails with the stacks of every goroutine in its log: find the test from them (a hang that comes once in dozens of runs is a race, as `TestExecFromThread` was)

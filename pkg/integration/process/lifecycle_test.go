@@ -525,3 +525,31 @@ var fnZombieTarget = supervisor.RegisterFunc("proc/zombie_target", func() error 
 
 func TestPrioritySelectors(t *testing.T) { assertGuestSucceeds(t, fnPrioritySelectors) }
 func TestZombieTarget(t *testing.T)      { assertGuestSucceeds(t, fnZombieTarget) }
+
+// fnExitWhileCloning has the runtime make threads (a goroutine locked to its thread needs one of its own) as the process ends, so that the end of the group meets a clone that is half done.
+var fnExitWhileCloning = supervisor.RegisterFunc("proc/exit_while_cloning", func() error {
+	for range 24 {
+		go func() {
+			runtime.LockOSThread()
+			select {}
+		}()
+	}
+	return nil
+})
+
+// A group that is killed while one of its threads is in clone has a new thread that no handler was told of: the thread that made it is woken from its clone event by the kill, and its message, which names the new thread, is gone when it is asked for.  The new thread is going to die with the group, but only if someone resumes its stops (the first one, and its exit's), and the group is not over until it is: the run waited for ever.  It happens once in a few hundred ends of a group on two CPUs, so this ends many.
+func TestExitWhileCloning(t *testing.T) {
+	rt := newRT()
+	defer rt.Close()
+	for i := range 60 {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		result, err := rt.RunRegisteredFunc(ctx, fnExitWhileCloning)
+		cancel()
+		if err != nil {
+			t.Fatalf("run %d: %v", i, err)
+		}
+		if result.ExitCode != 0 {
+			t.Fatalf("run %d: guest exited %d (its stderr above names the failure)", i, result.ExitCode)
+		}
+	}
+}

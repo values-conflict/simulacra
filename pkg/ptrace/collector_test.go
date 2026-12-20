@@ -101,3 +101,49 @@ func TestCollectorStillReapsTheTasksOfASimulationThatLeft(t *testing.T) {
 		t.Errorf("wait4 called %d times, want once", n)
 	}
 }
+
+// A task that stopped and that nothing claims is a stray once it has been waiting for as long as asked; what is left of a child that is not the simulation's (its exit) never is, and a claim ends the wait.
+func TestCollectorStrays(t *testing.T) {
+	c := newCollector()
+	c.active = 1
+	start := time.Now()
+	clockNow = func() time.Time { return start }
+	t.Cleanup(func() { clockNow = time.Now })
+
+	stopped := stop{pid: 100, wstatus: syscall.WaitStatus(0x137f)} // stopped by SIGSTOP, as a new thread is at its start
+	exited := stop{pid: 200, wstatus: 0}
+	c.mu.Lock()
+	c.routeLocked(stopped)
+	c.routeLocked(exited)
+	c.mu.Unlock()
+
+	if got := c.strays(2 * time.Second); len(got) != 0 {
+		t.Fatalf("strays at once = %v, want none: the parent's event may be on its way", got)
+	}
+	clockNow = func() time.Time { return start.Add(3 * time.Second) }
+	if got := c.strays(2 * time.Second); len(got) != 1 || got[0] != 100 {
+		t.Fatalf("strays after 3s = %v, want [100]: the stopped task, and not the exit of a child that is not a task of the simulation", got)
+	}
+	// a later event of the same task does not make it younger
+	c.mu.Lock()
+	c.routeLocked(stop{pid: 100, wstatus: syscall.WaitStatus(0x6057f)})
+	c.mu.Unlock()
+	if got := c.strays(2 * time.Second); len(got) != 1 {
+		t.Fatalf("strays after a second event = %v, want the task still", got)
+	}
+
+	c.claim(100, &supervisor{stopsReady: make(chan struct{}, 1)})
+	if got := c.strays(2 * time.Second); len(got) != 0 {
+		t.Fatalf("strays after a claim = %v, want none", got)
+	}
+}
+
+// A task that the supervisor has taken to let go on is resumed at each stop, and forgotten at its exit.
+func TestReapOrphanStopForgetsTheTaskAtItsExit(t *testing.T) {
+	s := &supervisor{}
+	s.orphans.Store(300, struct{}{})
+	s.reapOrphanStop(stop{pid: 300, wstatus: 0}) // exited
+	if _, still := s.orphans.Load(300); still {
+		t.Error("an orphan that has exited is still kept")
+	}
+}

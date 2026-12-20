@@ -144,7 +144,7 @@ jobs:
       - name: go test (386)
         # the 32-bit build, run natively on an x86-64 machine (no emulator): what it can supervise of the runner's 64-bit userland it does, and the tests skip the programs it cannot (it refuses a 64-bit image, as it must).  The same tests run whole in a 32-bit container, once there is a leg for that.  No -race: the race detector is 64-bit only, and the docker legs test what the runner's own leg tests.
         if: ${{ matrix.arch == 'amd64' && !startsWith(matrix.go, 'docker-') }}
-        # three minutes is four times what it takes: a hang (run 77 had one, in this step, that has not been seen since) is cut short with the stacks of every goroutine, which the job's own timeout does not give
+        # three minutes is four times what it takes: a hang (run 77 had one, in this step: a race of the supervisor, which is fixed) is cut short with the stacks of every goroutine, which the job's own timeout does not give
         run: GOARCH=386 CGO_ENABLED=0 go test -count=1 -timeout 3m ./...
 
       # All smoke steps below are intentionally minimal: they test the simplest observable correctness properties so they run fast and have no external dependencies.

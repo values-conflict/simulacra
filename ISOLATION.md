@@ -2,7 +2,7 @@
 
 Every place where the supervisor uses a resource of the host that guests share, or that a guest's choice could reach, carries an `// ISOLATION:` comment next to it, which says what it uses, which invariant of [DESIGN.md](DESIGN.md)'s "The Isolation Invariant" it was checked against, and why it is safe.  This file is generated from those comments by `go generate` (`gen_isolation.go`): do not edit it, change the comment.  A comment that is missing a part, or cites an invariant that DESIGN.md does not have, makes the generation fail.
 
-54 places.
+57 places.
 
 ## the isolation invariant
 
@@ -33,6 +33,10 @@ Every place where the supervisor uses a resource of the host that guests share, 
 - `pkg/ptrace/memopen_linux.go`, `supervisor.handOverCalls`: native recvmsg in the guest process.
   - Checked: it receives, on the guest's own socket, the one description the supervisor sent.
   - Safe because: the data is waiting already, so it cannot block, and what arrives is a description of the file the guest asked to open.
+
+- `pkg/ptrace/orphans_linux.go`, `supervisor.adoptStrays`: native SIGKILL from the supervisor.
+  - Checked: only supervised processes are signalled.
+  - Safe because: the task is one that this supervisor traces, which the kernel says by its tracer, and that no handler of the simulation was told of.
 
 - `pkg/ptrace/pidfields_linux.go`, `supervisor.handleTimerCreate`: native syscall naming a thread by host ID.
   - Checked: a timer signals only a thread of the caller's own process.
@@ -179,6 +183,14 @@ Every place where the supervisor uses a resource of the host that guests share, 
 - `pkg/ptrace/memquota_linux.go`, `guestOffset`: read of the host's /proc for one descriptor of one supervised process.
   - Checked: the path is built from the ID of a supervised process and one of its descriptors.
   - Safe because: nothing is modified, and what is read, an offset and the open flags, decides only how much of a write the size limit lets through.
+
+- `pkg/ptrace/orphans_linux.go`, `supervisor.adoptOrphans`: read of the host's /proc for the tasks of one process.
+  - Checked: the path is built from a task ID that a ptrace event gave.
+  - Safe because: nothing is modified, and the names listed are only looked at as task IDs, each of them checked to be a task of ours.
+
+- `pkg/ptrace/orphans_linux.go`, `taskStatus`: read of the host's /proc for one task.
+  - Checked: the path is built from a task ID that a ptrace event gave.
+  - Safe because: nothing is modified, and what is read, which group the task is in and who traces it, decides only whether a task that no handler was told of is let go on to its end.
 
 - `pkg/ptrace/pids_linux.go`, `supervisor.isGuestZombie`: read of the host's /proc for one PID.
   - Checked: the path is built from the supervisor's own PID table, not from guest input.

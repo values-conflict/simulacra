@@ -63,6 +63,7 @@ func (s *supervisor) handleForkClone(ctx context.Context, parentHostPID int, pro
 	childHostPIDRaw, err := s.ptraceGetEventMsg(parentHostPID)
 	if err != nil {
 		slog.Error("PTRACE_GETEVENTMSG", "pid", parentHostPID, "err", err)
+		s.adoptOrphans(parentHostPID)     // the thread was woken by a kill of its group, and the new thread is the group's too
 		s.ptraceSyscall(parentHostPID, 0) //nolint:errcheck
 		return
 	}
@@ -70,6 +71,12 @@ func (s *supervisor) handleForkClone(ctx context.Context, parentHostPID int, pro
 	if childHostPID <= 0 {
 		// a task that no process is to be made for: it has no ID to be traced or waited for by, and the goroutine that would be made for it would never end, which would keep the simulation from ever being done
 		slog.Error("fork event with no child", "pid", parentHostPID, "child", childHostPID)
+		s.adoptOrphans(parentHostPID)     // the message is the exit status of a thread that was woken by a kill of its group, at its exit
+		s.ptraceSyscall(parentHostPID, 0) //nolint:errcheck
+		return
+	}
+	if _, doomed := s.orphans.Load(childHostPID); doomed {
+		// a thread of a group that is being killed, which another event's failure took: it is on its way out, and there is nothing to make of it
 		s.ptraceSyscall(parentHostPID, 0) //nolint:errcheck
 		return
 	}
