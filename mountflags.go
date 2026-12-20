@@ -226,7 +226,20 @@ func applyOption(ms *simulation.MountSpec, key, val string, hasValue bool) error
 		}
 		ms.Inodes = n
 	case "mpol", "huge":
-		return fmt.Errorf("%s= on type=tmpfs requires a real tmpfs mount (CAP_SYS_ADMIN); not available in the current environment", key)
+		// only the kernel's own tmpfs holds either, which the supervisor says where it builds the mount (a startup error where it cannot make one)
+		if err := needValue(); err != nil {
+			return err
+		}
+		if key == "huge" {
+			switch val {
+			case "never", "always", "within_size", "advise":
+			default:
+				return fmt.Errorf("invalid huge= value '%s'; valid values are never, always, within_size, and advise", val)
+			}
+			ms.Huge = val
+		} else {
+			ms.Mpol = val
+		}
 	default:
 		return fmt.Errorf("unknown option '%s' for type=tmpfs", key)
 	}

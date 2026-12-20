@@ -395,6 +395,7 @@ func main() {
 `
 
 func TestMemTree32BitGuest(t *testing.T) {
+	requireTree(t)
 	goarch, arch := "386", uint32(unix.AUDIT_ARCH_I386)
 	if runtime.GOARCH == "arm64" || runtime.GOARCH == "arm" {
 		goarch, arch = "arm", unix.AUDIT_ARCH_ARM
@@ -694,6 +695,7 @@ int main(void) {
 `
 
 func TestMemStatfs(t *testing.T) {
+	requireTree(t)
 	locked := simulation.TmpfsMount("/locked")
 	locked.NoSUID, locked.NoDev, locked.NoExec = true, true, true
 	cfg := simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/small").WithSize(8192), simulation.TmpfsMount("/big"), simulation.TmpfsMount("/few").WithInodes(3), locked}}
@@ -776,6 +778,7 @@ int main(void) {
 `
 
 func TestMemFileOutlivesItsName(t *testing.T) {
+	requireTree(t)
 	cfg := simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/mnt"), simulation.TmpfsMount("/small").WithSize(100)}}
 	runCGuestIn(t, cfg, memHeldGuest)
 }
@@ -856,6 +859,7 @@ int main(void) {
 `
 
 func TestMemTmpfile(t *testing.T) {
+	requireTree(t)
 	cfg := simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/mnt"), simulation.TmpfsMount("/small").WithSize(100)}}
 	runCGuestIn(t, cfg, memTmpfileGuest)
 }
@@ -885,6 +889,7 @@ int main(void) {
 `
 
 func TestMemTmpfileOverTheHost(t *testing.T) {
+	requireTree(t)
 	runCGuestIn(t, simulation.Config{InMemory: true}, memTmpfileOverlayGuest)
 	if _, err := os.Stat("/usr/simulacra-tmpfile-test"); err == nil {
 		t.Error("the host has the file")
@@ -1329,6 +1334,7 @@ int main(int argc, char **argv) {
 
 // The supervisor's directory is made unusable (its parent is not there), so that the guest's programs run only if they are run from memory: a copy on disk could not be made.
 func TestMemProgramsRun(t *testing.T) {
+	requireProgramsRunFromTmpfs(t)
 	store := t.TempDir()
 	t.Setenv("TMPDIR", store+"/nowhere")
 	runCGuestIn(t, tmpfsConfig(), memExecGuest)
@@ -1463,7 +1469,10 @@ int main(void) {
 }
 `
 
-func TestMemInotifyIsRefused(t *testing.T) { runCGuestIn(t, tmpfsConfig(), memInotifyGuest) }
+func TestMemInotifyIsRefused(t *testing.T) {
+	requireTree(t) // a tmpfs of the host's takes the watch, which tmpfsInotifyGuest says
+	runCGuestIn(t, tmpfsConfig(), memInotifyGuest)
+}
 
 // Tasks that open files of a tmpfs at the same time are each given the file they asked for: a description is sent over a socket that its own hand-over listens on, so that the tasks do not take one another's connections (they once did, and an open was EIO, or a file that was written was empty).
 const memConcurrentGuest = `

@@ -7,6 +7,12 @@ type Config struct {
 	// ForceCaps, if it is not nil, is what the supervisor is taken to have of the host's capabilities, in place of what the host says: for tests of what is done where the supervisor has one, and where it does not.
 	ForceCaps *RuntimeCaps
 
+	// TmpfsTier is what each type=tmpfs mount that the supervisor makes is kept in: the zero value, [TmpfsTierAuto], is the first of the kernel's own tmpfs, a directory on the host's, and the in-memory tree that the host allows and that can hold what the mount asks for ([TmpfsTierEnv] picks one for every mount that this leaves to auto).  A tier that is asked for and is not there is an error from [NewSimulation].  A tmpfs that a guest mounts is the tree.
+	TmpfsTier TmpfsTier
+
+	// TmpfsDirs are the directories that a tmpfs mount's backing is looked for in (the first that is a tmpfs, and that programs run from, is used for a directory; the first that takes one is used for a real mount), in place of $TMPDIR and /tmp, which they are when this is empty ([TmpfsDirsEnv] has them in the environment).
+	TmpfsDirs []string
+
 	// InMemory adds a position-independent writable tmpfs as the topmost dst=/ overlay layer.  At most one InMemory layer is permitted per simulation; [NewSimulation] returns an error if it is set more than once.
 	InMemory bool
 
@@ -111,6 +117,8 @@ type MountSpec struct {
 	Inodes   int64
 	Mode     *uint32
 	UID, GID *uint32
+	// Mpol and Huge are the memory policy and the huge page policy of a tmpfs (`mpol=`, `huge=`), which only the kernel's own tmpfs can hold: a mount that has either is an error where the supervisor cannot mount one.
+	Mpol, Huge string
 
 	// Extra holds plugin-specific options not consumed by the supervisor.  Bare flags from --mount (eg ",foo") map to {"foo": ""}; key=value options map to {"key": "value"}.  Ignored for type=bind and type=tmpfs.
 	Extra map[string]string

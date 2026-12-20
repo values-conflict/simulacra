@@ -90,6 +90,8 @@ jobs:
           - docker-max-lockdown
           # the same steps on a 32-bit userland (`--platform linux/386`, which the runner's kernel runs natively), where the 386 build is the one that is supervising 32-bit programs of its own
           - docker-386
+          # root with CAP_SYS_ADMIN (SECURITY.md "Maximal simulation lockdown", without the seccomp profile that waits for Phase 5): the supervisor can mount a tmpfs, which is tier 1 of the tmpfs a guest has
+          - docker-max-simulation
         # Phase 2.5: the same legs on a hosted arm64 runner.
         include:
           - { arch: arm64, go: go.mod }
@@ -135,6 +137,11 @@ jobs:
       - name: go test
         # the race detector does not exist for 32-bit builds; twelve minutes for a package, where Go gives ten: the compat test under the race detector took nine of them on the slowest runner so far, and the timeout is the most that a hang costs
         run: go test -coverpkg=./... -covermode=atomic ${{ matrix.go != 'docker-386' && '-race' || '' }} -timeout 12m -count=1 ./... -args -test.gocoverdir="$GOCOVERDIR"
+
+      - name: go test (tmpfs tier 1)
+        # where the supervisor can mount, the guests that run on the in-memory tree run again on the kernel's own tmpfs, which is asked for (and is not left to the host to allow: a leg that cannot mount fails here and does not pass on the tree)
+        if: matrix.go == 'docker-max-simulation'
+        run: SIMULACRA_TMPFS_TIER=mount go test -count=1 -timeout 12m ./pkg/integration/process/ ./pkg/integration/vfs/ .
 
       - name: go test -tags posix_trap
         # TODO: revisit whether all six matrix entries are necessary once tests grow;
@@ -244,6 +251,15 @@ jobs:
           rm -f /tmp/smoke-bare
           [ "$(/tmp/simulacra run --read-only sh -c 'touch /tmp/smoke-bare 2>&1 | grep -c "Read-only"' 2>/dev/null)" = 1 ]
           [ ! -e /tmp/smoke-bare ]
+
+          # Phase 4.5 (tmpfs tiers): a run leaves nothing of its own on the host, in whichever tier its tmpfs was kept (a directory of /tmp where that is a tmpfs, a mount where the supervisor can make one, the tree where neither), neither a directory nor a mount, and a tier that is none is refused at startup
+          before="$(ls -d /tmp/simulacra-* 2>/dev/null | wc -l)"
+          [ "$(/tmp/simulacra run --in-memory sh -c 'echo kept > /smoke-kept; cat /smoke-kept' 2>/dev/null)" = kept ]
+          [ "$(ls -d /tmp/simulacra-* 2>/dev/null | wc -l)" = "$before" ]
+          [ "$(grep -c ' /tmp/simulacra-' /proc/self/mounts || true)" = 0 ]
+          rc=0
+          SIMULACRA_TMPFS_TIER=fast /tmp/simulacra run true 2>/dev/null || rc=$?
+          [ "$rc" = 125 ]
 
           # Phase 2 (VFS): --root confines the guest, so a command that is only on the host is not found
           mkdir -p /tmp/empty-root

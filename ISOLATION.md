@@ -2,7 +2,7 @@
 
 Every place where the supervisor uses a resource of the host that guests share, or that a guest's choice could reach, carries an `// ISOLATION:` comment next to it, which says what it uses, which invariant of [DESIGN.md](DESIGN.md)'s "The Isolation Invariant" it was checked against, and why it is safe.  This file is generated from those comments by `go generate` (`gen_isolation.go`): do not edit it, change the comment.  A comment that is missing a part, or cites an invariant that DESIGN.md does not have, makes the generation fail.
 
-57 places.
+61 places.
 
 ## the isolation invariant
 
@@ -89,6 +89,18 @@ Every place where the supervisor uses a resource of the host that guests share, 
 - `pkg/ptrace/wait_linux.go`, `supervisor.handleWait`: native wait4/waitid on the guest's behalf.
   - Checked: no resource shared outside the supervised process tree is modified.
   - Safe because: the kernel only lets a process wait for its own children, all of them supervised, and single PIDs are translated in both directions.
+
+- `pkg/simulation/tmpfstier.go`, `tmpfsBacking.canMount`: mount of a tmpfs, to find out whether the host allows it (tier 1).
+  - Checked: the mount table of the supervisor's mount namespace is shared with the processes outside the supervised tree, and a mount is a change of it, so it is made only on a directory that the supervisor made for it alone (simulacra-ID, mode 0700, in a temporary directory), over nothing that was there, and is detached when the VirtualFS is closed, as the cgroup subtree the invariant allows is its own.
+  - Safe because: the probe's directory is new and empty, the tmpfs is of 1 KiB and is unmounted at once, and the only thing that can see it in between is a listing of the mount table.
+
+- `pkg/simulation/tmpfstier.go`, `tmpfsBacking.layer`: mount of a tmpfs that is the backing of a guest's tmpfs (tier 1).
+  - Checked: the mount table of the supervisor's mount namespace is shared with the processes outside the supervised tree, and a mount is a change of it, so it is made only on a directory that the supervisor made for it alone (simulacra-ID, mode 0700, in a temporary directory), over nothing that was there, and is detached when the VirtualFS is closed, as the cgroup subtree the invariant allows is its own.
+  - Safe because: the directory is the supervisor's own and empty, the mount is nosuid and nodev (a setuid file or a device node of the guest's is a record, never the host's), and the guest reaches it only by the paths of its own tree.
+
+- `pkg/simulation/tmpfstier.go`, `tmpfsBacking.layer`: unmount of the tmpfs that this supervisor mounted (tier 1).
+  - Checked: the mount table is shared, and only the mounts that the supervisor made are taken out of it.
+  - Safe because: dir is the path that the supervisor mounted a tmpfs on, a moment of its own history that nothing a guest does changes, and MNT_DETACH leaves a mount that a file still holds to go when the last is closed.
 
 - `pkg/supervisor/run_linux.go`, `protectSupervisor`: native prctl on the supervisor process itself.
   - Checked: it only removes the ability of other processes to read or write this one.
@@ -223,6 +235,10 @@ Every place where the supervisor uses a resource of the host that guests share, 
 - `pkg/ptrace/xattr_linux.go`, `hostXattrNames`: listing the attributes of a resolved file.
   - Checked: the path is what the VFS resolved.
   - Safe because: only attribute names are read.
+
+- `pkg/simulation/tmpfstier.go`, `removeTree`: removal of a directory tree of the host's.
+  - Checked: the path is one that the supervisor made (simulacra-ID, in a temporary directory), and what is below it a guest made.
+  - Safe because: RemoveAll does not follow a symbolic link, so a link that a guest made in it is removed and not what it names, and the directory is the supervisor's, taken away at the end of the run that made it.
 
 - `pkg/vfs/dirstore.go`, `dirStore.xattrState`: query of an extended attribute of the host file a layer holds.
   - Checked: the path is what the VFS resolved.

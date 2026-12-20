@@ -140,6 +140,9 @@ type VirtualFS struct {
 	nextMountID      uint64
 	nextSyntheticIno atomic.Uint64
 
+	// closers are what the supervisor made for the mounts it built, which the host keeps until it is told (a mount of a real tmpfs, a directory of the host's), and which Close undoes after the layers are closed, the last made first
+	closers []func() error
+
 	// stableSyntheticInos: synthetic ino numbers cached per (mount, name) so repeated stat/getdents calls agree -- key: mountID/name, value: uint64
 	stableSyntheticInos sync.Map
 }
@@ -282,16 +285,30 @@ func joinPaths(base, name string) string {
 	return base + "/" + name
 }
 
-// Close releases all layer backends.
+// OnClose has f run when the VirtualFS is closed, after its layers are, and before what was added earlier: for what the supervisor made on the host for a mount, and has to take away.
+func (v *VirtualFS) OnClose(f func() error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.closers = append(v.closers, f)
+}
+
+// Close releases all layer backends, and then undoes what was made for them ([VirtualFS.OnClose]), once.
 func (v *VirtualFS) Close() error {
-	v.mu.RLock()
-	defer v.mu.RUnlock()
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	var first error
 	for _, m := range v.mounts {
 		for _, l := range m.Layers {
 			if err := l.close(); err != nil && first == nil { // coverage exception: closing an os.Root never fails today
 				first = err
 			}
+		}
+	}
+	closers := v.closers
+	v.closers = nil
+	for i := len(closers) - 1; i >= 0; i-- {
+		if err := closers[i](); err != nil && first == nil {
+			first = err
 		}
 	}
 	return first

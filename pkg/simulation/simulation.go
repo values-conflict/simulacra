@@ -283,15 +283,11 @@ func NewSimulation(cfg Config) (*Simulation, error) {
 			return nil, &invalidOptionError{msg: err.Error()}
 		}
 	}
-	vfs, err := BuildVFS(cfg)
+	caps := runtimeCaps(cfg)
+	vfs, err := buildVFS(cfg, caps, osTierHost())
 	if err != nil {
 		return nil, err
 	}
-	caps := DetectRuntimeCaps()
-	if cfg.ForceCaps != nil {
-		caps = *cfg.ForceCaps
-	}
-	vfs.SetCaps(caps)
 	sim := &Simulation{
 		VFS:                 vfs,
 		Caps:                caps,

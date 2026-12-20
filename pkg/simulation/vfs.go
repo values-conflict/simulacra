@@ -21,7 +21,7 @@ import (
 
 // BuildVFS constructs the per-Simulation virtual filesystem from cfg.Mounts:
 //
-//   - bind and tmpfs mounts; other types are a startup error.  A tmpfs is an in-memory layer (pkg/vfs/mem), with no host source and no Residual (its metadata is in its inodes)
+//   - bind and tmpfs mounts; other types are a startup error.  A tmpfs is kept in the first tier that the host allows and that can hold what it asks for ([TmpfsTier], tmpfstier.go): the kernel's own tmpfs, mounted for it, or a directory on a tmpfs of the host's (each a directory layer with its Residual, as a bind mount's is), or an in-memory layer (pkg/vfs/mem), which has no host source and no Residual (its metadata is in its inodes)
 //   - the single non-overlay mount per destination is the base layer; ,overlay mounts stack on top (declaration order = layer order, last = topmost)
 //   - when no non-overlay dst=/ mount exists, an implicit type=bind,src=/,dst=/ passthrough base is added
 //   - Config.InMemory is a tmpfs overlay at / above every other layer, wherever in cfg.Mounts the others are declared
@@ -29,7 +29,24 @@ import (
 //
 // Each bind layer loads its Residual from <src>/.simulacra-residual.json when present; absent files load as in-memory Residuals (no persistence target).
 func BuildVFS(cfg Config) (*vfs.VirtualFS, error) {
+	return buildVFS(cfg, runtimeCaps(cfg), osTierHost())
+}
+
+// runtimeCaps is what the supervisor has of the host's capabilities: what the host says, unless the config gives it in place of that.
+func runtimeCaps(cfg Config) RuntimeCaps {
+	if cfg.ForceCaps != nil {
+		return *cfg.ForceCaps
+	}
+	return DetectRuntimeCaps()
+}
+
+func buildVFS(cfg Config, caps RuntimeCaps, host tierHost) (*vfs.VirtualFS, error) {
 	v := vfs.New()
+	v.SetCaps(caps)
+	backing, err := newTmpfsBacking(cfg, caps, v, host)
+	if err != nil {
+		return nil, err
+	}
 
 	mounts := cfg.Mounts
 	if cfg.InMemory {
@@ -115,13 +132,17 @@ func BuildVFS(cfg Config) (*vfs.VirtualFS, error) {
 			var layer vfs.Layer
 			var err error
 			if ms.Type == "tmpfs" {
-				layer, err = buildTmpfsLayer(ms)
+				layer, err = backing.layer(ms)
 			} else {
 				layer, err = buildBindLayer(ms, cfg.ReadOnly, i == 0 && ms.Overlay)
 			}
 			if err != nil {
 				v.Close() //nolint:errcheck // what the layers built so far hold
-				return nil, fmt.Errorf("mount %s -> %s: %w", ms.Source, dst, err)
+				src := ms.Source
+				if ms.Type == "tmpfs" {
+					src = "tmpfs" // there is no source to name
+				}
+				return nil, fmt.Errorf("mount %s -> %s: %w", src, dst, err)
 			}
 			mount.Layers = append(mount.Layers, layer)
 		}
@@ -207,6 +228,11 @@ const residualDelay = 100 * time.Millisecond
 
 // buildBindLayer opens one bind-mount layer: the os.Root-confined backend plus its Residual.  residual=off suppresses the Residual entirely (no load, no write target); a present file loads read-only for ro mounts and residual=ro; an absent file becomes an in-memory writable Residual only on writable mounts (writes land in Phase 4).
 func buildBindLayer(ms *MountSpec, cfgReadOnly, topmost bool) (vfs.Layer, error) {
+	return buildBindLayerWith(ms, cfgReadOnly, topmost, filepath.Join(ms.Source, inode.ResidualFileName))
+}
+
+// buildBindLayerWith is [buildBindLayer] with the file that the Residual is kept in named: it is in the directory for a bind mount, which is where the host's user looks for it, and is not for a directory that is a tmpfs's backing, where a watch of the directory would be told of it.
+func buildBindLayerWith(ms *MountSpec, cfgReadOnly, topmost bool, residualPath string) (vfs.Layer, error) {
 	ro := cfgReadOnly
 	if ms.ReadOnly != nil {
 		ro = *ms.ReadOnly
@@ -225,8 +251,7 @@ func buildBindLayer(ms *MountSpec, cfgReadOnly, topmost bool) (vfs.Layer, error)
 	var res *inode.Residual
 	if ms.Residual != ResidualModeOff {
 		writable := !ro && ms.Residual != ResidualModeRO
-		path := filepath.Join(ms.Source, inode.ResidualFileName)
-		res, err = inode.Load(path, writable) // absent file: empty in-memory Residual (no error)
+		res, err = inode.Load(residualPath, writable) // absent file: empty in-memory Residual (no error)
 		if err != nil {
 			b.Close() //nolint:errcheck
 			return vfs.Layer{}, fmt.Errorf("load Residual: %w", err)

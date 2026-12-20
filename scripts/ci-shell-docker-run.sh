@@ -42,10 +42,17 @@ set -Eeuo pipefail
 #                        SIMULACRA_CI_UID and SIMULACRA_CI_GID set them to
 #                        reproduce a run
 #
-# Future levels (not yet runnable in CI): `docker-max-simulation`, SECURITY.md's
-# "Maximal simulation lockdown" (--cap-add SYS_ADMIN --cap-add NET_RAW, as root:
-# Phase 4.5's tier 1 needs the capability, and the seccomp profile of
-# `simulacra operator seccomp-profile` comes with Phase 5); `docker-unconfined`
+#   docker-max-simulation  SECURITY.md "Maximal simulation lockdown", without the
+#                        seccomp profile of `simulacra operator seccomp-profile`,
+#                        which comes with Phase 5: --cap-add SYS_ADMIN
+#                        --cap-add NET_RAW, as the image's own user (root), which is
+#                        what the supervisor needs to mount a tmpfs (Phase 4.5's
+#                        tier 1).  AppArmor is left out of it
+#                        (--security-opt apparmor=unconfined): the profile that
+#                        Docker gives a container denies mount(2) to a process that
+#                        has the capability, and the runner has it
+#
+# A future level (not yet runnable in CI): `docker-unconfined`
 # (--security-opt seccomp=unconfined) is trivial to add when it earns it.
 
 mode="${1:?usage: ci-shell-docker-run.sh <docker-...> [step script]}"
@@ -81,6 +88,14 @@ case "$mode" in
 
 	docker-386)
 		args+=( --platform linux/386 )
+		;;
+
+	docker-max-simulation)
+		args+=(
+			--cap-add SYS_ADMIN
+			--cap-add NET_RAW
+			--security-opt apparmor=unconfined
+		)
 		;;
 
 	docker-standard | docker-max-lockdown)
@@ -124,7 +139,7 @@ case "$mode" in
 		;;
 
 	*)
-		>&2 echo "ci-shell-docker-run.sh: unsupported docker confinement level '$mode' (supported: docker-default, docker-386, docker-standard, docker-max-lockdown; see SECURITY.md Deployment modes)"
+		>&2 echo "ci-shell-docker-run.sh: unsupported docker confinement level '$mode' (supported: docker-default, docker-386, docker-standard, docker-max-lockdown, docker-max-simulation; see SECURITY.md Deployment modes)"
 		exit 2
 		;;
 esac

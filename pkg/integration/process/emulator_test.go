@@ -197,6 +197,7 @@ func TestForeignProgramRunByAGuestRunsInTheEmulator(t *testing.T) {
 
 // A program of another architecture that the guest has made in a tmpfs is run in the emulator too, by the path the guest knows it by.  A program of a tmpfs is run from memory when the kernel runs it itself, but an emulator is told the program's path to open, and a descriptor handed to the guest for the first exec is closed by it; so this one is run from a copy on the supervisor's disk, which the emulator then finds by the guest's name.
 func TestForeignProgramOfATmpfsRunsInTheEmulator(t *testing.T) {
+	requireProgramsRunFromTmpfs(t)
 	supervisable.Require(t, "/bin/sh")
 	supervisable.Require(t, "/bin/cp")
 	host := bigEndianProgram(t, filepath.Join(t.TempDir(), "prog"), emMicroblaze, microblazeExit7)

@@ -236,6 +236,7 @@ func compare(t *testing.T, name, program, command, base string, args ...string) 
 	if base == "" { // a bare run has the host's tree, and no tree of its own to be the base
 		backends = append(backends, Simulacra{Binary: command, Layer: Bare})
 	}
+	backends = append(backends, tierBackends(command, base, name)...)
 	for _, backend := range backends {
 		t.Run(backend.Name(), func(t *testing.T) {
 			t.Parallel() // the backends have a scratch directory each and share nothing: they take the time of the slowest, not of all of them
@@ -249,7 +250,7 @@ func compare(t *testing.T, name, program, command, base string, args ...string) 
 				t.Fatalf("the program failed: exit %d\n%s", got.ExitCode, got.Stderr)
 			}
 			gotLabels, have := observations(t, backend.Name(), got.Stdout)
-			known := knownDifferences[name][backend.Name()]
+			known := ledgerFor(name, backend)
 			seen := map[string]bool{}
 			for _, label := range append(append([]string{}, wantLabels...), gotLabels...) {
 				if seen[label] {

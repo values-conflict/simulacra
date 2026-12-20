@@ -1,0 +1,193 @@
+//go:build linux && !posix_trap
+
+package process_test
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/values-conflict/simulacra/pkg/simulation"
+	"golang.org/x/sys/unix"
+)
+
+// tierConfig is a simulation with two tmpfs of the supervisor's (/mnt, and /owned with a mode and an owner) over the host's tree, made in the tier that the test names, or a skip where the host has no such tier: a directory needs a tmpfs of the host's that it can make a directory in, and a real mount needs the capability and a host that allows it.  A directory on a tmpfs of the host's is taken though programs do not run from it (as /dev/shm is mounted in most containers), since what the tests of it ask is not that.
+func tierConfig(t *testing.T, tier simulation.TmpfsTier) simulation.Config {
+	t.Helper()
+	cfg := simulation.Config{
+		ReadOnly:  true, // the host's tree is read-only: a run that means to change it says so
+		TmpfsTier: tier,
+		Mounts:    []simulation.MountSpec{simulation.TmpfsMount("/mnt"), simulation.TmpfsMount("/owned").WithMode(0o750).WithOwner(7, 8)},
+	}
+	switch tier {
+	case simulation.TmpfsTierDirectory:
+		dir := hostTmpfsDir(t)
+		cfg.TmpfsDirs = []string{dir}
+	case simulation.TmpfsTierMount:
+		if !simulation.DetectRuntimeCaps().HasSysAdmin {
+			t.Skip("the supervisor does not have CAP_SYS_ADMIN, which a real mount of a tmpfs needs")
+		}
+		v, err := simulation.BuildVFS(cfg)
+		if err != nil {
+			if strings.Contains(err.Error(), "was asked for and is not available") {
+				t.Skipf("the host does not allow it: %v", err)
+			}
+			t.Fatal(err)
+		}
+		v.Close() //nolint:errcheck // only the probe was wanted
+	}
+	return cfg
+}
+
+// hostTmpfsDir is a directory of the host's that is a tmpfs and that a directory can be made in, or a skip.
+func hostTmpfsDir(t *testing.T) string {
+	t.Helper()
+	for _, d := range []string{"/dev/shm", "/tmp", os.TempDir()} {
+		var st unix.Statfs_t
+		if unix.Statfs(d, &st) != nil || int64(st.Type) != unix.TMPFS_MAGIC {
+			continue
+		}
+		if unix.Access(d, unix.W_OK) == nil {
+			return d
+		}
+	}
+	t.Skip("the host has no tmpfs that a directory can be made in")
+	return ""
+}
+
+// leftIn lists what the supervisor made in dir (its directories are simulacra-ID).
+func leftIn(t *testing.T, dir string) []string {
+	t.Helper()
+	left, err := filepath.Glob(filepath.Join(dir, "simulacra-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return left
+}
+
+// What a guest sees of a tmpfs does not tell it the tier: the root has the mode and the owner that a tmpfs's has (or the ones the mount says), the filesystem is a tmpfs of its own, and the changes that a guest makes of a file are the file's.
+const tmpfsAlikeGuest = `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/vfs.h>
+#include <unistd.h>
+
+#define TMPFS_MAGIC 0x01021994
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+
+int main(void) {
+	struct stat st, up;
+	struct statfs sf;
+	char buf[16];
+
+	CHECK(10, stat("/mnt", &st) == 0 && st.st_mode == (S_IFDIR | 01777) && st.st_uid == 0 && st.st_gid == 0);
+	CHECK(11, stat("/owned", &st) == 0 && st.st_mode == (S_IFDIR | 0750) && st.st_uid == 7 && st.st_gid == 8);
+	CHECK(12, stat("/mnt", &st) == 0 && stat("/", &up) == 0 && st.st_dev != up.st_dev); /* a mount of its own */
+	CHECK(13, statfs("/mnt", &sf) == 0 && sf.f_type == TMPFS_MAGIC);
+
+	int fd = open("/mnt/f", O_CREAT | O_EXCL | O_RDWR, 0640);
+	CHECK(20, fd >= 0 && write(fd, "hello", 5) == 5);
+	CHECK(21, pread(fd, buf, 5, 0) == 5 && memcmp(buf, "hello", 5) == 0);
+	CHECK(22, fstat(fd, &st) == 0 && st.st_size == 5 && st.st_mode == (S_IFREG | 0640) && st.st_uid == 0 && st.st_gid == 0 && st.st_nlink == 1);
+	CHECK(23, fchown(fd, 5, 6) == 0 && fstat(fd, &st) == 0 && st.st_uid == 5 && st.st_gid == 6);
+	CHECK(24, fchmod(fd, 0600) == 0 && fstat(fd, &st) == 0 && (st.st_mode & 07777) == 0600);
+	CHECK(25, close(fd) == 0 && stat("/mnt/f", &st) == 0 && st.st_uid == 5 && st.st_gid == 6 && (st.st_mode & 07777) == 0600);
+
+	CHECK(30, mkdir("/mnt/d", 0755) == 0 && symlink("f", "/mnt/l") == 0 && link("/mnt/f", "/mnt/h") == 0);
+	CHECK(31, stat("/mnt/f", &st) == 0 && st.st_nlink == 2);
+	CHECK(32, readlink("/mnt/l", buf, sizeof buf) == 1 && buf[0] == 'f');
+	CHECK(33, rename("/mnt/h", "/mnt/d/h") == 0 && stat("/mnt/d/h", &st) == 0 && st.st_size == 5);
+	CHECK(34, rmdir("/mnt/d") < 0 && errno == ENOTEMPTY);
+	CHECK(35, mkfifo("/mnt/p", 0600) == 0 && stat("/mnt/p", &st) == 0 && S_ISFIFO(st.st_mode));
+	CHECK(36, unlink("/mnt/d/h") == 0 && rmdir("/mnt/d") == 0 && unlink("/mnt/l") == 0 && unlink("/mnt/p") == 0);
+	CHECK(37, stat("/mnt/f", &st) == 0 && st.st_nlink == 1);
+	CHECK(38, truncate("/mnt/f", 2) == 0 && stat("/mnt/f", &st) == 0 && st.st_size == 2);
+	CHECK(39, unlink("/mnt/f") == 0 && stat("/mnt/f", &st) < 0 && errno == ENOENT);
+	return 0;
+}
+`
+
+func TestTmpfsTiersAreAlikeToAGuest(t *testing.T) {
+	for _, tier := range []simulation.TmpfsTier{simulation.TmpfsTierMemory, simulation.TmpfsTierDirectory, simulation.TmpfsTierMount} {
+		t.Run(tier.String(), func(t *testing.T) {
+			runCGuestIn(t, tierConfig(t, tier), tmpfsAlikeGuest)
+		})
+	}
+}
+
+// On the tiers that are the host's, a watch of a file of a tmpfs is the kernel's, and says what happens to it: the tree could not (DESIGN.md, "the performance tiers").
+const tmpfsInotifyGuest = `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/inotify.h>
+#include <unistd.h>
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+
+/* the names of the events that are waiting, in one string, each with its mask */
+static void events(int fd, char *out, size_t size) {
+	char buf[4096];
+	ssize_t n = read(fd, buf, sizeof buf);
+	out[0] = 0;
+	for (ssize_t off = 0; n > 0 && off < n;) {
+		struct inotify_event *e = (struct inotify_event *)(buf + off);
+		size_t used = strlen(out);
+		snprintf(out + used, size - used, "[%x %s]", e->mask, e->len ? e->name : "");
+		off += sizeof *e + e->len;
+	}
+}
+
+int main(void) {
+	char got[1024];
+	int fd = inotify_init1(IN_NONBLOCK);
+	CHECK(10, fd >= 0);
+	int dir = inotify_add_watch(fd, "/mnt", IN_CREATE | IN_DELETE);
+	CHECK(11, dir >= 0);
+	CHECK(12, creat("/mnt/f", 0600) >= 0);
+	events(fd, got, sizeof got);
+	CHECK(13, strstr(got, " f]") != NULL && strstr(got, "simulacra") == NULL); /* what the guest made, and nothing of the supervisor's */
+	int file = inotify_add_watch(fd, "/mnt/f", IN_MODIFY);
+	CHECK(14, file >= 0);
+	int w = open("/mnt/f", O_WRONLY);
+	CHECK(15, w >= 0 && write(w, "x", 1) == 1);
+	events(fd, got, sizeof got);
+	CHECK(16, strstr(got, "[2 ]") != NULL); /* IN_MODIFY of the file itself */
+	CHECK(17, unlink("/mnt/f") == 0);
+	events(fd, got, sizeof got);
+	CHECK(18, strstr(got, " f]") != NULL && strstr(got, "simulacra") == NULL);
+
+	/* what only the Residual can hold (an owner that the host's user cannot give) is written to a file of the supervisor's a moment later, and a watch of the directory is not told of it */
+	CHECK(20, creat("/mnt/g", 0600) >= 0 && chown("/mnt/g", 5, 6) == 0);
+	usleep(600 * 1000);
+	events(fd, got, sizeof got);
+	CHECK(21, strstr(got, " g]") != NULL && strstr(got, "simulacra") == NULL && strstr(got, "residual") == NULL);
+	return 0;
+}
+`
+
+func TestTmpfsInotifyWorksOnTheHostsTiers(t *testing.T) {
+	for _, tier := range []simulation.TmpfsTier{simulation.TmpfsTierDirectory, simulation.TmpfsTierMount} {
+		t.Run(tier.String(), func(t *testing.T) {
+			runCGuestIn(t, tierConfig(t, tier), tmpfsInotifyGuest)
+		})
+	}
+}
+
+// What the supervisor made on the host for a tmpfs is gone when the run is over, and nothing the guest made in it outlives it.
+func TestTmpfsDirectoryLeavesNothingOnTheHost(t *testing.T) {
+	dir := hostTmpfsDir(t)
+	before := leftIn(t, dir)
+	runCGuestIn(t, tierConfig(t, simulation.TmpfsTierDirectory), tmpfsAlikeGuest)
+	if after := leftIn(t, dir); len(after) != len(before) {
+		t.Errorf("the host's %s had %v and has %v: a run of a directory-backed tmpfs left its own", dir, before, after)
+	}
+}

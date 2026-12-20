@@ -65,6 +65,11 @@ func TestParseMountFlag(t *testing.T) {
 				t.Errorf("%+v", ms)
 			}
 		}},
+		{value: "type=tmpfs,dst=/t,mpol=interleave:0-3,huge=within_size", check: func(t *testing.T, ms simulation.MountSpec) {
+			if ms.Mpol != "interleave:0-3" || ms.Huge != "within_size" {
+				t.Errorf("mpol=%q huge=%q", ms.Mpol, ms.Huge)
+			}
+		}},
 		{value: `type=tmpfs,"dst=/a,b"`, check: func(t *testing.T, ms simulation.MountSpec) {
 			if ms.Destination != "/a,b" {
 				t.Errorf("a quoted field: %q", ms.Destination)
@@ -106,8 +111,9 @@ func TestParseMountFlag(t *testing.T) {
 		{value: "type=tmpfs,dst=/x,gid", fail: "needs a value"},
 		{value: "type=tmpfs,dst=/x,nr_inodes=x", fail: "invalid nr_inodes="},
 		{value: "type=tmpfs,dst=/x,nr_inodes", fail: "needs a value"},
-		{value: "type=tmpfs,dst=/x,mpol=bind", fail: "requires a real tmpfs mount"},
-		{value: "type=tmpfs,dst=/x,huge=never", fail: "requires a real tmpfs mount"},
+		{value: "type=tmpfs,dst=/x,mpol", fail: "needs a value"},
+		{value: "type=tmpfs,dst=/x,huge", fail: "needs a value"},
+		{value: "type=tmpfs,dst=/x,huge=sometimes", fail: "invalid huge= value"},
 		{value: "type=tmpfs,dst=/x,foo", fail: "unknown option 'foo' for type=tmpfs"},
 	}
 	for _, tt := range tests {

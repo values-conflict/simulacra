@@ -68,6 +68,10 @@ type Simulacra struct {
 	Base string
 	// Layer is where the program's files are: InMemory is a tmpfs over the host's tree, Directory is a directory of the host (made for the run) over it, which is where the Residual keeps what the host's files cannot, and Bare is no layer at all, the host's own files changed as they are (by the user that the command has by default, the host's own).
 	Layer Layer
+	// Tier is what the in-memory layer's tmpfs is kept in: "" for the in-memory tree, and "directory" (a directory on the host's tmpfs, which TmpfsDir names) or "mount" (the kernel's own tmpfs, which the supervisor mounts) for the tiers that are the host's (DESIGN.md, "the performance tiers").  It is always said to the command, so that no run is of a tier that the host chose.
+	Tier string
+	// TmpfsDir is the tmpfs of the host's that a directory is made in, for the tier "directory".
+	TmpfsDir string
 }
 
 // Layer is the kind of layer that a program's changes go to.
@@ -86,7 +90,23 @@ func (s Simulacra) Name() string {
 	case Bare:
 		return "bare"
 	}
+	if s.Tier != "" {
+		return "in-memory-" + s.Tier
+	}
 	return "in-memory"
+}
+
+// tmpfsEnv is what the command is told of the tier of its tmpfs.
+func (s Simulacra) tmpfsEnv() []string {
+	tier := s.Tier
+	if tier == "" {
+		tier = "memory"
+	}
+	env := []string{"SIMULACRA_TMPFS_TIER=" + tier}
+	if s.TmpfsDir != "" {
+		env = append(env, "SIMULACRA_TMPFS_DIRS="+s.TmpfsDir)
+	}
+	return env
 }
 
 func (s Simulacra) Run(ctx context.Context, program string, args ...string) (Result, error) {
@@ -113,7 +133,7 @@ func (s Simulacra) Run(ctx context.Context, program string, args ...string) (Res
 			return Result{}, err
 		}
 		cmd := exec.CommandContext(ctx, s.Binary, append(append(flags, program, filepath.Join(dir, "work")), args...)...)
-		cmd.Env = append(os.Environ(), "TMPDIR="+tmp)
+		cmd.Env = append(append(os.Environ(), s.tmpfsEnv()...), "TMPDIR="+tmp)
 		return run(ctx, cmd)
 	case InMemory:
 		flags = append(flags, "--in-memory")
@@ -127,11 +147,15 @@ func (s Simulacra) Run(ctx context.Context, program string, args ...string) (Res
 	default:
 		return Result{}, fmt.Errorf("no such layer %d", s.Layer)
 	}
+	var cmd *exec.Cmd
 	if s.Base != "" {
-		return run(ctx, exec.CommandContext(ctx, s.Binary, append(append(flags, "/"+BaseProgram, "/"), args...)...))
+		cmd = exec.CommandContext(ctx, s.Binary, append(append(flags, "/"+BaseProgram, "/"), args...)...)
+	} else {
+		// the host's /tmp is under the layer, and the program makes its directory in it
+		cmd = exec.CommandContext(ctx, s.Binary, append(append(flags, program, "/tmp/compat-work"), args...)...)
 	}
-	// the host's /tmp is under the layer, and the program makes its directory in it
-	return run(ctx, exec.CommandContext(ctx, s.Binary, append(append(flags, program, "/tmp/compat-work"), args...)...))
+	cmd.Env = append(os.Environ(), s.tmpfsEnv()...)
+	return run(ctx, cmd)
 }
 
 // copyTree copies the tree at src into the directory dst, with the modes and times of what is in it, the names of one file that are links of it, symbolic links, and FIFOs, and the data of a file that may not be read (the copy is made readable for as long as it takes).

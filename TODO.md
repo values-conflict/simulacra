@@ -103,3 +103,14 @@
 
 - (Phase 11) `residual=PATH` (DESIGN.md §fakeroot and Permission Virtualization → The Residual, "Future (designed, not built)"): build it when a case needs it, which would be a package's install tree that must stay clean of a Residual, `fakeroot -s`/`-i`, or the host's own `/` with `--user 0:0`
   - an idea, undecided: a named world, `--world NAME`, that keeps a layer and its Residual together under `$XDG_STATE_HOME/simulacra/worlds/NAME`, explicit and by name where a default store would be hidden state
+
+- (Phase 4.5) a tmpfs that a guest mounts is always the in-memory tree, whatever tier the supervisor's own are in: its remount (`MS_REMOUNT` of the limits), its unmount and the test of whether it is busy are the tree's (`pkg/ptrace/mount_linux.go`, `Layer.Mem`, `e.Hold.Tree`), so a mount that a guest makes in a directory or a real mount would need the same three done for a directory layer (a remount of `size=` is the kernel's for tier 1 and EPERM for tier 2, the busy test is by directory layer and not by tree, and the unmount takes the backing away)
+  - see DESIGN.md §Virtual Filesystem → Overlay filesystem → "As built (Phase 4.5)"
+
+- (Phase 4.5) a supervisor that is killed (by SIGKILL, say) leaves its `simulacra-ID` directory in the temporary directory, and for tier 1 its mounts, which the kernel keeps until the container or the machine goes: a sweep when a supervisor starts, of the `simulacra-*` directories whose supervisor is gone, would take away what a crash left in the host's memory (the name would have to say whose it is, the process ID and its start time, and not the random one that `os.MkdirTemp` gives)
+  - the mounts are the worse of the two, since a tmpfs that nothing names is a leak of memory: the sweep would `umount` what `/proc/self/mountinfo` lists under such a directory
+
+- (Phase 4.5) a flag that picks a tier (`--tmpfs-tier`?) is not built, and `SIMULACRA_TMPFS_TIER` and `SIMULACRA_TMPFS_DIRS` are the only way a user has to turn the tiers that are the host's off or to name the tmpfs, which are for diagnosis: a host whose `/tmp` is a tmpfs (Debian's since trixie) now has every size-less tmpfs and `--in-memory` in a directory of it, which is host-visible and is not freed if the supervisor is killed, where the tree is neither, and whether that is to be the default (DESIGN.md says so, and calls the tree the baseline) or an option is Tianon's to say
+  - see DESIGN.md "As built (Phase 4.5)"
+
+- (Phase 4.5) the `docker-max-simulation` leg takes AppArmor off (`--security-opt apparmor=unconfined`), which SECURITY.md's "Maximal simulation lockdown" does not say, because Docker's profile denies `mount(2)` to a process that has `CAP_SYS_ADMIN`; that is from how the profile is written and is not seen on a runner yet, so the first run says whether tier 1 is there (the leg asks for it, and fails if it is not) and SECURITY.md is to say the same if it is so
