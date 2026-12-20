@@ -36,7 +36,7 @@ func (m mountFlag) Type() string   { return m.kind }
 
 var _ pflag.Value = mountFlag{}
 
-// parseMountFlag parses the value of --mount: the comma-separated key=value micro-format of `type=bind|tmpfs,src=PATH,dst=PATH` and the options of each type, in the CSV quoting of RFC 4180.
+// parseMountFlag parses the value of --mount: the comma-separated key=value micro-format of `type=bind|tmpfs,src=PATH,dst=PATH` and the options of each type, in the CSV quoting of RFC 4180.  A bind mount's dst is its src where it is not given (an absolute path, as src is made one); src is never implied, which would be the whole of the host's tree at whatever dst was left in.
 func parseMountFlag(value string) (simulation.MountSpec, error) {
 	r := csv.NewReader(strings.NewReader(value))
 	r.FieldsPerRecord = -1
@@ -99,13 +99,6 @@ func parseMountFlag(value string) (simulation.MountSpec, error) {
 	default:
 		return ms, fmt.Errorf("--mount %q: unknown mount type '%s'; valid types are bind, tmpfs, and registered plugin names", value, ms.Type)
 	}
-	if dst == "" {
-		return ms, fmt.Errorf("--mount %q: dst= is required", value)
-	}
-	if !strings.HasPrefix(dst, "/") {
-		return ms, fmt.Errorf("--mount %q: dst=%s: a destination is an absolute path in the guest's view (a path relative to the guest's working directory is not supported yet)", value, dst)
-	}
-	ms.Destination = filepath.Clean(dst)
 	if ms.Type == "bind" {
 		if src == "" {
 			return ms, fmt.Errorf("--mount %q: src= is required for type=bind", value)
@@ -119,9 +112,19 @@ func parseMountFlag(value string) (simulation.MountSpec, error) {
 		if fi, err := os.Stat(ms.Source); err != nil || !fi.IsDir() {
 			return ms, fmt.Errorf("--mount %q: src=%s: not a directory", value, src)
 		}
+		if dst == "" {
+			dst = ms.Source // the same path in the guest as on the host, which is what a bind mount is nearly always for
+		}
 	} else if src != "" {
 		return ms, fmt.Errorf("--mount %q: src= is not valid for type=tmpfs; tmpfs mounts have no source path", value)
 	}
+	if dst == "" {
+		return ms, fmt.Errorf("--mount %q: dst= is required", value)
+	}
+	if !strings.HasPrefix(dst, "/") {
+		return ms, fmt.Errorf("--mount %q: dst=%s: a destination is an absolute path in the guest's view (a path relative to the guest's working directory is not supported yet)", value, dst)
+	}
+	ms.Destination = filepath.Clean(dst)
 	// the options that are not flags
 	for _, field := range fields {
 		key, val, _ := strings.Cut(field, "=")

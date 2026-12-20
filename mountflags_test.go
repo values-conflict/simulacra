@@ -43,6 +43,23 @@ func TestParseMountFlag(t *testing.T) {
 				t.Errorf("uid alone: %d:%d", *ms.UID, *ms.GID)
 			}
 		}},
+		// a bind's dst is its src, as an absolute path, where it says none
+		{value: "type=bind,src=" + dir, check: func(t *testing.T, ms simulation.MountSpec) {
+			if ms.Source != dir || ms.Destination != dir {
+				t.Errorf("src alone: %q at %q, want %q at the same", ms.Source, ms.Destination, dir)
+			}
+		}},
+		{value: "type=bind,src=" + dir + "/../" + filepath.Base(dir) + "/,ro", check: func(t *testing.T, ms simulation.MountSpec) {
+			if ms.Source != dir || ms.Destination != dir || ms.ReadOnly == nil || !*ms.ReadOnly {
+				t.Errorf("src with dots: %q at %q, want %q at the same", ms.Source, ms.Destination, dir)
+			}
+		}},
+		{value: "type=bind,src=./", check: func(t *testing.T, ms simulation.MountSpec) {
+			if wd, _ := os.Getwd(); ms.Source != wd || ms.Destination != wd {
+				t.Errorf("src=./: %q at %q, want the working directory at the same", ms.Source, ms.Destination)
+			}
+		}},
+		{value: "type=bind", fail: "src= is required"},
 		{value: "type=bind,source=" + dir + ",dst=/b,ro,residual=ro,overlay", check: func(t *testing.T, ms simulation.MountSpec) {
 			if ms.Type != "bind" || ms.Source != dir || ms.Destination != "/b" || ms.Residual != simulation.ResidualModeRO || !ms.Overlay || !*ms.ReadOnly {
 				t.Errorf("%+v", ms)

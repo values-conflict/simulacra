@@ -223,6 +223,9 @@ jobs:
           rc=0
           /tmp/simulacra run --overlay /tmp/smoke-link true 2>/dev/null || rc=$?
           [ "$rc" = 125 ]
+          # a bind mount that names no dst is at its src: the guest's path is the host's, here a read-only one, which the in-memory tree around it is not
+          rm -rf /tmp/smoke-bind && mkdir /tmp/smoke-bind
+          [ "$(/tmp/simulacra run --in-memory --mount type=bind,src=/tmp/smoke-bind,ro sh -c 'echo x > /tmp/smoke-bind/f 2>/dev/null || echo refused; echo y > /tmp/smoke-other && echo made' 2>/dev/null | tr '\n' ' ')" = 'refused made ' ]
           # ... which names that are links of one file, one owner for all of them
           [ "$(/tmp/simulacra run --user 0:0 --overlay /tmp/smoke-upper sh -c 'echo x > /smoke-a; ln /smoke-a /smoke-b; chown 7:8 /smoke-b; stat -c "%h %u" /smoke-a' 2>/dev/null)" = '2 7' ]
           # ... and a program that runs is not written, as on Linux

@@ -409,12 +409,14 @@ Canonical: `type=bind|tmpfs|<plugin-name>,...,src=PATH,dst=PATH` -- a comma-sepa
 **Tab completion:** the CSV micro-format supports position-aware shell completion -- the completion function inspects what keys are already present in the partial value and offers the remaining valid keys/values at the cursor position.  Docker implements this for its `--mount`; simulacra should do the same via cobra's `ValidArgsFunction` with custom parsing of the partial comma-separated string.
 
 ```text
---mount type=bind,src=PATH,dst=PATH[,ro][,rw][,residual=VALUE][,overlay]
+--mount type=bind,src=PATH[,dst=PATH][,ro][,rw][,residual=VALUE][,overlay]
               [,nodev][,noexec][,nosuid]
 --mount type=tmpfs,dst=PATH[,ro][,rw][,overlay][,size=N][,nr_inodes=N][,mode=OCTAL]
               [,uid=N][,gid=N][,noatime][,relatime][,strictatime][,noexec][,nosuid]
               [,nodev][,mpol=POLICY][,huge=VALUE]
 ```
+
+**A bind mount's `dst` is its `src` where it says none:** `--mount type=bind,src=/data` is `src=/data,dst=/data`, and a relative `src` (`src=./work`) is made absolute first, so its `dst` is that absolute path.  The same path in the guest as on the host is what a bind mount is nearly always for, and it is what keeps a path in an argument, a path in a file and the working directory (§Working directory: the guest starts at the host's own directory when a mount has it) what they are.  Only a bind has it: a tmpfs has no `src` to give one.  `src` is never implied: `dst=/data` alone would be `src=/`, the host's whole tree where a missing word put it, so it stays "src= is required for type=bind".  The default is of `--mount` alone, in its `type=bind` form: there is no bare `--mount /path`, since a path may hold `=` and `,` and the value is one syntax, key=value pairs; a shorter spelling of a bind mount would be a flag of its own (Docker's `-v` is one), which nothing needs yet.  Over a `--root` that lacks the path, `--mount type=bind,src=/etc` puts the host's `/etc` at `/etc`, in place of the root's: it says so, as `dst=/etc` would.
 
 **Quoted values in mount options:** quoting applies to the whole `key=value` field, never to the value alone (Docker's `--mount` works the same way): a field enclosed in double quotes may contain commas and literal `=` signs, and a double-quote may not begin mid-field, so `label="my,label"` is a parse error.  RFC 4180 CSV quoting applies: a literal double-quote inside a quoted field is represented as `""` (two consecutive double-quotes), NOT `\"`.  This is the same format produced by jq's `@csv` filter and parsed by Go's `encoding/csv` (so the stdlib parser is usable as-is, with no custom tokenizer).  Examples: `--mount 'type=bind,src=/foo,dst=/bar,"label=my,label"'` (comma in value); `--mount 'type=bind,src=/foo,dst=/bar,"desc=say ""hello"""'` (`""` encodes a literal `"`).  The same CSV quoting rules apply to `--plugin` key-value pairs.
 
