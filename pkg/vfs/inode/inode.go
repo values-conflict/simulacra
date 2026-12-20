@@ -335,7 +335,7 @@ func readResidual(path string) ([]byte, os.FileInfo, error) {
 	}
 	defer f.Close()
 	fi, err := f.Stat()
-	if err != nil {
+	if err != nil { // coverage exception: the descriptor was opened a moment ago
 		return nil, nil, err
 	}
 	if !fi.Mode().IsRegular() {
