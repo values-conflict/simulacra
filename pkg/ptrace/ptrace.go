@@ -171,19 +171,19 @@ func (s *supervisor) setStatus(exitCode int, sig syscall.Signal) {
 	s.exitCode, s.exitSignal = exitCode, sig
 }
 
-// reverseLookupCWD maps the supervisor's host cwd to a virtual path per the DESIGN.md "Working directory" reverse-lookup algorithm: for every non-overlay bind mount whose Source is a path-prefix of hostCWD, the candidate is Destination + (hostCwd - Source).  The longest Source prefix wins; among equal-length prefixes the most recently declared mount wins; the implicit src=/,dst=/ passthrough base always matches as a last resort (hostCwd unchanged).  Only non-overlay mounts participate -- an overlay's Source is a separate upper directory, not a mapping of host paths.
+// reverseLookupCWD maps the supervisor's host cwd to a virtual path per the DESIGN.md "Working directory" reverse-lookup algorithm: for every bind mount (an overlay layer too) whose Source is a path-prefix of hostCWD, the candidate is Destination + (hostCwd - Source).  The longest Source prefix wins; among equal-length prefixes the most recently declared mount wins; the implicit src=/,dst=/ passthrough base always matches as a last resort (hostCwd unchanged).  An overlay layer is a bind mount like another: `cd DIR; simulacra run --overlay . cmd` starts the guest at / (the directory is the layer's root), as `--root` does.
 func (s *supervisor) reverseLookupCWD(hostCWD string) string {
 	candidate := hostCWD // the implicit base (src=/, dst=/)
 	bestLen := 1         // len("/")
 	for i := range s.sim.Mounts {
 		m := &s.sim.Mounts[i]
-		if m.Type != "bind" || m.Overlay {
+		if m.Type != "bind" {
 			continue
 		}
 		if m.Source == hostCWD || strings.HasPrefix(hostCWD, m.Source+"/") {
 			// >= so that an equal-length later declaration beats an earlier one (and beats the implicit base on an explicit src=/)
 			if len(m.Source) >= bestLen {
-				candidate = m.Destination + strings.TrimPrefix(hostCWD, m.Source)
+				candidate = path.Clean(m.Destination + strings.TrimPrefix(hostCWD, m.Source)) // a root's "/" and the rest would make "//rest"
 				bestLen = len(m.Source)
 			}
 		}

@@ -287,7 +287,7 @@ The supervisor continues running.  Do NOT crash on log write failure; logs are o
 
 Default: translate the supervisor's real `pwd` into a virtual path using the VFS mount table.
 
-**Reverse-lookup algorithm:** for each bind mount whose `src` is a prefix of `pwd`, compute the candidate virtual path as `dst + (pwd - src)`.  Selection rules, applied in order:
+**Reverse-lookup algorithm:** for each bind mount whose `src` is a prefix of `pwd`, compute the candidate virtual path as `dst + (pwd - src)`.  An overlay layer is a bind mount here like any other (`--root`, `--overlay` and `--mount type=bind,...,overlay` alike): `cd /foo/bar; simulacra run --root /foo cmd` starts the guest at `/bar`, and `cd DIR; simulacra run --overlay . cmd` at `/`.  Selection rules, applied in order:
 
 1. **Longest `src` prefix wins**: the most specific mount for the host path.  If `src=/foo/bar` and `src=/foo` both match `$PWD=/foo/bar/baz`, `src=/foo/bar` wins (candidate `dst_b + /baz` rather than `dst_a + /bar/baz`).  Log at `debug` when a longer prefix beats a shorter one: `cwd reverse-lookup: src '<longer>' is more specific than '<shorter>'; using '<longer>'.`
 2. **Among equal-length `src` ties, newest registration wins**: consistent with VFS path resolution (newest-wins).  Log at `info` when a tie is broken: `ambiguous cwd mapping: src '<src>' matched dst '<a>' and '<b>' (and possibly others); using newest '<b>'; use --workdir to be explicit.`
