@@ -635,6 +635,17 @@ func (b *Backend) Rename(oldpath, newpath string, flags uint32) error {
 		}
 	}
 	target, exists := visible(newDir, newName)
+	// a directory that holds what is moved (or is the directory it is moved from) is not one to move it over, whatever it is: Linux says ENOTEMPTY of it before it looks at what either is, as the kernel's `trap` of rename does (an exchange says EINVAL, below)
+	if exists && flags&RenameExchange == 0 && target.isDir() {
+		for d := oldDir; ; d = d.parent {
+			if d == target {
+				return syscall.ENOTEMPTY
+			}
+			if d == b.root {
+				break
+			}
+		}
+	}
 	switch {
 	case flags&RenameExchange != 0:
 		if !exists {

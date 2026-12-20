@@ -168,6 +168,16 @@ int main(int argc, char **argv) {
 	T("rename-over-dot", rename("rd3", "."));
 	T("rename-trailing-slash-file", rename("r2/", "r3"));
 	T("rename-file-to-slash-name", rename("r2", "r3/"));
+	/* a directory that holds what is moved is not one to move it over: ENOTEMPTY, whatever is moved and whatever the directory is */
+	mkdir("anc", 0755);
+	mkdir("anc/in", 0755);
+	put("anc/x", "x");
+	put("anc/in/y", "y");
+	T("rename-file-over-its-directory", rename("anc/x", "anc"));
+	T("rename-file-over-an-ancestor", rename("anc/in/y", "anc"));
+	T("rename-dir-over-an-ancestor", rename("anc/in", "anc"));
+	T("rename-exchange-with-an-ancestor", renameat2(AT_FDCWD, "anc/in/y", AT_FDCWD, "anc", RENAME_EXCHANGE));
+	T("rename-noreplace-over-an-ancestor", renameat2(AT_FDCWD, "anc/in/y", AT_FDCWD, "anc", RENAME_NOREPLACE));
 	link("a", "ha");
 	T("rename-hard-links-of-one-file", rename("a", "ha"));
 	st("a-still-there", "a");

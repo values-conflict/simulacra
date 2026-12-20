@@ -144,7 +144,7 @@ int main(void) {
 	CHECK(38, syscall(SYS_renameat2, AT_FDCWD, "/mnt/h", AT_FDCWD, "/mnt/d/f", RENAME_NOREPLACE) < 0 && errno == EEXIST);
 	CHECK(39, syscall(SYS_renameat2, AT_FDCWD, "/mnt/h", AT_FDCWD, "/mnt/d/f", RENAME_EXCHANGE) == 0 && stat("/mnt/d/f", &st) == 0 && st.st_size == 8);
 	FAILS(40, rename("/mnt/d", "/mnt/d/inside"), EINVAL);
-	FAILS(41, rename("/mnt/d/f", "/mnt/d"), EISDIR);
+	FAILS(41, rename("/mnt/d/f", "/mnt/d"), ENOTEMPTY); /* the directory holds it: Linux says so before it says that a file is not one to move over a directory */
 	FAILS(42, rename("/mnt/d", "/mnt/h"), ENOTDIR);
 	CHECK(43, unlink("/mnt/d/f") == 0);
 	FAILS(44, unlink("/mnt/d"), EISDIR);
