@@ -17,6 +17,7 @@ import (
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"github.com/values-conflict/simulacra/pkg/vfs"
+	"github.com/values-conflict/simulacra/pkg/vfs/inode"
 )
 
 // atFDCWD is AT_FDCWD (-100) as an unsigned register value (0xffffffffffffff9c on amd64, 0xffffff9c on a 32-bit build).
@@ -393,6 +394,19 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 	}
 	if kind := r.Mode & unix.S_IFMT; r.Mem != nil && !pathOnly && !r.IsSymlink && kind != unix.S_IFDIR && !((kind == unix.S_IFIFO || kind == unix.S_IFCHR) && r.HostPath != "") {
 		return fail(syscall.ENXIO) // a socket, a block device, or a device the synthetic /dev has no kind of has nothing behind it to open (a FIFO has the real one, and a device of a kind it has the host's, which the kernel opens)
+	}
+	if rec := r.Record; r.Mem == nil && !pathOnly && !r.Synthetic && !r.Magic && !r.IsSymlink && rec != nil && rec.DevType != nil && *rec.DevType != inode.DevTypeNone {
+		// a device node that a directory layer has as a record, on a regular file that stands for it, which is not what the kernel opens: a device of the kinds that the synthetic /dev has is opened as the host's, and any other has nothing behind it, as in the tree
+		hostDev, ok := "", false
+		if r.Mode&unix.S_IFMT == unix.S_IFCHR {
+			hostDev, ok = vfs.DeviceHostPath(r.RdevMajor(), r.RdevMinor())
+		}
+		if !ok {
+			return fail(syscall.ENXIO)
+		}
+		dev := *r
+		dev.HostPath = hostDev
+		r = &dev
 	}
 	host := r.HostPath
 	if pathOnly && (r.Mem != nil || r.Synthetic && r.HostPath == "") && r.Mode&unix.S_IFMT != unix.S_IFDIR {

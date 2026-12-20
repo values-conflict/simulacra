@@ -88,6 +88,17 @@ int main(void) {
 	CHECK(12, mknod("/disk", S_IFBLK | 0660, makedev(7, 1)) == 0 && lstat("/disk", &st) == 0 && S_ISBLK(st.st_mode) && st.st_rdev == makedev(7, 1));
 	CHECK(13, mknod("/sock", S_IFSOCK | 0600, 0) == 0 && lstat("/sock", &st) == 0 && S_ISSOCK(st.st_mode));
 	CHECK(14, mknod("/plain", S_IFREG | 0644, 0) == 0 && owned("/plain", 0, 0, 0644) && S_ISREG(st.st_mode));
+	/* a device node is a record on a file that stands for it, and is not that file when it is opened: a device that the synthetic /dev has is opened as the host's (the null device takes what is written and has nothing to read), and any other has nothing behind it */
+	{
+		char one;
+		int dev = open("/null", O_RDWR);
+		CHECK(125, dev >= 0 && write(dev, "x", 1) == 1 && read(dev, &one, 1) == 0 && close(dev) == 0);
+		FAILS(126, open("/disk", O_RDONLY), ENXIO);
+		CHECK(127, mknod("/odd", S_IFCHR | 0600, makedev(250, 7)) == 0);
+		FAILS(128, open("/odd", O_RDONLY), ENXIO);
+		FAILS(129, open("/sock", O_RDONLY), ENXIO);
+		CHECK(130, stat("/null", &st) == 0 && st.st_size == 0 && S_ISCHR(st.st_mode)); /* the file that stands for it has nothing written to it */
+	}
 	CHECK(15, listed("/", "made") == 1 && listed("/", "dir") == 1 && listed("/", "link") == 1);
 	/* a file with no name is not made in a directory layer, which says so as a filesystem that has none does, for the libraries that make a named file and remove it instead */
 	FAILS(16, open("/", O_TMPFILE | O_RDWR, 0600), EOPNOTSUPP);
