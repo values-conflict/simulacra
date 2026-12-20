@@ -100,7 +100,7 @@ jobs:
           - { arch: arm64, go: docker-max-lockdown }
     # arm64 images have no `latest` alias, so that runner is bumped by hand when `ubuntu-latest` moves
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
-    # the tests take two to five minutes: a leg that hangs should cost a few more, not the default six hours
+    # the tests take seven to eleven minutes (nine of them the compat test, under the race detector): a leg that hangs should cost a few more, not the default six hours
     timeout-minutes: 15
     env:
       # Prevent Go from silently upgrading the toolchain when testing the go.mod floor.
@@ -133,18 +133,19 @@ jobs:
 
       - run: mkdir -p "$GOCOVERDIR"
       - name: go test
-        # the race detector does not exist for 32-bit builds
-        run: go test -coverpkg=./... -covermode=atomic ${{ matrix.go != 'docker-386' && '-race' || '' }} -count=1 ./... -args -test.gocoverdir="$GOCOVERDIR"
+        # the race detector does not exist for 32-bit builds; twelve minutes for a package, where Go gives ten: the compat test under the race detector took nine of them on the slowest runner so far, and the timeout is the most that a hang costs
+        run: go test -coverpkg=./... -covermode=atomic ${{ matrix.go != 'docker-386' && '-race' || '' }} -timeout 12m -count=1 ./... -args -test.gocoverdir="$GOCOVERDIR"
 
       - name: go test -tags posix_trap
         # TODO: revisit whether all six matrix entries are necessary once tests grow;
         # this exercises load-bearing platform code that can vary by Go version.
-        run: go test -tags posix_trap -coverpkg=./... -covermode=atomic ${{ matrix.go != 'docker-386' && '-race' || '' }} -count=1 ./... -args -test.gocoverdir="$GOCOVERDIR"
+        run: go test -tags posix_trap -coverpkg=./... -covermode=atomic ${{ matrix.go != 'docker-386' && '-race' || '' }} -timeout 12m -count=1 ./... -args -test.gocoverdir="$GOCOVERDIR"
 
       - name: go test (386)
         # the 32-bit build, run natively on an x86-64 machine (no emulator): what it can supervise of the runner's 64-bit userland it does, and the tests skip the programs it cannot (it refuses a 64-bit image, as it must).  The same tests run whole in a 32-bit container, once there is a leg for that.  No -race: the race detector is 64-bit only, and the docker legs test what the runner's own leg tests.
         if: ${{ matrix.arch == 'amd64' && !startsWith(matrix.go, 'docker-') }}
-        run: GOARCH=386 CGO_ENABLED=0 go test -count=1 ./...
+        # three minutes is four times what it takes: a hang (run 77 had one, in this step, that has not been seen since) is cut short with the stacks of every goroutine, which the job's own timeout does not give
+        run: GOARCH=386 CGO_ENABLED=0 go test -count=1 -timeout 3m ./...
 
       # All smoke steps below are intentionally minimal: they test the simplest observable correctness properties so they run fast and have no external dependencies.
       # As more features land, add trivial new assertions to whichever step is the right home -- keep them one-liners that are obviously correct and obviously catch a real regression.
