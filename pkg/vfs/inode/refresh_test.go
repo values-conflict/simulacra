@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -195,6 +196,26 @@ func TestRefreshKeepsTheLastGoodCopy(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := os.Mkdir(path, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"replaced by a symbolic link to a good file", func(t *testing.T, path string) {
+			other := filepath.Join(filepath.Dir(path), "elsewhere.json")
+			if err := os.WriteFile(other, []byte(uid2), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(other, path); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"replaced by a FIFO", func(t *testing.T, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Mkfifo(path, 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}},

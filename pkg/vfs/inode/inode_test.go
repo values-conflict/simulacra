@@ -628,3 +628,54 @@ func TestPersistFailurePaths(t *testing.T) {
 		t.Error("a non-writable Residual has no problem to have")
 	}
 }
+
+// A Residual is a file of its own, which each save replaces as a whole: a path that has anything else at it (a symbolic link above all, which is read through but would be replaced at the first save, leaving what it points to as it was) is refused at the start, a dangling link as much as one that leads to a good file, and a FIFO is no wait.
+func TestLoadRefusesWhatIsNotARegularFile(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		make func(t *testing.T, dir, path string)
+		want string
+	}{
+		{"a link to a good file", func(t *testing.T, dir, path string) {
+			if err := os.WriteFile(filepath.Join(dir, "real.json"), []byte(`{"version":1}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("real.json", path); err != nil {
+				t.Fatal(err)
+			}
+		}, "symbolic link"},
+		{"a dangling link", func(t *testing.T, dir, path string) {
+			if err := os.Symlink("nothing.json", path); err != nil {
+				t.Fatal(err)
+			}
+		}, "symbolic link"},
+		{"a directory", func(t *testing.T, dir, path string) {
+			if err := os.Mkdir(path, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, "not a regular file"},
+		{"a FIFO", func(t *testing.T, dir, path string) {
+			if err := syscall.Mkfifo(path, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, "not a regular file"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir, path := setupResidual(t, "")
+			tt.make(t, dir, path)
+			r, err := Load(path, true)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Load = %v, %v; want an error that says %q", r, err, tt.want)
+			}
+		})
+	}
+	// and a file that is there is read, and none is the first run's empty one, as before
+	_, path := setupResidual(t, `{"version":1}`)
+	if _, err := Load(path, true); err != nil {
+		t.Errorf("Load of a regular file: %v", err)
+	}
+	_, path = setupResidual(t, "")
+	if r, err := Load(path, true); err != nil || r == nil {
+		t.Errorf("Load of no file: %v, %v", r, err)
+	}
+}

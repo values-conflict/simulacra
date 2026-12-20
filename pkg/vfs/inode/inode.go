@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"os"
@@ -296,14 +297,10 @@ func (r *ResidualRecord) fromDisk() error {
 
 // Load reads and parses the Residual at path.  A missing file yields an empty writable Residual (the normal first-run condition).  A version != 1 (including missing version = 0) is a hard error, as is anything that saving again would not preserve: text that is not valid Unicode, a repeated key, or a field this version does not have, spelled exactly (the json package refuses all of these rather than repairing or dropping them).
 func Load(path string, writable bool) (*Residual, error) {
-	fi, err := os.Stat(path) // before the read, so that a change during it shows up at the next refresh
+	data, fi, err := readResidual(path) // the file's signature is taken before the read, so that a change during it shows up at the next refresh
 	if errors.Is(err, os.ErrNotExist) {
 		return New(path, writable), nil
 	}
-	if err != nil {
-		return nil, fmt.Errorf("read Residual: %w", err)
-	}
-	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read Residual: %w", err)
 	}
@@ -317,6 +314,35 @@ func Load(path string, writable bool) (*Residual, error) {
 	r.sig = sigOf(fi)
 	r.settled = settledAt(now(), r.sig)
 	return r, nil
+}
+
+// notRegular is the error for a Residual path that is not a regular file.  A symbolic link is refused (not followed, and not replaced): the file is read through one, but a save writes a new file and renames it over the path, which would leave the link a file and the target as it was; and a FIFO or a device is a read that waits.  The path of the file itself, which is spelled out where a Residual is asked for, is no trouble to give.
+func notRegular(path string, mode os.FileMode) error {
+	if mode&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symbolic link; a Residual is a file of its own, which each save replaces as a whole, so name the file that it leads to", path)
+	}
+	return fmt.Errorf("%s is not a regular file (it is %s)", path, mode.Type())
+}
+
+// readResidual reads the Residual file at path, and says what it was (taken before the read, from the file that is read).  The open refuses a symbolic link and does not wait for a FIFO, so what is read is the regular file that is at path, whatever is put there meanwhile.
+func readResidual(path string) ([]byte, os.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EMLINK) { // O_NOFOLLOW's answer for a link, a dangling one too
+			return nil, nil, notRegular(path, os.ModeSymlink)
+		}
+		return nil, nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, nil, notRegular(path, fi.Mode())
+	}
+	data, err := io.ReadAll(f)
+	return data, fi, err
 }
 
 // parse reads the contents of a Residual file, refusing anything that saving it again would not preserve.
@@ -384,7 +410,10 @@ func (r *Residual) refreshLocked() {
 	if r.Path == "" {
 		return
 	}
-	fi, err := os.Stat(r.Path)
+	fi, err := os.Lstat(r.Path) // the file itself: a link in its place is a problem, and is not followed
+	if err == nil && !fi.Mode().IsRegular() {
+		err = notRegular(r.Path, fi.Mode())
+	}
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) && !r.onDisk {
 			r.setFileErr(nil) // there never was a file, and there is none now: nothing is wrong, whatever was before
@@ -398,7 +427,7 @@ func (r *Residual) refreshLocked() {
 	if r.settled && sig == r.sig {
 		return
 	}
-	data, err := os.ReadFile(r.Path)
+	data, _, err := readResidual(r.Path)
 	if err != nil {
 		r.settled = false
 		r.setFileErr(fmt.Errorf("read Residual: %w", err))
@@ -821,7 +850,7 @@ func (r *Residual) rewriteLocked() error {
 		return err
 	}
 	// what the file looks like now, which the next refresh compares against; if the stat fails the zero signature matches nothing, so the next refresh looks at the file
-	fi, _ := os.Stat(r.Path)
+	fi, _ := os.Lstat(r.Path)
 	r.disk, r.onDisk = data, true
 	r.sig, r.settled = sigOf(fi), true // trusted at once: the inode is new, and an in-place edit of it within the same timestamp tick, keeping its size, is not worth reading the whole file at every resolution of a write-heavy run
 	return nil

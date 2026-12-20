@@ -218,6 +218,11 @@ jobs:
           [ "$(stat -c %u /tmp/smoke-upper/smoke-x)" = "$(id -u)" ]
           # ... and one that is left alone is the host's own user, as the host says
           [ "$(/tmp/simulacra run --overlay /tmp/smoke-upper sh -c 'touch /smoke-y; stat -c %u:%g /smoke-y' 2>/dev/null)" = "$(id -u):$(id -g)" ]
+          # ... a Residual that is a link is refused, which a save would replace and leave what it points to as it was
+          rm -rf /tmp/smoke-link && mkdir /tmp/smoke-link && ln -s /tmp/smoke-upper/.simulacra-residual.json /tmp/smoke-link/.simulacra-residual.json
+          rc=0
+          /tmp/simulacra run --overlay /tmp/smoke-link true 2>/dev/null || rc=$?
+          [ "$rc" = 125 ]
           # ... which names that are links of one file, one owner for all of them
           [ "$(/tmp/simulacra run --user 0:0 --overlay /tmp/smoke-upper sh -c 'echo x > /smoke-a; ln /smoke-a /smoke-b; chown 7:8 /smoke-b; stat -c "%h %u" /smoke-a' 2>/dev/null)" = '2 7' ]
           # ... and a program that runs is not written, as on Linux
