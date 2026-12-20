@@ -238,6 +238,7 @@ func compare(t *testing.T, name, program, command, base string, args ...string) 
 	}
 	for _, backend := range backends {
 		t.Run(backend.Name(), func(t *testing.T) {
+			t.Parallel() // the backends have a scratch directory each and share nothing: they take the time of the slowest, not of all of them
 			ctx, cancel := within()
 			defer cancel()
 			got, err := backend.Run(ctx, program, args...)

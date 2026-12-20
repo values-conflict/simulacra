@@ -107,7 +107,14 @@ func (s Simulacra) Run(ctx context.Context, program string, args ...string) (Res
 			return Result{}, err
 		}
 		defer os.RemoveAll(dir) //nolint:errcheck // a scratch directory
-		return run(ctx, exec.CommandContext(ctx, s.Binary, append(append(flags, program, filepath.Join(dir, "work")), args...)...))
+		// the host's /tmp is the guest's, and the other backends run at the same time with it under their layers: a name that the program makes there is one that they find (make's jobserver FIFO is /tmp/GMfifo and a process ID, which is the same in each backend), so the guest has a /tmp of its own
+		tmp := filepath.Join(dir, "tmp")
+		if err := os.Mkdir(tmp, 0o700); err != nil {
+			return Result{}, err
+		}
+		cmd := exec.CommandContext(ctx, s.Binary, append(append(flags, program, filepath.Join(dir, "work")), args...)...)
+		cmd.Env = append(os.Environ(), "TMPDIR="+tmp)
+		return run(ctx, cmd)
 	case InMemory:
 		flags = append(flags, "--in-memory")
 	case Directory:
