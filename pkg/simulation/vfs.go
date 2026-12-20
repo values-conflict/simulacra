@@ -251,8 +251,9 @@ func buildBindLayerWith(ms *MountSpec, cfgReadOnly, topmost bool, residualPath s
 	var res *inode.Residual
 	if ms.Residual != ResidualModeOff {
 		writable := !ro && ms.Residual != ResidualModeRO
-		res, err = inode.Load(residualPath, writable) // absent file: empty in-memory Residual (no error)
-		if err != nil {
+		if residualPath == "" {
+			res = inode.New("", writable) // kept in memory, and never written
+		} else if res, err = inode.Load(residualPath, writable); err != nil { // absent file: empty in-memory Residual (no error)
 			b.Close() //nolint:errcheck
 			return vfs.Layer{}, fmt.Errorf("load Residual: %w", err)
 		}

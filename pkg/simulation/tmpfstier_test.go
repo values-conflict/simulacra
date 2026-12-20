@@ -294,13 +294,15 @@ func TestTmpfsDirectoryLayer(t *testing.T) {
 	if len(made) != 3 {
 		t.Fatalf("%d backing directories (%v), want 3", len(made), made)
 	}
-	for i, dir := range made { // mnt-1 and mnt-2 are /owned and /plain, which are written to; mnt-3 is /ro, whose Residual is never
-		// the Residual is beside the directory: a guest that watches the root of its tmpfs would be told of a file in it
-		if _, err := os.Lstat(filepath.Join(dir, ".simulacra-residual.json")); err == nil {
-			t.Errorf("%s has the Residual in it", dir)
-		}
-		if _, err := os.Lstat(dir + ".residual.json"); (err != nil) == (i < 2) {
-			t.Errorf("%s: the Residual beside it: %v", dir, err)
+	// the Residual is in memory and is never written: a file in the directory would be in a guest's watch of its root (and in the quota of a mount), and a file beside it is on a disk where the temporary directory is one
+	var all []string
+	filepath.WalkDir(filepath.Dir(made[0]), func(p string, d os.DirEntry, err error) error { //nolint:errcheck // a listing
+		all = append(all, p)
+		return nil
+	})
+	for _, p := range all {
+		if strings.Contains(filepath.Base(p), "residual") {
+			t.Errorf("%s: the Residual of a tmpfs was written to a file", p)
 		}
 	}
 	if err := v.Close(); err != nil {

@@ -337,8 +337,8 @@ func (b *tmpfsBacking) layer(ms *MountSpec) (vfs.Layer, error) {
 			return b.host.unmount(dir, unix.MNT_DETACH)
 		})
 	}
-	// the Residual is beside the directory and not in it, where a guest that watches the root of its tmpfs would be told of its changes
-	layer, err := buildBindLayerWith(&MountSpec{Type: "bind", Source: dir, Destination: ms.Destination}, ro, false, dir+".residual.json")
+	// the Residual is kept in memory and is never written: a file in the directory would be in a guest's watch of its root, and would take from the quota of a tier-1 mount, and a file beside it is on the disk where the temporary directory is
+	layer, err := buildBindLayerWith(&MountSpec{Type: "bind", Source: dir, Destination: ms.Destination}, ro, false, "")
 	if err != nil {
 		return vfs.Layer{}, err
 	}

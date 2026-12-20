@@ -165,7 +165,7 @@ int main(void) {
 	events(fd, got, sizeof got);
 	CHECK(18, strstr(got, " f]") != NULL && strstr(got, "simulacra") == NULL);
 
-	/* what only the Residual can hold (an owner that the host's user cannot give) is written to a file of the supervisor's a moment later, and a watch of the directory is not told of it */
+	/* what only the Residual can hold (an owner that the host's user cannot give) is kept in memory and is never written, so that a watch of the directory is told of nothing of the supervisor's, however long it waits (a Residual that was flushed would show after its delay of 100 milliseconds) */
 	CHECK(20, creat("/mnt/g", 0600) >= 0 && chown("/mnt/g", 5, 6) == 0);
 	usleep(600 * 1000);
 	events(fd, got, sizeof got);

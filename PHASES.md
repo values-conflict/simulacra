@@ -297,7 +297,7 @@ Implementation -- see DESIGN.md for full specification:
 
 - The tier probes and their order (tier 1: `CAP_SYS_ADMIN` cap-check, then the authoritative real-tmpfs probe; tier 2: `statfs` of `$TMPDIR` and `/tmp` for `TMPFS_MAGIC`, a tmpfs that programs run from; tier 3: always), lazily on the first tmpfs that needs them, each cached for the build of the filesystem (built; there is no daemon mode yet): §Virtual Filesystem → Overlay filesystem → the performance tiers, "Upgrade path -- backing directory selection"
 - Tier 1 mount management: the mount at a path under the supervisor's own private directory, `umount2(MNT_DETACH)` of each when the filesystem is closed (built); the options that the kernel holds are its data, and the owner and mode of the root are the Residual's: §Virtual Filesystem → Overlay filesystem → "Tier 1 mount management"
-- Tier 2 backing directories, one for each mount, with the Residual written beside the directory (not in it, where a watch of the root would be told of it), which is ephemeral like the directory (built): §Virtual Filesystem → Overlay filesystem → "Tier 2 backing directory allocation", "Upgrade path -- Residual"
+- Tier 2 backing directories, one for each mount, with the Residual kept in memory and never written (a file would be in a watch of the root, in a tier-1 mount's quota, or on a disk), since the layer does not outlive the run (built; not settled for the long run, Tianon 2026-12-21): §Virtual Filesystem → Overlay filesystem → "Tier 2 backing directory allocation", "Upgrade path -- Residual"
 - The options that need tier 1 (`mpol=`, `huge=`) are a startup error where it is not available (built): §--mount flag
 
 **Test coverage targets:**
