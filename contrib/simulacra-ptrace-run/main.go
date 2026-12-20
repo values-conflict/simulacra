@@ -38,7 +38,8 @@ func main() {
 	defer cancel()
 
 	// TODO when NewRunCmd() is exported from a dedicated package, replace rt.Run() with a cobra tree mounting NewRunCmd() -- demonstrating BusyBox-style embedding while still omitting Bootstrap()
-	rt := supervisor.New(simulation.Config{})
+	// the guest is the host's own user, as the CLI has it by default: the host's files are its tree, and say nothing else of who it is
+	rt := supervisor.New(simulation.Config{VirtualUID: uint32(os.Geteuid()), VirtualGID: uint32(os.Getegid())})
 	defer rt.Close()
 
 	result, err := rt.Run(ctx, os.Args[1], os.Args[2:]...)

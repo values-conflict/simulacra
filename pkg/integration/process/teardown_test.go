@@ -56,7 +56,7 @@ func TestCancelledSimulationLeavesNothingBehind(t *testing.T) {
 	for i := range 10 {
 		// cancelled at different moments in the guest's startup, which is when the tracer is busiest
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(150+3*i)*time.Millisecond)
-		rt := supervisor.New(simulation.Config{Environ: os.Environ()})
+		rt := supervisor.New(simulation.Config{ReadOnly: true, Environ: os.Environ()})
 		if _, err := rt.Run(ctx, "/bin/sleep", "25"); err != nil {
 			t.Fatal(err)
 		}

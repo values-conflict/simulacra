@@ -12,7 +12,7 @@ import (
 
 func TestTmpfsMountIsAnInMemoryLayer(t *testing.T) {
 	cfg := Config{Mounts: []MountSpec{TmpfsMount("/mnt").WithSize(1<<20).WithMode(0o750).WithOwner(7, 8)}}
-	v, err := BuildVFS(cfg)
+	v, err := BuildVFS(asHost(cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func TestTmpfsMountIsAnInMemoryLayer(t *testing.T) {
 }
 
 func TestDefaultTmpfsRootIsAStickyDirectoryOfRoot(t *testing.T) {
-	v, err := BuildVFS(Config{Mounts: []MountSpec{TmpfsMount("/tmp")}})
+	v, err := BuildVFS(asHost(Config{Mounts: []MountSpec{TmpfsMount("/tmp")}}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestTmpfsFlagsRestrictTheMount(t *testing.T) {
 	spec := TmpfsMount("/t")
 	spec.NoExec, spec.NoSUID, spec.NoDev = true, true, true
 	spec.NoAtime, spec.Relatime = true, true // accepted, as tmpfs options
-	v, err := BuildVFS(Config{Mounts: []MountSpec{spec}})
+	v, err := BuildVFS(asHost(Config{Mounts: []MountSpec{spec}}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +188,7 @@ func TestTheTopmostWritableOverlayIsMadeWhereItIsMissing(t *testing.T) {
 
 func TestShmIsATmpfsUnlessTheUserMountedSomething(t *testing.T) {
 	limit := func(cfg Config) (int64, string, uint32, int) {
-		v, err := BuildVFS(cfg)
+		v, err := BuildVFS(asHost(cfg))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -216,5 +216,53 @@ func TestShmIsATmpfsUnlessTheUserMountedSomething(t *testing.T) {
 	// a read-only simulation still has it to write, as a container with a read-only root does
 	if l, _, _, _ := limit(Config{ReadOnly: true}); l != 64<<20 {
 		t.Errorf("/dev/shm of a read-only simulation = %d bytes", l)
+	}
+}
+
+// asHost is cfg for a guest that is the host's own user, which is who the host's own files say that a guest of them is (BuildVFS refuses another over them, where nothing is layered above to keep what it pretends).
+func asHost(cfg Config) Config {
+	cfg.VirtualUID, cfg.VirtualGID = uint32(os.Geteuid()), uint32(os.Getegid())
+	return cfg
+}
+
+func TestAnotherUserOverTheHostsFilesNeedsALayerOrReadOnly(t *testing.T) {
+	root := Config{} // the zero identity is virtual root
+	if os.Geteuid() == 0 {
+		root.VirtualUID, root.VirtualGID = 1, 1 // the host's own user is root: any other is another
+	}
+	for _, tt := range []struct {
+		name string
+		cfg  func(Config) Config
+		ok   bool
+	}{
+		{"as the host's own user", asHost, true},
+		{"another user, bare", func(c Config) Config { return c }, false},
+		{"another user, read-only", func(c Config) Config { c.ReadOnly = true; return c }, true},
+		{"another user, in memory", func(c Config) Config { c.InMemory = true; return c }, true},
+		{"another user, over a layer of /", func(c Config) Config {
+			c.Mounts = []MountSpec{BindMount(t.TempDir(), "/").AsOverlay()}
+			return c
+		}, true},
+		{"another user, with a base that is not the host's", func(c Config) Config {
+			c.Mounts = []MountSpec{BindMount(t.TempDir(), "/")}
+			return c
+		}, true},
+		{"another user, with a tmpfs elsewhere only", func(c Config) Config {
+			c.Mounts = []MountSpec{TmpfsMount("/tmp")}
+			return c
+		}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			v, err := BuildVFS(tt.cfg(root))
+			if err == nil {
+				v.Close() //nolint:errcheck // a test's
+			}
+			switch {
+			case tt.ok && err != nil:
+				t.Errorf("refused: %v", err)
+			case !tt.ok && (err == nil || !strings.Contains(err.Error(), "--in-memory")):
+				t.Errorf("error = %v, want a refusal that says what to add", err)
+			}
+		})
 	}
 }

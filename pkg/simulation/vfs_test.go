@@ -8,7 +8,7 @@ import (
 
 // TestDirCursorServe checks the merged-directory listing cursor: batch serving within a byte budget, exhaustion, the INT_MAX d_off sentinel on the final entry, refcounting (dup/close), and reclamation at zero refs.
 func TestDirCursorServe(t *testing.T) {
-	s, err := NewSimulation(Config{})
+	s, err := NewSimulation(Config{ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}

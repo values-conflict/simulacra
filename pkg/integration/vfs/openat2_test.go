@@ -132,7 +132,7 @@ func TestOpenat2MatchesKernel(t *testing.T) {
 	if err != nil {
 		t.Skipf("the guest fails on this kernel: %v\n%s", err, native)
 	}
-	simulated := captureStderr(t, simulation.Config{}, binary)
+	simulated := captureStderr(t, simulation.Config{InMemory: true}, binary)
 	want, got := strings.Split(string(native), "\n"), strings.Split(simulated, "\n")
 	if len(want) != len(got) {
 		t.Fatalf("%d lines simulated, %d native:\n%s", len(got), len(want), simulated)

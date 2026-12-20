@@ -29,6 +29,15 @@ type WriteTarget struct {
 	Slash bool
 }
 
+// AfterOpen is what is to be done once the first open of the regular file just made at t has had its way, if there is anything: of a file that a layer with no Residual made with the owner's access (so that the open that made it could use it, as the kernel's own of a file it has just made for the open does), it gives it the mode that the guest asked for (perm), which the host's file is the only one to say.  It is nil where the mode is already what was asked, or a Residual says it.
+func (t *WriteTarget) AfterOpen(perm uint32) func() {
+	ds, ok := t.Store.(*dirStore)
+	if !ok || ds.l.Residual != nil || perm&0o600 == 0o600 || perm&0o7000 != 0 {
+		return nil
+	}
+	return func() { ds.Chmod(t.Rel, perm&0o777) } //nolint:errcheck // the file is the guest's own, made a moment ago: if the host will not, it keeps the owner's access that it was made with
+}
+
 // writableLayer is the index of the layer that guest changes to the mount go to, or EROFS: there is none, or the entry or directory they are about is in a layer above it (which is not changed), or it is not a layer that can be changed.
 func writableLayer(m *Mount, layer int) (int, error) {
 	w := m.WritableIndex()
@@ -58,7 +67,7 @@ func (v *VirtualFS) CreateTarget(vpath string, opts ResolveOpts) (*WriteTarget, 
 	if m != nil && m.DevFS != nil && parent.Synthetic && !parent.Magic { // the synthetic /dev, whose table takes what is made in it
 		return &WriteTarget{Store: devStore{m.DevFS}, Rel: pathWithin(m.Target, vpath), Mount: m, Layer: -1, Parent: parent, Slash: slash}, nil
 	}
-	if m == nil || parent.Synthetic {
+	if m == nil || parent.Synthetic { // coverage exception: an entry that is found has its mount, and a synthetic one is of the devtmpfs, which the case above takes; this keeps an entry of another kind, if one is ever made, from being changed by default
 		return nil, syscall.EROFS
 	}
 	w, err := writableLayer(m, parent.Layer)
@@ -128,7 +137,7 @@ func (v *VirtualFS) FindEntry(vpath string, opts ResolveOpts) (*WriteEntry, erro
 	if entry.Synthetic && m != nil && m.DevFS != nil && !entry.Magic {
 		return v.findDevEntry(entry, vpath, opts)
 	}
-	if entry.Synthetic || entry.Magic || m == nil {
+	if entry.Synthetic || entry.Magic || m == nil { // coverage exception: as in CreateTarget, a guard for an entry of a kind that is not made yet
 		return nil, syscall.EROFS
 	}
 	w, err := writableLayer(m, entry.Layer)
@@ -192,7 +201,7 @@ func (v *VirtualFS) CopyUpEntry(e *WriteEntry, metadataOnly bool) error {
 	if cu, ok := e.Store.(interface {
 		CopyUp(rel string, r *Resolved) error
 	}); ok { // a store that has its own way to make an entry its own
-		if err := cu.CopyUp(e.Rel, r); err != nil {
+		if err := cu.CopyUp(e.Rel, r); err != nil { // coverage exception: the store's own copy failed, which only a failing host (EIO, ENOSPC) shows
 			return err
 		}
 		e.InTree = true

@@ -240,7 +240,7 @@ int main(int argc, char **argv) {
 `
 
 func TestExecHeldPrograms(t *testing.T) {
-	runCGuest(t, simulation.Config{}, memfdGuest)
+	runCGuest(t, simulation.Config{ReadOnly: true}, memfdGuest)
 }
 
 // privateRoot is a configuration whose guest sees only root, and the host's /proc.

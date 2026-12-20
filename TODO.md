@@ -34,9 +34,6 @@
 - (Phase 1) the `pkg/integration/process` package hangs about once in fifty full runs (`TestBroadcastKill`, once; a 600-second hang before that; run alone, it did not in 150 runs), with every supervisor goroutine idle and one `runBPid` for host PID 0, which only `handleForkClone` can make, from a fork event whose message was 0.  A guard now refuses to trace a child with no ID and logs `fork event with no child`; 60 full runs with it did not hang and did not log, which is not enough to say that it is the cause.  What would find it: a CI run that hangs and shows that line (or does not), or a loop of full runs under load with the guard's log kept.  Why would `PTRACE_GETEVENTMSG` say 0 for a fork the kernel reported?  A child killed by `kill(-1, SIGKILL)` before the event is read is the guess.
   - see PHASES.md, Phase 1
 
-- (Phase 4) a bare `simulacra run` has the host's `/` as an implicit base whose mode DESIGN has follow `--read-only`, which is read-write by default, so now that a guest can change a directory of the host, `simulacra run rm ~/file` would delete a real file -- the implicit base is read-only (a layer over it, or `--root /:rw`, takes the writes); keep it so, or follow DESIGN?  (recommend keeping it: a user who wants the host's own files changed says so, and `--root /:rw` is how)
-  - see DESIGN.md §Virtual Filesystem → Writes to a directory layer
-
 - (Phase 5) `SECCOMP_IOCTL_NOTIF_ADDFD` cannot substitute the path of an `open` under `FLAG_CONTINUE` -- keep a `ptrace` stop on syscalls whose paths are substituted?  (The Phase 3 half of this, how a guest gets a descriptor the supervisor holds, is settled: see PHASES.md, Phase 3.)
   - injection could not serve `chdir`, `statfs`, or the extended attribute calls, whose paths are substituted too
   - see PHASES.md, Phase 5 → "Blocking decisions"
@@ -92,14 +89,17 @@
   - synthetic commands might be a good new plugin use case, especially ones that change permissions/privileges before executing, so `sudo` could be fully implemented in terms of a plugin and automatically shadow any in-`PATH` version
   - it would also be interesting if "permissive mode" were a plugin instead, so it doesn't even exist in the core binary's codepaths (feels safer for the security model)
 
-- (Phase 4) a file of a directory layer that a guest holds open and that has lost its name keeps the host's owner and mode (the guest's were recorded by name); a hold on the file by its host inode that keeps them while it is open, as a tree's file has, would do it -- worth building, or is a temporary file's owner never looked at?
-  - see DESIGN.md §Virtual Filesystem → Writes to a directory layer, and `pkg/ptrace/heldname_linux.go`
-
-- (Phase 4) a file that the host user may not read (`/etc/shadow`, `0000`) cannot be changed in an in-memory tree, since the supervisor cannot copy it (the kernel's overlayfs copies with its own rights), which `useradd` and `passwd` run into; a directory layer records the change and opens the host's file, which the host user may not open either -- is a tree that has a file that is only a record (no data) the way, or is it root's to give (Phase 6 capabilities, a helper that is setuid)?
-  - see the `layers` program of the compat test, `unreadable`
-
-- (Phase 4) `O_TMPFILE` in a directory layer is `EOPNOTSUPP`, which the libraries that ask for it (glibc's `tmpfile`, Python's `TemporaryFile`) take as the cue to make a named file and remove it; serve it from the layer when a program is found that does not fall back
-  - see DESIGN.md §Virtual Filesystem → Writes to a directory layer
-
 - (Phase 5, the first with a behavior that differs by kernel version) the UML jobs of the Tier 3 backends, which DESIGN.md names as 5.15 and 6.6: kernel.org publishes UML as source only (`make ARCH=um`, which is also how the kernel's own KUnit tests run), and 5.15 and 5.10 are end of life as of 2026-12 (the longterm kernels are 6.1, 6.6, 6.12 and 6.18); Debian has `user-mode-linux` as one deb of 36 to 41 MB, with its SHA256 in the `Packages` index (6.1 in bookworm, 6.12 in trixie), which CI could fetch and check, as it does Phase 2.875's busybox, with no kernel build, while 6.6 and 6.18 would have to be built (and cached by version).  A UML kernel is an unprivileged process whose root is a disk image or, through hostfs, a host directory (not checked: whether Debian's has hostfs built in).  Which versions, and may CI fetch them from Debian?  Recommended: nothing until a phase has a behavior to compare across versions, then Debian's 6.1 and 6.12 for free, and a built 6.6 only if something falls between them; 5.15 is end of life, so the design's name for it wants replacing
   - see DESIGN.md §Testing Strategy → Backend implementations, and the CI backends lines of PHASES.md
+
+- (Phase 5) `simulation.Config`'s zero identity is virtual root, and the CLI's default is the host's own: an embedder has to spell the host's (`contrib/simulacra-ptrace-run` does), and a `Config{}` over the host's own files is refused as another user's.  Recommended: a way to say "the host's own" that a zero `Config` has (a field, or the zero value meaning it), in the API pass before 1.0
+  - see DESIGN.md §--user flag
+
+- (Phase 4+) what a bare run still refuses of the host's own files, which only a record could say: extended attributes (`user.*` could be written through to the host's file, DESIGN's "write-through for metadata" side quest), and device nodes where the supervisor is root (the host would make one).  The setuid bit stays refused on purpose: the host's file would have it for every user who runs it
+  - the compat test's `bare` backend lists what differs from the kernel (`files_test.go`, `setuidFiles`)
+
+- (Phase 5) a bare `simulacra run ls` prints about forty WARN lines under the default `passthrough+log` (every call without a handler, `read` and `rt_sigaction` among them), which is the first thing anyone sees.  Recommended: pass the calls that need no mediation through without a word, and warn only of what is unclassified; Phase 5's census, which makes `enosys+log` the default, is where the classes are decided
+  - see DESIGN.md §--unknown-syscall
+
+- (Phase 11) `residual=PATH` (DESIGN.md §fakeroot and Permission Virtualization → The Residual, "Future (designed, not built)"): build it when a case needs it, which would be a package's install tree that must stay clean of a Residual, `fakeroot -s`/`-i`, or the host's own `/` with `--user 0:0`
+  - an idea, undecided: a named world, `--world NAME`, that keeps a layer and its Residual together under `$XDG_STATE_HOME/simulacra/worlds/NAME`, explicit and by name where a default store would be hidden state

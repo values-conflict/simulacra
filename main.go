@@ -205,9 +205,9 @@ func (f *runFlags) register(flags *pflag.FlagSet) {
 		"mount, as type=bind,src=DIR,dst=PATH or type=tmpfs,dst=PATH[,size=N][,nr_inodes=N][,mode=OCTAL][,uid=N][,gid=N][,ro][,overlay][,nosuid][,noexec][,nodev] (repeatable, in the order of the layers)")
 	flags.Var(mountFlag{&f.mounts, "--tmpfs", "PATH[:OPTIONS]"}, "tmpfs",
 		"tmpfs at PATH, with the --mount options of type=tmpfs after a colon, comma-separated, as --tmpfs /tmp:size=64MiB,mode=1777 (repeatable)")
-	flags.StringVar(&f.user, "user", "", "virtual identity for the guest as UID:GID (default: 0:0, virtual root)")
+	flags.StringVar(&f.user, "user", "", "identity for the guest as UID:GID (default: the host's own; any other needs a layer to keep what it pretends of the files, --in-memory or --overlay, or --read-only)")
 	flags.BoolVar(&f.inMemory, "in-memory", false, "make the guest's tree writable in memory: a tmpfs over every other layer of /, which what the guest makes goes to, and which nothing of leaves the process")
-	flags.BoolVar(&f.readOnly, "read-only", false, "mount the guest VFS read-only (the phase 2 default for mutations is EROFS regardless)")
+	flags.BoolVar(&f.readOnly, "read-only", false, "make the guest's tree read-only, the host's own files too: a change is refused with EROFS (without it, a bare run changes the host's files)")
 	flags.StringVarP(&f.workdir, "workdir", "w", "", "guest initial working directory (virtual path; resolved through the VFS)")
 	singleValued(flags, "unknown-syscall", "pid", "user", "workdir")
 	// the other tools' name for it: sharing the value makes giving both a duplicate too
@@ -408,11 +408,18 @@ func (f *runFlags) apply(cfg *simulation.Config, host []string) error {
 
 	cfg.InMemory = f.inMemory
 
-	// the zero identity is the default: virtual root
+	// the default identity is the host's own, as every default of a run is the host's (the kernel version, the hostname, the clock, the tree) and a flag is a departure from it
 	if f.user != "" {
 		var err error
 		if cfg.VirtualUID, cfg.VirtualGID, err = parseUser(f.user); err != nil {
 			return err
+		}
+	} else {
+		cfg.VirtualUID, cfg.VirtualGID = uint32(os.Geteuid()), uint32(os.Getegid())
+		if groups, err := os.Getgroups(); err == nil {
+			for _, g := range groups {
+				cfg.SupplementaryGroups = append(cfg.SupplementaryGroups, uint32(g))
+			}
 		}
 	}
 	return nil

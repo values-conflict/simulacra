@@ -81,7 +81,7 @@ func TestTranslation(t *testing.T) {
 }
 
 func TestIdentityNamespace(t *testing.T) {
-	sim, err := NewSimulation(Config{PIDHost: true})
+	sim, err := NewSimulation(Config{ReadOnly: true, PIDHost: true})
 	if err != nil {
 		t.Fatal(err)
 	}

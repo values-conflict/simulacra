@@ -332,7 +332,8 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 		opts.Limits = limits
 	}
 	r, err := ctx.Sim.VFS.Resolve(vpath, opts)
-	made := false // the file is one that this open has just made, which the kernel is only to open
+	made := false        // the file is one that this open has just made, which the kernel is only to open
+	var afterOpen func() // what is to be done once it has been, if its mode is the host's file's to say and the open needed more of it than the guest asked for
 	if err != nil {
 		errno := vfs.ErrnoOf(err)
 		if errno != syscall.ENOENT || flags&unix.O_CREAT == 0 || pathOnly {
@@ -354,7 +355,7 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 		// the kernel's own make and open are one step, so a task that removes the name between this open's making it and its looking at it does not make this one fail: the name is made again (one that is removed as often as that is a few tries, and not a loop to be in for ever)
 		for attempt := 0; ; attempt++ {
 			var createErrno syscall.Errno
-			if made, createErrno = s.createOnHost(ctx, vpath, flags, mode, opts); createErrno != 0 {
+			if made, afterOpen, createErrno = s.createOnHost(ctx, vpath, flags, mode, opts); createErrno != 0 {
 				return fail(createErrno)
 			}
 			if r, err = ctx.Sim.VFS.Resolve(vpath, opts); err == nil {
@@ -420,6 +421,9 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 	if !s.redirectPath(ctx, regs, pathArg, host) {
 		ctx.Sim.ReleaseDirCursor(cursor)
 		return false, guestFlags
+	}
+	if afterOpen != nil {
+		ctx.Thread.OnExit = func(int64) { afterOpen() }
 	}
 	ctx.Thread.PendingOpenRecord = true
 	ctx.Thread.PendingOpenDirCursor = cursor

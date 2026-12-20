@@ -114,7 +114,7 @@ func (s *supervisor) openTemp(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *v
 	case !mayChangeDirectory(opts.Creds, e.Entry):
 		return fail(syscall.EACCES)
 	case e.Mem == nil:
-		// a directory layer's files are the host's, and a file with no name is a host file that has no name for the Residual to record the owner and mode the guest sees against: it would be somebody else's at the host and the supervisor's at once.  What the kernel says of a filesystem that has no such file is what the libraries that ask for one (glibc's tmpfile, Python's TemporaryFile, mkstemp's callers) take as the cue to make a named file and remove it, which the layer takes
+		// a directory layer's files are the host's, and a file with no name is a host file that has no name for the Residual to record the owner and mode the guest sees against: it would be somebody else's at the host and the supervisor's at once.  What the kernel says of a filesystem that has no such file is what the libraries that ask for one (glibc's tmpfile, Python's TemporaryFile, mkstemp's callers) take as the cue to make a named file and remove it, which the layer takes for the answer.  Serving it is left until a program is found that does not fall back (DESIGN.md, "Writes to a directory layer"): it would be the host's `open(O_TMPFILE)` in the layer's directory, with the owner and mode kept by the file's host inode while it is open, until a `linkat` names it.
 		return fail(syscall.EOPNOTSUPP)
 	}
 	creds := opts.Creds

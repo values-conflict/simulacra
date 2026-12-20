@@ -193,9 +193,48 @@ func (s *dirStore) make(rel string, mode, uid, gid uint32, rdev uint64, create f
 	})
 }
 
+// madePerm is the permission bits to make an entry with that the guest is to see with mode.  A layer with a Residual makes it with the owner's access (realPerm) and records what the guest is to see; one with none has only the host's file to say it, and makes the entry with the bits that the guest asked for, as the kernel does.  A regular file is the exception that its first open has to be able to use, which AfterOpen of its WriteTarget puts right.
+func (s *dirStore) madePerm(mode uint32) os.FileMode {
+	if s.l.Residual == nil && mode&unix.S_IFMT != unix.S_IFREG {
+		return os.FileMode(mode & 0o777)
+	}
+	return realPerm(mode)
+}
+
+// idBits is the bits of a file of type mode that make a program run as its owner (or group), which are what only a record could say of one in a layer that has no Residual: the setuid bit, and the setgid bit of anything but a directory (a directory's is the user who owns it to give).
+func idBits(mode uint32) uint32 {
+	if mode&unix.S_IFMT == unix.S_IFDIR {
+		return 0o4000
+	}
+	return 0o6000
+}
+
+// hostFileMode is the mode that the host's own file is to have for one that the guest is to see with mode, in a layer that has no Residual to say the rest of it: the nine bits, and the sticky bit, and the setgid bit of a directory, which the user who owns a directory may give it.  The setuid bit, and the setgid bit of a file, are what only a record could say (a file that another user runs as its owner): Chmod refuses them, and the host's file has one only where it had it already (have, the [idBits] of the file as it is, which a mode that keeps them leaves).
+func hostFileMode(mode, have uint32) os.FileMode {
+	m := os.FileMode(mode & 0o777)
+	if mode&0o1000 != 0 {
+		m |= os.ModeSticky
+	}
+	if mode&0o2000 != 0 && (mode&unix.S_IFMT == unix.S_IFDIR || have&0o2000 != 0) {
+		m |= os.ModeSetgid
+	}
+	if mode&0o4000 != 0 && have&0o4000 != 0 {
+		m |= os.ModeSetuid
+	}
+	return m
+}
+
 func (s *dirStore) Mkdir(rel string, perm, uid, gid uint32) error {
 	mode := unix.S_IFDIR | perm&0o7777
-	return s.make(rel, mode, uid, gid, 0, func() error { return s.l.Backend.Mkdir(rel, realPerm(mode)) })
+	return s.make(rel, mode, uid, gid, 0, func() error {
+		if err := s.l.Backend.Mkdir(rel, s.madePerm(mode)); err != nil {
+			return err
+		}
+		if s.l.Residual == nil && mode&0o3000 != 0 { // os.Root makes a directory with the nine bits, and no more
+			return s.l.Backend.Chmod(rel, hostFileMode(mode, 0))
+		}
+		return nil
+	})
 }
 
 func (s *dirStore) Symlink(target, rel string, uid, gid uint32) error {
@@ -209,9 +248,9 @@ func (s *dirStore) Mknod(rel string, mode uint32, rdev uint64, uid, gid uint32) 
 		mode = unix.S_IFREG | mode&0o7777
 		create = func() error { return s.l.Backend.MknodAsRegular(rel, realPerm(mode)) }
 	case unix.S_IFIFO:
-		create = func() error { return s.l.Backend.Mkfifo(rel, realPerm(mode)) }
+		create = func() error { return s.l.Backend.Mkfifo(rel, s.madePerm(mode)) }
 	case unix.S_IFSOCK:
-		create = func() error { return s.l.Backend.MknodSocket(rel, realPerm(mode)) }
+		create = func() error { return s.l.Backend.MknodSocket(rel, s.madePerm(mode)) }
 	case unix.S_IFCHR, unix.S_IFBLK:
 		// the host's file is a regular one, which the supervisor can make; the record says what it stands for
 		create = func() error { return s.l.Backend.MknodAsRegular(rel, realPerm(mode)) }
@@ -472,9 +511,6 @@ func swapRecords(t *inode.Txn, a, b string, aDir, bDir bool) {
 
 // change changes what the guest sees of the entry at rel: set says how, and real, if there is one, what the host's file is to have done to it.  An entry of a layer below has no file here, so the record of this layer says it all.
 func (s *dirStore) change(rel string, set func(m *meta), real func(m meta) error) error {
-	if s.l.Residual == nil {
-		return syscall.EPERM
-	}
 	return s.l.Backend.Mutate(func() error {
 		hit, err := s.v.lookupComponent(s.m, rel)
 		if err != nil {
@@ -525,12 +561,47 @@ func (s *dirStore) change(rel string, set func(m *meta), real func(m meta) error
 	})
 }
 
+// onHost makes a change to the host's file at rel in a layer that has no Residual (residual=off, and the host's own files that a bare run changes).  The host's file is all there is of the entry, so the change is made to it as asked and the host's answer is the guest's, as the kernel gives it to any task: a user may give its own file a mode, and give it away only where it has the capability to.  An entry of a layer below has no file here to change, and nothing to record the change in.
+func (s *dirStore) onHost(rel string, do func(mode uint32) error) error {
+	return s.l.Backend.Mutate(func() error {
+		hit, err := s.v.lookupComponent(s.m, rel)
+		if err != nil {
+			return err
+		}
+		if hit.Layer != s.w {
+			return syscall.EPERM
+		}
+		return do(hit.Mode)
+	})
+}
+
 func (s *dirStore) Chmod(rel string, perm uint32) error {
+	if s.l.Residual == nil {
+		return s.onHost(rel, func(cur uint32) error {
+			// a bit that only a record could say (hostFileMode) is never given to the host's file; one that the file has already is its own, and a chmod that leaves it (`chmod g+w` of a setuid file) gives nothing that its owner could not
+			have := cur & idBits(cur)
+			if perm&idBits(cur)&^have != 0 {
+				return syscall.EPERM
+			}
+			return s.l.Backend.Chmod(rel, hostFileMode(cur&unix.S_IFMT|perm&0o7777, have))
+		})
+	}
 	return s.change(rel, func(m *meta) { m.mode = m.mode&^0o7777 | perm&0o7777 },
 		func(m meta) error { return s.l.Backend.Chmod(rel, realPerm(m.mode)) })
 }
 
+// hostID is id as the host's calls take one, where -1 leaves the owner or group as it is.
+func hostID(id uint32) int {
+	if id == ^uint32(0) {
+		return -1
+	}
+	return int(id)
+}
+
 func (s *dirStore) Chown(rel string, uid, gid uint32) error {
+	if s.l.Residual == nil {
+		return s.onHost(rel, func(uint32) error { return s.l.Backend.Lchown(rel, hostID(uid), hostID(gid)) })
+	}
 	return s.change(rel, func(m *meta) {
 		if uid != ^uint32(0) {
 			m.uid = uid
@@ -552,7 +623,7 @@ func (s *dirStore) Utimens(rel string, atime, mtime *time.Time) error {
 			return s.l.Backend.Utimens(rel, atime, mtime)
 		}
 		hit, err := s.v.lookupComponent(s.m, rel)
-		if err != nil {
+		if err != nil { // coverage exception: it was there a moment ago (stat, above), and only a task that removes it in between shows otherwise
 			return err
 		}
 		key := s.recordPath(rel, hit)
@@ -716,7 +787,7 @@ func (s *dirStore) Claim(rel string, mode, uid, gid uint32) error {
 			return err
 		}
 		if st.Mode&0o600 != 0o600 && s.mayChange(st) {
-			if err := s.l.Backend.Chmod(rel, os.FileMode(st.Mode&0o777|0o600)); err != nil {
+			if err := s.l.Backend.Chmod(rel, os.FileMode(st.Mode&0o777|0o600)); err != nil { // coverage exception: the host refuses a chmod of a file that it let the supervisor's user stat as its own, which only a host that fails, or a file that goes in between, shows
 				return err
 			}
 			st.Mode |= 0o600

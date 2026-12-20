@@ -9,7 +9,7 @@ import (
 
 func newTestParent(t *testing.T) (*Simulation, *Process) {
 	t.Helper()
-	sim, err := NewSimulation(Config{})
+	sim, err := NewSimulation(Config{ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}

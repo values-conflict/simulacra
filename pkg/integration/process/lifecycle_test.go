@@ -402,6 +402,7 @@ func TestBroadcastKill(t *testing.T) {
 
 func runConfigured(t *testing.T, cfg simulation.Config, fn supervisor.Func) {
 	t.Helper()
+	cfg.ReadOnly = true
 	rt := supervisor.New(cfg)
 	defer rt.Close()
 	result, err := rt.RunRegisteredFunc(context.Background(), fn)
@@ -421,7 +422,7 @@ func TestInitialUlimit(t *testing.T) {
 
 func TestUlimitBeyondPrivilegeFailsStartup(t *testing.T) {
 	supervisable.Require(t, "/bin/true")
-	rt := supervisor.New(simulation.Config{Ulimits: []simulation.UlimitEntry{{Resource: simulation.RLIMIT_NOFILE, Soft: 1 << 40, Hard: 1 << 40}}})
+	rt := supervisor.New(simulation.Config{ReadOnly: true, Ulimits: []simulation.UlimitEntry{{Resource: simulation.RLIMIT_NOFILE, Soft: 1 << 40, Hard: 1 << 40}}})
 	defer rt.Close()
 	if result, err := rt.Run(context.Background(), "/bin/true"); err == nil {
 		t.Fatalf("Run succeeded (%+v), want an error", result)

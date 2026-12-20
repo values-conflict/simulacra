@@ -167,3 +167,26 @@ func TestAWriteThatFailsLaterIsTriedAgain(t *testing.T) {
 		t.Errorf("Problem = %v after the write that worked", err)
 	}
 }
+
+// A file that has become something that is not a Residual is not written over by what waits: the error is the caller's, and the file is as it was found.
+func TestWhatWaitsIsNotWrittenOverAFileThatCannotBeUsed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ResidualFileName)
+	r := New(path, true)
+	r.SetDelay(time.Hour)
+	n := uint32(1)
+	if err := r.Set("/ours", &ResidualRecord{UID: &n}); err != nil { // written
+		t.Fatal(err)
+	}
+	if err := r.Set("/waiting", &ResidualRecord{UID: &n}); err != nil { // waits
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("this is not a Residual"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err == nil {
+		t.Error("what waited was written over a file that is not a Residual, and said it was done")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "this is not a Residual" {
+		t.Errorf("the file is %q, %v after the failed write, want it as it was found", got, err)
+	}
+}

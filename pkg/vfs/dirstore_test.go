@@ -324,6 +324,32 @@ func TestDirStoreExchanges(t *testing.T) {
 	}
 }
 
+// A name that is another name of a file under a directory that is exchanged points to the file where it is now.
+func TestDirStoreExchangeMovesTheLinksUnderAName(t *testing.T) {
+	f := newDirFixture(t)
+	must(t, f.S.Mkdir("/d", 0o755, 5, 5))
+	must(t, f.S.Mknod("/d/f", unix.S_IFREG|0o644, 0, 7, 7))
+	must(t, f.S.Link("/d/f", "/d/f2"))
+	must(t, f.S.Mkdir("/g", 0o755, 5, 5))
+	must(t, f.S.Rename("/d", "/g", unix.RENAME_EXCHANGE))
+	if rec := f.Res.Get("/g/f2"); rec == nil || rec.Link != "/g/f" {
+		t.Errorf("the other name of /d/f, now /g/f2, is %+v, want a link to /g/f, where the file is", rec)
+	}
+}
+
+// A file whose other name the host made (no record points to it) has no record to give when its name goes: it is removed as any file is, and the other name is the host's file.
+func TestDirStoreRemovesAFileThatTheHostLinked(t *testing.T) {
+	f := newDirFixture(t)
+	hostUID, hostGID := hostOwner(t, f.Upper)
+	must(t, f.S.Mknod("/x", unix.S_IFREG|0o644, 0, hostUID, hostGID))
+	must(t, os.Link(filepath.Join(f.Upper, "x"), filepath.Join(f.Upper, "y")))
+	must(t, f.S.Unlink("/x"))
+	f.gone(t, "/x")
+	if r := f.resolve(t, "/y"); nlink(t, r) != 1 {
+		t.Errorf("/y has %d names after /x was removed, want 1", nlink(t, r))
+	}
+}
+
 // hostUID is the owner of what is made in dir.
 func hostUID(t *testing.T, dir string) uint32 {
 	t.Helper()
@@ -978,4 +1004,99 @@ func TestClaimTakesWhatTheKernelMade(t *testing.T) {
 		t.Errorf("/node = %d %o, want the owner and mode the guest sees", r.UID, r.Mode&0o7777)
 	}
 	wantErrno(t, "Claim of nothing", f.S.Claim("/nothing", unix.S_IFSOCK|0o755, 0, 0), syscall.ENOENT)
+}
+
+// A layer with no Residual (residual=off, and the host's own files that a bare run changes) has only the host's file to say what an entry is: a change is made to it, and the host's answer is the guest's, as it is to any task.  What only a record could hold (a setuid bit) is refused, and so is a change of an entry of a layer below, which has no file here.
+func TestDirStoreWithNoResidualChangesTheHostsFile(t *testing.T) {
+	lower, upperDir := t.TempDir(), t.TempDir()
+	layerTree(t, lower)
+	v := buildTestVFS(t, lower, upperDir, nil, nil)
+	s := v.V.storeOf(v.V.MountForPath("/"), 0).(*dirStore)
+	hostUID, hostGID := hostOwner(t, upperDir)
+	must(t, s.Mknod("/f", unix.S_IFREG|0o644, 0, hostUID, hostGID))
+
+	must(t, s.Chmod("/f", 0o600))
+	if fi, err := os.Stat(filepath.Join(upperDir, "f")); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("the host's file is %v, %v, want the mode 0600 that it was given", fi, err)
+	}
+	wantErrno(t, "Chmod to setuid", s.Chmod("/f", 0o4755), syscall.EPERM)
+	wantErrno(t, "Chmod of nothing", s.Chmod("/nothing", 0o600), syscall.ENOENT)
+	wantErrno(t, "Chmod of an entry below", s.Chmod("/file1", 0o600), syscall.EPERM)
+
+	must(t, s.Chown("/f", hostUID, hostGID)) // to itself
+	must(t, s.Chown("/f", ^uint32(0), ^uint32(0)))
+	wantErrno(t, "Chown of an entry below", s.Chown("/file1", hostUID, hostGID), syscall.EPERM)
+	if os.Geteuid() != 0 { // a user gives a file to no one: the host says so
+		wantErrno(t, "Chown to another", s.Chown("/f", hostUID+1, ^uint32(0)), syscall.EPERM)
+	}
+
+	// a directory is given the sticky and setgid bits, as its owner may; a file the sticky one only, since the setgid bit of a file (like the setuid bit) is what another user's run of it would have the owner's rights by
+	defer unix.Umask(unix.Umask(0))
+	must(t, s.Mkdir("/sd", 0o2775, hostUID, hostGID))
+	must(t, s.Mkdir("/td", 0o1777, hostUID, hostGID))
+	for _, tt := range []struct {
+		name string
+		want os.FileMode
+	}{{"sd", os.ModeDir | os.ModeSetgid | 0o775}, {"td", os.ModeDir | os.ModeSticky | 0o777}} {
+		if fi, err := os.Stat(filepath.Join(upperDir, tt.name)); err != nil || fi.Mode() != tt.want {
+			t.Errorf("the host's %s is %v, %v, want %v", tt.name, fi, err, tt.want)
+		}
+	}
+	must(t, s.Chmod("/sd", 0o1755))
+	if fi, err := os.Stat(filepath.Join(upperDir, "sd")); err != nil || fi.Mode() != os.ModeDir|os.ModeSticky|0o755 {
+		t.Errorf("the host's sd is %v, %v, want the sticky bit given and the setgid bit taken", fi, err)
+	}
+	wantErrno(t, "Chmod of a file to setgid", s.Chmod("/f", 0o2755), syscall.EPERM)
+	must(t, s.Chmod("/f", 0o1644))
+
+	// a file that is setuid or setgid on the host (made so by the host's user, outside) keeps the bit through a chmod that leaves it, as `chmod g+w` does, and loses it to one that takes it; a bit that it does not have is never given
+	for _, bit := range []struct {
+		name string
+		mode uint32
+		fm   os.FileMode
+	}{{"setuid", 0o4000, os.ModeSetuid}, {"setgid", 0o2000, os.ModeSetgid}} {
+		host := filepath.Join(upperDir, "f")
+		must(t, os.Chmod(host, 0o755|bit.fm))
+		must(t, s.Chmod("/f", bit.mode|0o775))
+		if fi, err := os.Stat(host); err != nil || fi.Mode() != 0o775|bit.fm {
+			t.Errorf("the host's file is %v, %v after a chmod that keeps the %s bit, want it kept with the new mode", fi, err, bit.name)
+		}
+		must(t, s.Chmod("/f", bit.mode|0o775)) // what it has already
+		must(t, s.Chmod("/f", 0o775))
+		if fi, err := os.Stat(host); err != nil || fi.Mode() != 0o775 {
+			t.Errorf("the host's file is %v, %v after a chmod that takes the %s bit, want it taken", fi, err, bit.name)
+		}
+		wantErrno(t, "Chmod to give back the "+bit.name+" bit", s.Chmod("/f", bit.mode|0o775), syscall.EPERM)
+	}
+
+	// and a regular file that the first open is to use is made with its owner's access, and given the mode that was asked for once it has
+	must(t, s.Mknod("/ro", unix.S_IFREG|0o444, 0, hostUID, hostGID))
+	target := &WriteTarget{Store: s, Rel: "/ro"}
+	after := target.AfterOpen(0o444)
+	if after == nil {
+		t.Fatal("a file of mode 0444 in a layer with no Residual has nothing to be done after its open")
+	}
+	if fi, err := os.Stat(filepath.Join(upperDir, "ro")); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Errorf("the host's ro is %v, %v, want 0644 until its open is done", fi, err)
+	}
+	after()
+	if fi, err := os.Stat(filepath.Join(upperDir, "ro")); err != nil || fi.Mode().Perm() != 0o444 {
+		t.Errorf("the host's ro is %v, %v, want 0444 once its open is done", fi, err)
+	}
+	for name, perm := range map[string]uint32{"the owner's access is there": 0o644, "a setuid bit": 0o4444} {
+		if target.AfterOpen(perm) != nil {
+			t.Errorf("%s: there is something to be done after the open", name)
+		}
+	}
+	if (&WriteTarget{Store: devStore{}}).AfterOpen(0o444) != nil {
+		t.Error("the store of a tree has something to be done after an open")
+	}
+}
+
+// A layer with a Residual says the mode of a file itself, so that nothing is done after the open that made it.
+func TestAfterOpenIsNothingWhereAResidualSaysTheMode(t *testing.T) {
+	f := newDirFixture(t)
+	if (&WriteTarget{Store: f.S, Rel: "/ro"}).AfterOpen(0o444) != nil {
+		t.Error("a layer with a Residual has something to be done after an open")
+	}
 }

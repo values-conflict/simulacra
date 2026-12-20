@@ -15,7 +15,7 @@ import (
 // bookkeeping state.
 func newTestProc(t *testing.T, hostPID int) (*simulation.Simulation, *simulation.Process) {
 	t.Helper()
-	sim, err := simulation.NewSimulation(simulation.Config{})
+	sim, err := simulation.NewSimulation(simulation.Config{ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}

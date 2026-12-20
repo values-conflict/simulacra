@@ -87,7 +87,7 @@ docker run \
     --security-opt no-new-privileges \
     --mount type=bind,src="$PWD/simulacra",dst=/simulacra,ro \
     docker:dind \
-    /simulacra run --user 0:0 -- dockerd
+    /simulacra run --user 0:0 --in-memory -- dockerd
 ```
 
 **Maximal Docker lockdown** (non-root, no capabilities, read-only):
@@ -121,7 +121,7 @@ docker run \
     --security-opt seccomp=<(./simulacra operator seccomp-profile) \
     --mount type=bind,src="$PWD/simulacra",dst=/simulacra,ro \
     docker:dind \
-    /simulacra run --user 0:0 -- dockerd
+    /simulacra run --user 0:0 --in-memory -- dockerd
 ```
 
 With `--cap-add SYS_ADMIN`, Docker's built-in capability-gated seccomp rules allow all namespace creation syscalls -- PID, UTS, IPC, network, and mount namespace isolation all become kernel-enforced.  The simulacra seccomp profile additionally enables full Phase 5 interception (replacing Docker's ERRNO rules for `mount`, `unshare`, and hostname syscalls with `SECCOMP_RET_USER_NOTIF`) and restricts syscalls guests do not legitimately need.  Use `simulacra operator seccomp-profile` to inspect or extract the profile.

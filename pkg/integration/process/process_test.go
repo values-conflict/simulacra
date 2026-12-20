@@ -54,14 +54,14 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// newRT returns a Runtime suitable for integration tests.
-func newRT() *supervisor.Runtime { return supervisor.New(simulation.Config{}) }
+// newRT returns a Runtime suitable for integration tests, with the host's tree read-only, as `--read-only` has it: a run with no flag changes the host's own files, and these tests, which run their guests as the user who runs them (root, on a runner), are not to.
+func newRT() *supervisor.Runtime { return supervisor.New(simulation.Config{ReadOnly: true}) }
 
 // newRTForced returns a Runtime with an explicit MemAccessBackend override,
 // for regression-testing the /proc/PID/mem fallback path regardless of
 // whether the host kernel actually needs it.
 func newRTForced(backend simulation.MemAccessBackend) *supervisor.Runtime {
-	return supervisor.New(simulation.Config{MemAccessBackend: backend})
+	return supervisor.New(simulation.Config{ReadOnly: true, MemAccessBackend: backend})
 }
 
 // hostHasCrossMemAttach reports whether process_vm_readv actually works on

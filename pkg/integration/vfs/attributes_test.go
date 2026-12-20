@@ -106,7 +106,7 @@ func TestResidualAttributes(t *testing.T) {
 	binary := filepath.Join(t.TempDir(), "guest")
 	compileC(t, t.TempDir(), binary, xattrGuest, `-DDIR_="`+dir+`"`)
 	mounts := []simulation.MountSpec{simulation.BindMount(dir, dir).RO()}
-	runGuestProgram(t, simulation.Config{Mounts: mounts}, binary)
+	runGuestProgram(t, simulation.Config{InMemory: true, Mounts: mounts}, binary)
 
 	// as a user whom the recorded owner and mode shut out: user attributes are read with the file's read permission
 	nonroot := filepath.Join(reachable(t, t.TempDir()), "guest")
@@ -118,7 +118,7 @@ int main(void) {
 	WANT(getxattr(DIR_ "/file", "user.recorded", buf, sizeof buf), 0);
 	return 0;
 }`, `-DDIR_="`+dir+`"`)
-	runGuestProgram(t, simulation.Config{Mounts: mounts, VirtualUID: 1000, VirtualGID: 1000}, nonroot)
+	runGuestProgram(t, simulation.Config{InMemory: true, Mounts: mounts, VirtualUID: 1000, VirtualGID: 1000}, nonroot)
 }
 
 // flagsGuest runs against a mount at FLAGGED with noexec, nodev, and nosuid: it holds a program, and a device node the Residual records, and a program with a recorded set-ID bit.
@@ -163,12 +163,12 @@ func TestMountFlags(t *testing.T) {
 	compileC(t, t.TempDir(), binary, flagsGuest, `-DFLAGGED="`+flagged+`"`)
 	spec := simulation.BindMount(flagged, flagged).RO()
 	spec.NoExec, spec.NoDev, spec.NoSUID = true, true, true
-	runGuestProgram(t, simulation.Config{Mounts: []simulation.MountSpec{spec}}, binary)
+	runGuestProgram(t, simulation.Config{InMemory: true, Mounts: []simulation.MountSpec{spec}}, binary)
 
 	// the same, declared by an overlay layer on the mount
 	over := simulation.BindMount(t.TempDir(), flagged).AsOverlay().RO()
 	over.NoExec, over.NoDev = true, true
-	runGuestProgram(t, simulation.Config{Mounts: []simulation.MountSpec{simulation.BindMount(flagged, flagged).RO(), over}}, binary)
+	runGuestProgram(t, simulation.Config{InMemory: true, Mounts: []simulation.MountSpec{simulation.BindMount(flagged, flagged).RO(), over}}, binary)
 
 }
 
@@ -203,7 +203,7 @@ int main(void) {
 		t.Run(tt.name, func(t *testing.T) {
 			spec := simulation.BindMount(dir, dir).RO()
 			spec.NoSUID = tt.noSUID
-			rt := supervisor.New(simulation.Config{Mounts: []simulation.MountSpec{spec}})
+			rt := supervisor.New(simulation.Config{InMemory: true, Mounts: []simulation.MountSpec{spec}})
 			defer rt.Close()
 			result, err := rt.Run(context.Background(), tt.binary)
 			if err != nil {

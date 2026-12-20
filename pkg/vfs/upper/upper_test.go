@@ -184,6 +184,18 @@ func TestMkdirAndUnlink(t *testing.T) {
 	}
 }
 
+// A name whose directory is not there is what the kernel's own rename says of it (ENOENT), whichever of the two names it is.
+func TestRenameFlagsOfNamesWhoseDirectoryIsNotThere(t *testing.T) {
+	b, _ := upper.New(setupLayer(t))
+	defer b.Close()
+	if err := b.RenameFlags("/nodir/a", "/moved", 0); err == nil || !os.IsNotExist(err) {
+		t.Errorf("RenameFlags from a name in no directory = %v, want ENOENT", err)
+	}
+	if err := b.RenameFlags("/file1", "/nodir/moved", 0); err == nil || !os.IsNotExist(err) {
+		t.Errorf("RenameFlags to a name in no directory = %v, want ENOENT", err)
+	}
+}
+
 func TestRenameAndSymlink(t *testing.T) {
 	b, _ := upper.New(setupLayer(t))
 	defer b.Close()

@@ -166,23 +166,28 @@ jobs:
           /tmp/simulacra run sh -c 'sleep 60 >/dev/null 2>&1 & exit 3' 2>/dev/null || rc=$?
           [ "$rc" = 3 ]
 
-          # Phase 2 (VFS): the guest's UID is the *virtual* one, in both directions -- 0:0 must not fall through to the host identity, and a non-root identity must not fall through to root (or to the host).
-          [ "$(/tmp/simulacra run id 2>/dev/null)" = 'uid=0(root) gid=0(root) groups=0(root)' ]
+          # Phase 2 (VFS): the guest's UID is the *virtual* one, in both directions -- 0:0 must not fall through to the host identity, and a non-root identity must not fall through to root (or to the host).  Left alone, it is the host's own
+          [ "$(/tmp/simulacra run sh -c 'id -u; id -g' 2>/dev/null | tr '\n' ' ')" = "$(id -u) $(id -g) " ]
+          [ "$(/tmp/simulacra run --user 0:0 --read-only id 2>/dev/null)" = 'uid=0(root) gid=0(root) groups=0(root)' ]
           # the numbers only: a name is whatever the host's name service says of one (on the runners, `id` shows 1234 and 5678 as names, too), which is not the simulation's to decide
-          [ "$(/tmp/simulacra run --user 1234:5678 sh -c 'id -u; id -g; id -G' 2>/dev/null | tr '\n' ' ')" = '1234 5678 5678 ' ]
+          [ "$(/tmp/simulacra run --user 1234:5678 --read-only sh -c 'id -u; id -g; id -G' 2>/dev/null | tr '\n' ' ')" = '1234 5678 5678 ' ]
+          # another user over the host's own files, which it could change, is refused: they have nowhere to keep what it pretends
+          rc=0
+          /tmp/simulacra run --user 1234:5678 true 2>/dev/null || rc=$?
+          [ "$rc" = 125 ]
 
           # Phase 2 (VFS): /dev is the synthetic devtmpfs, whose listing no host /dev matches, and its devices take writes though the tree is read-only
           [ "$(/tmp/simulacra run ls /dev 2>/dev/null | tr '\n' ' ')" = 'console fd full kmsg mapper mqueue net null ptmx pts random shm stderr stdin stdout tty urandom zero ' ]
           [ "$(/tmp/simulacra run sh -c 'echo x >/dev/null && echo through | cat /dev/stdin' 2>/dev/null)" = through ]
-          # the tree cannot be changed, and says so the way a read-only mount does
-          [ "$(/tmp/simulacra run sh -c 'mkdir -p /tmp && ! touch /tmp/new && echo refused' 2>/dev/null)" = refused ]
+          # the tree cannot be changed when it is asked to be read-only, and says so the way a read-only mount does
+          [ "$(/tmp/simulacra run --read-only sh -c 'mkdir -p /tmp && ! touch /tmp/new && echo refused' 2>/dev/null)" = refused ]
 
           # Phase 2 (VFS): an overlay's files are read where the host has none
           mkdir -p /tmp/smoke-overlay
           echo overlaid >/tmp/smoke-overlay/simulacra-smoke
           [ "$(/tmp/simulacra run --overlay /tmp/smoke-overlay:ro cat /simulacra-smoke 2>/dev/null)" = overlaid ]
           # and a file opened to be read cannot be written by reopening the descriptor through /proc, however often
-          [ "$(/tmp/simulacra run sh -c 'exec 3</tmp/smoke-overlay/simulacra-smoke 4</proc/self/fd/3; echo x 2>/dev/null >>/proc/self/fd/4 || echo refused' 2>/dev/null)" = refused ]
+          [ "$(/tmp/simulacra run --read-only sh -c 'exec 3</tmp/smoke-overlay/simulacra-smoke 4</proc/self/fd/3; echo x 2>/dev/null >>/proc/self/fd/4 || echo refused' 2>/dev/null)" = refused ]
           [ "$(cat /tmp/smoke-overlay/simulacra-smoke)" = overlaid ]
 
           # Phase 2 (VFS): the supervisor runs scripts' interpreters itself, and must name the script as the kernel would
@@ -205,21 +210,31 @@ jobs:
           # ... a FIFO in it carries what is written to it
           [ "$(/tmp/simulacra run --in-memory sh -c 'mkfifo /tmp/smoke-fifo; echo through > /tmp/smoke-fifo & cat /tmp/smoke-fifo' 2>/dev/null)" = through ]
           # ... and a guest that is root makes (and removes) a tmpfs of its own with the real mount and umount
-          [ "$(/tmp/simulacra run sh -c 'mount -t tmpfs -o size=4k tmpfs /mnt && echo mounted > /mnt/f && cat /mnt/f && umount /mnt && ls /mnt | wc -l' 2>/dev/null | tr '\n' ' ')" = 'mounted 0 ' ]
+          [ "$(/tmp/simulacra run --user 0:0 --in-memory sh -c 'mount -t tmpfs -o size=4k tmpfs /mnt && echo mounted > /mnt/f && cat /mnt/f && umount /mnt && ls /mnt | wc -l' 2>/dev/null | tr '\n' ' ')" = 'mounted 0 ' ]
 
           # Phase 4 (writes): a guest that is root makes a file in a directory of the host, which is the runner's as far as the host says, and root's as far as the guest sees
           rm -rf /tmp/smoke-upper
-          [ "$(/tmp/simulacra run --overlay /tmp/smoke-upper sh -c 'touch /smoke-x; ls -l /smoke-x' 2>/dev/null | awk '{print $3, $4}')" = 'root root' ]
+          [ "$(/tmp/simulacra run --user 0:0 --overlay /tmp/smoke-upper sh -c 'touch /smoke-x; ls -l /smoke-x' 2>/dev/null | awk '{print $3, $4}')" = 'root root' ]
           [ "$(stat -c %u /tmp/smoke-upper/smoke-x)" = "$(id -u)" ]
+          # ... and one that is left alone is the host's own user, as the host says
+          [ "$(/tmp/simulacra run --overlay /tmp/smoke-upper sh -c 'touch /smoke-y; stat -c %u:%g /smoke-y' 2>/dev/null)" = "$(id -u):$(id -g)" ]
           # ... which names that are links of one file, one owner for all of them
-          [ "$(/tmp/simulacra run --overlay /tmp/smoke-upper sh -c 'echo x > /smoke-a; ln /smoke-a /smoke-b; chown 7:8 /smoke-b; stat -c "%h %u" /smoke-a' 2>/dev/null)" = '2 7' ]
+          [ "$(/tmp/simulacra run --user 0:0 --overlay /tmp/smoke-upper sh -c 'echo x > /smoke-a; ln /smoke-a /smoke-b; chown 7:8 /smoke-b; stat -c "%h %u" /smoke-a' 2>/dev/null)" = '2 7' ]
           # ... and a program that runs is not written, as on Linux
           [ "$(/tmp/simulacra run --overlay /tmp/smoke-upper sh -c 'cp /bin/sh /smoke-sh; /smoke-sh -c "sleep 5; :" & sleep 1; cp /bin/true /smoke-sh 2>&1 | grep -c "Text file busy"; kill %1 2>/dev/null; wait' 2>/dev/null | head -1)" = 1 ]
           # ... the shared memory of POSIX is a tmpfs, and the synthetic /dev takes a node
           [ "$(/tmp/simulacra run sh -c 'echo shm > /dev/shm/smoke; cat /dev/shm/smoke' 2>/dev/null)" = shm ]
-          [ "$(/tmp/simulacra run sh -c 'mknod /dev/smoke c 1 3 && ls -l /dev/smoke' 2>/dev/null | cut -c1)" = c ]
-          # ... and a bare run still changes nothing of the host's
-          [ "$(/tmp/simulacra run sh -c 'touch /tmp/smoke-bare 2>&1 | grep -c "Read-only"' 2>/dev/null)" = 1 ]
+          [ "$(/tmp/simulacra run --user 0:0 --in-memory sh -c 'mknod /dev/smoke c 1 3 && ls -l /dev/smoke' 2>/dev/null | cut -c1)" = c ]
+          # ... and a bare run has the host's own files as its tree, which it changes unless it is --read-only
+          rm -f /tmp/smoke-bare
+          [ "$(/tmp/simulacra run sh -c 'echo made > /tmp/smoke-bare; cat /tmp/smoke-bare' 2>/dev/null)" = made ]
+          [ "$(cat /tmp/smoke-bare)" = made ]
+          # ... and gives a mode to the host's own file, as the host does
+          [ "$(/tmp/simulacra run sh -c 'chmod 600 /tmp/smoke-bare; stat -c %a /tmp/smoke-bare' 2>/dev/null)" = 600 ]
+          [ "$(stat -c %a /tmp/smoke-bare)" = 600 ]
+          rm -f /tmp/smoke-bare
+          [ "$(/tmp/simulacra run --read-only sh -c 'touch /tmp/smoke-bare 2>&1 | grep -c "Read-only"' 2>/dev/null)" = 1 ]
+          [ ! -e /tmp/smoke-bare ]
 
           # Phase 2 (VFS): --root confines the guest, so a command that is only on the host is not found
           mkdir -p /tmp/empty-root

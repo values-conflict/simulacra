@@ -48,7 +48,7 @@ var fnNamespaces = supervisor.RegisterFunc("proc/namespaces", func() error {
 })
 
 func TestNamespaceSyscallsRefused(t *testing.T) {
-	rt := supervisor.New(simulation.Config{UnknownSyscall: simulation.UnknownSyscallPassthrough})
+	rt := supervisor.New(simulation.Config{ReadOnly: true, UnknownSyscall: simulation.UnknownSyscallPassthrough})
 	defer rt.Close()
 	result, err := rt.RunRegisteredFunc(context.Background(), fnNamespaces)
 	if err != nil || result.ExitCode != 0 {

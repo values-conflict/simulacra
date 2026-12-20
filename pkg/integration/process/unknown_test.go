@@ -75,7 +75,7 @@ func TestUnknownSyscallPolicy(t *testing.T) {
 			logged := captureLog(t)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
-			rt := supervisor.New(simulation.Config{UnknownSyscall: tt.policy})
+			rt := supervisor.New(simulation.Config{ReadOnly: true, UnknownSyscall: tt.policy})
 			defer rt.Close()
 			// a dynamically linked program, whose loader needs syscalls nothing has classified yet
 			result, err := rt.Run(ctx, "/bin/true")

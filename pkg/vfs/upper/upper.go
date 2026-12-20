@@ -171,9 +171,9 @@ func (b *DirBackend) Link(old, new string) error {
 	return b.root.Link(b.normalize(old), b.normalize(new))
 }
 
-// Chmod sets the permission bits of the file at p, which is not a symbolic link.  Only the nine bits of the owner, group and others are the host file's to have: what the guest sees besides them (setuid, setgid, sticky) is the Residual's.
+// Chmod sets the permission bits of the file at p, which is not a symbolic link.  The nine bits of the owner, group and others are the host file's to have, and so are the sticky, setgid and setuid bits of a caller that passes them: a layer with a Residual never does (what the guest sees of those is the Residual's), and one with none passes the bits of a directory, which are no one's gain but its owner's, and the ones that a file has already.
 func (b *DirBackend) Chmod(p string, perm os.FileMode) error {
-	return b.root.Chmod(b.normalize(p), perm&0o777)
+	return b.root.Chmod(b.normalize(p), perm&(0o777|os.ModeSticky|os.ModeSetgid|os.ModeSetuid))
 }
 
 // Lchown gives the file at p, a symbolic link itself and not what it leads to, an owner and a group (-1 leaves one as it is).  The host lets only a privileged user give a file to another.

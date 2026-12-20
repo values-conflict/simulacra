@@ -96,7 +96,7 @@ func TestKillRemainingGuestsReleasesAGuestStoppedAtItsExit(t *testing.T) {
 			started <- outcome{pid: pid, err: err}
 			return
 		}
-		sim, err := simulation.NewSimulation(simulation.Config{})
+		sim, err := simulation.NewSimulation(simulation.Config{ReadOnly: true})
 		if err != nil {
 			started <- outcome{pid: pid, err: err}
 			return

@@ -66,7 +66,7 @@ func TestRaisingAHardLimitNeedsVirtualRoot(t *testing.T) {
 		"a virtual non-root raising a root's limit is refused first":      {1000, 0, syscall.EPERM},
 		"a virtual root raising a non-root's limit goes on":               {0, 1000, syscall.ESRCH},
 	} {
-		sim, err := simulation.NewSimulation(simulation.Config{})
+		sim, err := simulation.NewSimulation(simulation.Config{ReadOnly: true})
 		if err != nil {
 			t.Fatal(err)
 		}

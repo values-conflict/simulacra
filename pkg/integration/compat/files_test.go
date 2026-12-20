@@ -53,6 +53,10 @@ var walkSource string
 
 // knownDifferences are the things a program sees differently on simulacra than on the real kernel, which are not yet put right: for each program, and each backend, the label of what it printed, and why.  A label that is here and no longer differs fails the test, so that the list says what is true.
 var knownDifferences = map[string]map[string]map[string]string{
+	// what a bare run refuses of the host's own files, which nothing keeps a record of
+	"files": {
+		"bare": setuidFiles(),
+	},
 	"fds": {
 		"in-memory":       inBoth(),
 		"directory-layer": without(inBoth(), "fstat-dir-removed"), // a directory of a directory layer has a host directory to ask
@@ -61,6 +65,7 @@ var knownDifferences = map[string]map[string]map[string]string{
 	"procs": {
 		"in-memory":       initHasNoParent(),
 		"directory-layer": initHasNoParent(),
+		"bare":            initHasNoParent(),
 	},
 	// what a layer over another is, which a copy of the tree on the host is not: these are the ways that an overlay differs from the filesystem it is over, and the ones of the supervisor not being the host's root
 	"layers": {
@@ -81,6 +86,19 @@ func unlessRoot(m map[string]string) map[string]string {
 		return nil
 	}
 	return m
+}
+
+// setuidFiles are the setuid bits that a bare run does not give a file: the host's own file would have the bit for every user who runs it, as its owner (a trap that a guest could set for the user it runs as), and only a record says it for the guest alone, which a bare run has none of.
+func setuidFiles() map[string]string {
+	const why = "a setuid bit is refused (EPERM) on the host's own file, where a Residual would say it for the guest alone"
+	return map[string]string{
+		"chmod-setuid-file":    why,
+		"a-setuid":             why,
+		"a-setuid-after-write": why,
+		"a-setuid-after-chown": why,
+		"tree ./a":             why,
+		"tree ./ha":            why,
+	}
 }
 
 func initHasNoParent() map[string]string {
@@ -199,7 +217,11 @@ func compare(t *testing.T, name, program, command, base string, args ...string) 
 	}
 	wantLabels, want := observations(t, "the host", real.Stdout)
 
-	for _, backend := range []Backend{Simulacra{Binary: command, Layer: InMemory, Base: base}, Simulacra{Binary: command, Layer: Directory, Base: base}} {
+	backends := []Backend{Simulacra{Binary: command, Layer: InMemory, Base: base}, Simulacra{Binary: command, Layer: Directory, Base: base}}
+	if base == "" { // a bare run has the host's tree, and no tree of its own to be the base
+		backends = append(backends, Simulacra{Binary: command, Layer: Bare})
+	}
+	for _, backend := range backends {
 		t.Run(backend.Name(), func(t *testing.T) {
 			ctx, cancel := within()
 			defer cancel()

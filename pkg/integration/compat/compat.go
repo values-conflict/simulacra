@@ -66,7 +66,7 @@ type Simulacra struct {
 	Binary string
 	// Base, if it is set, is the directory that is the root of the guest's tree (--root) under the layer, with the program in it as [BaseProgram], which is given "/" as its first argument.
 	Base string
-	// Layer is where the program's files are: InMemory is a tmpfs over the host's tree, and Directory is a directory of the host (made for the run) over it, which is where the Residual keeps what the host's files cannot.
+	// Layer is where the program's files are: InMemory is a tmpfs over the host's tree, Directory is a directory of the host (made for the run) over it, which is where the Residual keeps what the host's files cannot, and Bare is no layer at all, the host's own files changed as they are (by the user that the command has by default, the host's own).
 	Layer Layer
 }
 
@@ -76,21 +76,38 @@ type Layer int
 const (
 	InMemory Layer = iota
 	Directory
+	Bare
 )
 
 func (s Simulacra) Name() string {
-	if s.Layer == Directory {
+	switch s.Layer {
+	case Directory:
 		return "directory-layer"
+	case Bare:
+		return "bare"
 	}
 	return "in-memory"
 }
 
 func (s Simulacra) Run(ctx context.Context, program string, args ...string) (Result, error) {
-	flags := []string{"run", "--unknown-syscall=passthrough", "--user", strconv.Itoa(os.Getuid()) + ":" + strconv.Itoa(os.Getgid())}
+	flags := []string{"run", "--unknown-syscall=passthrough"}
+	if s.Layer != Bare { // the default is the host's own, which is what a bare run is to be shown with
+		flags = append(flags, "--user", strconv.Itoa(os.Getuid())+":"+strconv.Itoa(os.Getgid()))
+	}
 	if s.Base != "" { // the layers are over it, and a later one is the upper
 		flags = append(flags, "--root", s.Base)
 	}
 	switch s.Layer {
+	case Bare:
+		if s.Base != "" {
+			return Result{}, errors.New("a bare run has the host's tree, and no base of its own")
+		}
+		dir, err := os.MkdirTemp("", "compat-bare-")
+		if err != nil {
+			return Result{}, err
+		}
+		defer os.RemoveAll(dir) //nolint:errcheck // a scratch directory
+		return run(ctx, exec.CommandContext(ctx, s.Binary, append(append(flags, program, filepath.Join(dir, "work")), args...)...))
 	case InMemory:
 		flags = append(flags, "--in-memory")
 	case Directory:

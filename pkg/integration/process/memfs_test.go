@@ -18,7 +18,7 @@ import (
 
 // tmpfsConfig is a simulation with an in-memory tmpfs at /mnt, over the host's tree.
 func tmpfsConfig() simulation.Config {
-	return simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/mnt")}}
+	return simulation.Config{ReadOnly: true, Mounts: []simulation.MountSpec{simulation.TmpfsMount("/mnt")}} // the host's tree is read-only: a run that is not asked to is one that changes it
 }
 
 // A file made in an in-memory tmpfs is an ordinary one to the guest: opened, written, read, mapped, and stat, with the offset of each open its own, though its data is the supervisor's and the guest's kernel does every one of those on a descriptor it was given.

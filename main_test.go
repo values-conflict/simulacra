@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -126,7 +127,7 @@ func TestUserFlag(t *testing.T) {
 		args     []string
 		uid, gid uint32
 	}{
-		{nil, 0, 0}, // virtual root, whoever runs simulacra
+		{nil, uint32(os.Geteuid()), uint32(os.Getegid())}, // the host's own, whoever runs simulacra
 		{[]string{"--user", "1000:1001"}, 1000, 1001},
 		{[]string{"--user", "4294967295:0"}, 4294967295, 0},
 	}

@@ -24,7 +24,7 @@ var root = creds(0, 0)
 // tmpfsVFS is the host's tree with a tmpfs at /mnt (and an in-memory layer over all of it when overAll), and the tree of the tmpfs, for making what the ops are to meet.
 func tmpfsVFS(t *testing.T, overAll bool) (*vfs.VirtualFS, *mem.Backend) {
 	t.Helper()
-	v, err := simulation.BuildVFS(simulation.Config{InMemory: overAll, Mounts: []simulation.MountSpec{simulation.TmpfsMount("/mnt")}})
+	v, err := simulation.BuildVFS(simulation.Config{ReadOnly: true, InMemory: overAll, Mounts: []simulation.MountSpec{simulation.TmpfsMount("/mnt")}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +249,7 @@ func overHost(t *testing.T) (v *vfs.VirtualFS, tree *mem.Backend, host string) {
 		t.Fatal(err)
 	}
 	var err error
-	v, err = simulation.BuildVFS(simulation.Config{InMemory: true, Mounts: []simulation.MountSpec{simulation.BindMount(host, "/")}})
+	v, err = simulation.BuildVFS(simulation.Config{ReadOnly: true, InMemory: true, Mounts: []simulation.MountSpec{simulation.BindMount(host, "/")}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -367,7 +367,7 @@ func ptr(t time.Time) *time.Time { return &t }
 
 // Opening for write and making a file are where the guest first meets the layers below: the same tree answers.
 func TestRemovingWhatOnlyAnotherTreeHas(t *testing.T) {
-	v, err := simulation.BuildVFS(simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/a")}})
+	v, err := simulation.BuildVFS(simulation.Config{ReadOnly: true, Mounts: []simulation.MountSpec{simulation.TmpfsMount("/a")}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,7 +386,7 @@ func TestNoOpIsUnserved(t *testing.T) {
 
 // Two tmpfs mounts are two filesystems: nothing is linked or renamed from one to the other.
 func TestTwoTreesAreTwoFilesystems(t *testing.T) {
-	v, err := simulation.BuildVFS(simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/a"), simulation.TmpfsMount("/b")}})
+	v, err := simulation.BuildVFS(simulation.Config{ReadOnly: true, Mounts: []simulation.MountSpec{simulation.TmpfsMount("/a"), simulation.TmpfsMount("/b")}})
 	if err != nil {
 		t.Fatal(err)
 	}

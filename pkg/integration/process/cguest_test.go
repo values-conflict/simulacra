@@ -100,6 +100,7 @@ func runCGuestIn(t *testing.T, cfg simulation.Config, program string) {
 		t.Fatalf("cannot compile the C guest: %v\n%s", err, out)
 	}
 	supervisable.Require(t, binary)
+	cfg.ReadOnly = true // a run that is not asked to changes the host's own files, and these are tests
 	rt := supervisor.New(cfg)
 	defer rt.Close()
 	result, err := rt.Run(context.Background(), binary)

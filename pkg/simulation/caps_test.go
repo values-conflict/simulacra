@@ -32,7 +32,7 @@ func TestRuntimeCapsSaysWhatTheSupervisorHas(t *testing.T) {
 
 func TestForceCapsIsWhatTheSimulationHas(t *testing.T) {
 	forced := RuntimeCaps{IsUID0: true, Effective: 1 << unix.CAP_CHOWN}
-	sim, err := NewSimulation(Config{ForceCaps: &forced})
+	sim, err := NewSimulation(Config{ReadOnly: true, ForceCaps: &forced})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func TestForceCapsIsWhatTheSimulationHas(t *testing.T) {
 	if sim.Caps != forced || !sim.Caps.Has(unix.CAP_CHOWN) || sim.Caps.Has(unix.CAP_FOWNER) {
 		t.Errorf("Caps = %+v, want what was forced", sim.Caps)
 	}
-	plain, err := NewSimulation(Config{})
+	plain, err := NewSimulation(Config{ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -241,7 +241,7 @@ func TestDescriptorsCannotChangeTheTree(t *testing.T) {
 	os.Stdin, os.Stdout = input, output
 	defer func() { os.Stdin, os.Stdout = stdin, stdout }()
 	// the Residual is the directory's: bind it onto itself
-	runGuestProgram(t, simulation.Config{Mounts: []simulation.MountSpec{simulation.BindMount(dir, dir).RO()}}, binary)
+	runGuestProgram(t, simulation.Config{ReadOnly: true, Mounts: []simulation.MountSpec{simulation.BindMount(dir, dir).RO()}}, binary) // read-only, the host's tree under it too: the descriptors are of files of the host
 
 	content, err := os.ReadFile(victim)
 	if err != nil {

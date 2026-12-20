@@ -8,6 +8,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // setupResidual creates a temp dir with a Residual file if content is non-empty.
@@ -294,6 +295,17 @@ func TestMerge(t *testing.T) {
 	}
 	if (&ResidualRecord{DevType: &dt}).Merge(&ResidualRecord{}).DevType == nil {
 		t.Error("base-only device fields must survive a nil-field merge")
+	}
+
+	// the times the guest sees and the first name of a hard link carry over as copies: a later change to the source is not the merged record's
+	at, mt := time.Unix(10, 5), time.Unix(20, 7)
+	src := &ResidualRecord{Atime: &at, Mtime: &mt, Link: "/first"}
+	merge6 := (&ResidualRecord{}).Merge(src)
+	if merge6.Atime == nil || !merge6.Atime.Equal(at) || merge6.Mtime == nil || !merge6.Mtime.Equal(mt) || merge6.Link != "/first" {
+		t.Errorf("times and link merge = %+v", merge6)
+	}
+	if merge6.Atime == src.Atime || merge6.Mtime == src.Mtime {
+		t.Error("the merged times are the source's own, not copies")
 	}
 
 	// xattr map allocation: base has no xattrs, src does (the map must be created, not nil-dereferenced)

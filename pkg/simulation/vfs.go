@@ -69,14 +69,18 @@ func BuildVFS(cfg Config) (*vfs.VirtualFS, error) {
 		}
 	}
 
-	// implicit passthrough base: the host root is the lower layer when the user gave no base at /.  Nobody asked for the host's own files to be changed, so the guest does not change them: a layer over it (--overlay, --in-memory) takes the changes, and --root / says otherwise
+	// implicit passthrough base: the host root is the base when the user gave no base at /.  Its mode is the run's (--read-only makes it read-only, and it is read-write otherwise, as a chroot of it would be); a layer over it (--overlay, --in-memory) is the one that takes the changes, and the base is then its lower layer.  The host's own files are not a directory to keep a Residual in, and nothing is pretended of them: the guest is the host's own user, as the host's files say, so the layer has no Residual and a change is the host's to make or refuse (a guest that is anyone else is refused below, unless a layer is there to take what it pretends)
 	if !hasBaseRoot {
-		readOnly := true
 		d := byDst["/"]
 		if d == nil {
-			byDst["/"] = &dstMounts{base: &MountSpec{Type: "bind", Source: "/", Destination: "/", ReadOnly: &readOnly}}
+			byDst["/"] = &dstMounts{base: &MountSpec{Type: "bind", Source: "/", Destination: "/", Residual: ResidualModeOff}}
 		} else if d.base == nil {
-			d.base = &MountSpec{Type: "bind", Source: "/", Destination: "/", ReadOnly: &readOnly}
+			d.base = &MountSpec{Type: "bind", Source: "/", Destination: "/", Residual: ResidualModeOff}
+		}
+		// the guest of a tree that it changes is who the tree says it is: another identity is a pretence, which needs a place to be kept
+		if len(byDst["/"].overlays) == 0 && !cfg.ReadOnly && (cfg.VirtualUID != uint32(os.Geteuid()) || cfg.VirtualGID != uint32(os.Getegid())) {
+			return nil, fmt.Errorf("the guest is %d:%d, and the host's own files, which it may change, say only that it is the host's own user (%d:%d): they have nowhere to keep what a guest only pretends of them; add a layer for that (--in-memory, --overlay DIR), make the tree read-only (--read-only), or run as the host's own user",
+				cfg.VirtualUID, cfg.VirtualGID, os.Geteuid(), os.Getegid())
 		}
 	}
 

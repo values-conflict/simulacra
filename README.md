@@ -12,7 +12,7 @@ The goal is to make this work correctly, with no special outer privileges, no ho
 docker run --user 1000:1000 --security-opt no-new-privileges \
     --mount type=bind,src="$PWD/simulacra",dst=/simulacra,ro \
     docker:dind \
-    /simulacra run --user 0:0 -- dockerd
+    /simulacra run --user 0:0 --in-memory -- dockerd
 ```
 
 ## Library API

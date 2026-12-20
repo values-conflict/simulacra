@@ -95,8 +95,8 @@ func TestSetIDChangesTheVirtualIdentity(t *testing.T) {
 		source string
 		cfg    simulation.Config
 	}{
-		{"root", setIDGuest, simulation.Config{SupplementaryGroups: []uint32{4, 20}, Mounts: []simulation.MountSpec{simulation.TmpfsMount("/work")}}},
-		{"user", setIDUserGuest, simulation.Config{VirtualUID: 1000, VirtualGID: 1000}},
+		{"root", setIDGuest, simulation.Config{InMemory: true, SupplementaryGroups: []uint32{4, 20}, Mounts: []simulation.MountSpec{simulation.TmpfsMount("/work")}}},
+		{"user", setIDUserGuest, simulation.Config{InMemory: true, VirtualUID: 1000, VirtualGID: 1000}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -141,5 +141,5 @@ int main(void) {
 func TestDirectorySharedUnderCloneFS(t *testing.T) {
 	binary := filepath.Join(t.TempDir(), "guest")
 	compileC(t, t.TempDir(), binary, sharedDirectoryGuest)
-	runGuestProgram(t, simulation.Config{}, binary)
+	runGuestProgram(t, simulation.Config{ReadOnly: true}, binary)
 }
