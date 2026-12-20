@@ -55,7 +55,11 @@ var walkSource string
 var knownDifferences = map[string]map[string]map[string]string{
 	// what a bare run refuses of the host's own files, which nothing keeps a record of
 	"files": {
-		"bare": setuidFiles(),
+		"bare": merge(setuidFiles(), onlyRoot(map[string]string{
+			"mknod-char-device": deviceNodes,
+			"tree ./cdev":       deviceNodes,
+			"tree ./ro/l":       "the file of ./a (a root links it into a directory that it may not write to, which a user may not, so that only root has the name), whose mode is the setuid difference's: a refused chmod is refused whole, 755 and all",
+		})),
 	},
 	"fds": {
 		"in-memory":       inBoth(),
@@ -87,6 +91,17 @@ func unlessRoot(m map[string]string) map[string]string {
 	}
 	return m
 }
+
+// onlyRoot is the differences that only a root has: what the host lets it do, which a bare run refuses of the host's own files, where a user is refused by the host as well (the docker-default leg of CI is where this runs).
+func onlyRoot(m map[string]string) map[string]string {
+	if os.Getuid() != 0 {
+		return nil
+	}
+	return m
+}
+
+// deviceNodes is why a bare run does not make a device node, which the host does for a root: a device is an identity that only a record can keep for a file, and a bare run keeps none.
+const deviceNodes = "a device node is refused (EPERM) in a layer with no Residual, which is what keeps its device; the host makes it for a root, and refuses a user as well"
 
 // setuidFiles are the setuid bits that a bare run does not give a file: the host's own file would have the bit for every user who runs it, as its owner (a trap that a guest could set for the user it runs as), and only a record says it for the guest alone, which a bare run has none of.
 func setuidFiles() map[string]string {
