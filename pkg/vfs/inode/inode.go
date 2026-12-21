@@ -187,7 +187,7 @@ type Residual struct {
 	Writable bool
 
 	mu      sync.Mutex
-	entries map[string]*ResidualRecord
+	entries *records
 
 	// disk is the file's content as last read or written, when onDisk
 	disk   []byte
@@ -235,7 +235,7 @@ func New(path string, writable bool) *Residual {
 	return &Residual{
 		Path:     path,
 		Writable: writable,
-		entries:  make(map[string]*ResidualRecord),
+		entries:  newRecords(nil),
 	}
 }
 
@@ -310,7 +310,7 @@ func Load(path string, writable bool) (*Residual, error) {
 	}
 
 	r := New(path, writable)
-	r.entries, r.disk, r.onDisk = entries, data, true
+	r.entries, r.disk, r.onDisk = newRecords(entries), data, true
 	r.sig = sigOf(fi)
 	r.settled = settledAt(now(), r.sig)
 	return r, nil
@@ -444,13 +444,13 @@ func (r *Residual) refreshLocked() {
 		return
 	}
 	for p := range r.pending { // what has not been written is still the change of this Residual, over what others did
-		if rec, ok := r.entries[p]; ok {
+		if rec, ok := r.entries.lookup(p); ok {
 			entries[p] = rec
 		} else {
 			delete(entries, p)
 		}
 	}
-	r.entries, r.disk, r.onDisk = entries, data, true
+	r.entries, r.disk, r.onDisk = newRecords(entries), data, true
 	r.setFileErr(nil)
 	slog.Info("Residual changed on disk; adopted", "path", r.Path)
 }
@@ -496,14 +496,14 @@ func PathOf(layerDir string) string { return filepath.Join(layerDir, ResidualFil
 func (r *Residual) Get(p string) *ResidualRecord {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.entries[p]
+	return r.entries.get(p)
 }
 
 // Has reports whether p has an entry (even an all-nil one).
 func (r *Residual) Has(p string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	_, ok := r.entries[p]
+	_, ok := r.entries.lookup(p)
 	return ok
 }
 
@@ -521,7 +521,7 @@ func (r *Residual) Update(p string, fn func(cur *ResidualRecord) *ResidualRecord
 		return err
 	}
 	defer release()
-	return r.storeLocked(p, fn(r.entries[p].clone()))
+	return r.storeLocked(p, fn(r.entries.get(p).clone()))
 }
 
 // Remove deletes p's entry and persists.  Removing a non-existent key is a no-op (but still persists, for write-lock hygiene under concurrent siblings).
@@ -538,7 +538,7 @@ func (t *Txn) Get(p string) *ResidualRecord {
 	if rec, ok := t.pending[p]; ok {
 		return rec
 	}
-	return t.r.entries[p]
+	return t.r.entries.get(p)
 }
 
 // Set makes rec the record for p; nil deletes it.
@@ -549,17 +549,43 @@ func (t *Txn) Edit(p string, fn func(cur *ResidualRecord) *ResidualRecord) {
 	t.pending[p] = fn(t.Get(p).clone())
 }
 
-// Under returns, in order, the paths that have a record as the change stands and are p or below it.
+// Under returns, in order, the paths that have a record as the change stands and are p or below it.  What it costs is what it finds, and not the records of the layer: the ones that the layer has are walked to from p, and the ones that the change has set are looked at, which are few.
 func (t *Txn) Under(p string) []string {
+	out := t.r.entries.under(p)
+	if len(t.pending) == 0 {
+		return out
+	}
+	prefix := p + "/"
+	in := func(k string) bool { return k == p || p == "/" && k != "/" || strings.HasPrefix(k, prefix) }
+	kept := out[:0]
+	for _, k := range out {
+		if rec, ok := t.pending[k]; !ok || rec != nil {
+			kept = append(kept, k)
+		}
+	}
+	added := false
+	for k, rec := range t.pending {
+		if _, had := t.r.entries.lookup(k); rec != nil && !had && in(k) {
+			kept = append(kept, k)
+			added = true
+		}
+	}
+	if added {
+		sort.Strings(kept)
+	}
+	return kept
+}
+
+// Links returns, in order, the paths whose record as the change stands is another name of a file (it has a Link), which a rename and a removal look through for the names that point to what they move or take away; there are few of them, where there may be many records.
+func (t *Txn) Links() []string {
 	var out []string
-	in := func(k string) bool { return k == p || p == "/" && k != "/" || strings.HasPrefix(k, p+"/") }
-	for k := range t.r.entries {
-		if rec, ok := t.pending[k]; in(k) && (!ok || rec != nil) {
+	for k := range t.r.entries.links {
+		if rec, ok := t.pending[k]; !ok || rec != nil && rec.Link != "" {
 			out = append(out, k)
 		}
 	}
 	for k, rec := range t.pending {
-		if _, had := t.r.entries[k]; rec != nil && !had && in(k) {
+		if _, had := t.r.entries.links[k]; rec != nil && rec.Link != "" && !had {
 			out = append(out, k)
 		}
 	}
@@ -593,20 +619,20 @@ func (r *Residual) Transact(fn func(t *Txn) error) error {
 	}
 	saved := make(map[string]previous, len(t.pending))
 	for p, rec := range t.pending {
-		old, had := r.entries[p]
+		old, had := r.entries.lookup(p)
 		saved[p] = previous{old, had}
 		if rec == nil {
-			delete(r.entries, p)
+			r.entries.del(p)
 		} else {
-			r.entries[p] = rec
+			r.entries.put(p, rec)
 		}
 	}
 	if err := r.persistLocked(slices.Collect(maps.Keys(t.pending))...); err != nil {
 		for p, s := range saved {
 			if s.had {
-				r.entries[p] = s.rec
+				r.entries.put(p, s.rec)
 			} else {
-				delete(r.entries, p)
+				r.entries.del(p)
 			}
 		}
 		return err
@@ -634,19 +660,19 @@ func (r *Residual) storeLocked(p string, rec *ResidualRecord) error {
 			return err // this record's fault alone: others can still be written
 		}
 	}
-	previous, had := r.entries[p]
+	previous, had := r.entries.lookup(p)
 	if rec == nil {
-		delete(r.entries, p)
+		r.entries.del(p)
 	} else {
-		r.entries[p] = rec
+		r.entries.put(p, rec)
 	}
 	err := r.persistLocked(p)
 	switch {
 	case err == nil:
 	case had:
-		r.entries[p] = previous
+		r.entries.put(p, previous)
 	default:
-		delete(r.entries, p)
+		r.entries.del(p)
 	}
 	return err
 }
@@ -697,7 +723,7 @@ func (r *Residual) XattrSet(p, name string, value []byte) error {
 func (r *Residual) XattrGet(p, name string) (value []byte, present bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	rec := r.entries[p]
+	rec := r.entries.get(p)
 	if rec == nil || rec.Xattrs == nil {
 		return nil, false
 	}
@@ -709,7 +735,7 @@ func (r *Residual) XattrGet(p, name string) (value []byte, present bool) {
 func (r *Residual) XattrNames(p string) []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	rec := r.entries[p]
+	rec := r.entries.get(p)
 	if rec == nil || rec.Xattrs == nil {
 		return nil
 	}
@@ -786,8 +812,8 @@ func (r *Residual) armLocked() {
 func (r *Residual) Entries() map[string]*ResidualRecord {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make(map[string]*ResidualRecord, len(r.entries))
-	for k, v := range r.entries {
+	out := make(map[string]*ResidualRecord, len(r.entries.byPath))
+	for k, v := range r.entries.byPath {
 		out[k] = v
 	}
 	return out
@@ -870,8 +896,8 @@ func lockDir(dir string) (unlock func()) {
 
 // marshalLocked renders the Residual as JSON: "version" first, then all path keys in ascending byte order (deterministic, jq --sort-keys compatible).  A nil slice must be written as null: as an xattr value it is a whiteout, which "" would turn into an empty attribute.
 func (r *Residual) marshalLocked() ([]byte, error) {
-	file := residualFile{Version: ResidualVersion, Entries: make(map[string]*ResidualRecord, len(r.entries))}
-	for p, rec := range r.entries {
+	file := residualFile{Version: ResidualVersion, Entries: make(map[string]*ResidualRecord, len(r.entries.byPath))}
+	for p, rec := range r.entries.byPath {
 		if utf8.ValidString(p) {
 			file.Entries[p] = rec.forDisk()
 			continue

@@ -305,7 +305,7 @@ func takeOver(t *inode.Txn, victim string) {
 		return
 	}
 	var names []string
-	for _, p := range t.Under("/") {
+	for _, p := range t.Links() {
 		if other := t.Get(p); other != nil && other.Link == victim {
 			names = append(names, p)
 		}
@@ -460,7 +460,7 @@ func (s *dirStore) Rename(oldRel, newRel string, flags uint32) error {
 				return
 			}
 			// the names that pointed to what moved point to where it is
-			for _, p := range t.Under("/") {
+			for _, p := range t.Links() {
 				if rec := t.Get(p); rec != nil && (rec.Link == oldRel || strings.HasPrefix(rec.Link, oldRel+"/")) {
 					t.Edit(p, func(cur *inode.ResidualRecord) *inode.ResidualRecord {
 						cur.Link = newRel + strings.TrimPrefix(cur.Link, oldRel)
@@ -494,7 +494,7 @@ func swapRecords(t *inode.Txn, a, b string, aDir, bDir bool) {
 	for p, rec := range moved {
 		t.Set(p, rec)
 	}
-	for _, p := range t.Under("/") {
+	for _, p := range t.Links() {
 		if rec := t.Get(p); rec != nil && rec.Link != "" {
 			t.Edit(p, func(cur *inode.ResidualRecord) *inode.ResidualRecord {
 				switch {

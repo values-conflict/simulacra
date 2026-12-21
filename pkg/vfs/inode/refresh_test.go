@@ -133,7 +133,7 @@ func TestRefreshTrustsASignatureOnlyOnceSettled(t *testing.T) {
 	}
 
 	// from here a refresh does not read the file at all: what it would adopt is not there
-	r.entries["/marker"] = &ResidualRecord{}
+	r.entries.put("/marker", &ResidualRecord{})
 	r.Refresh()
 	if !r.Has("/marker") {
 		t.Error("an unchanged, settled file was read again")
@@ -389,7 +389,7 @@ func TestOwnWritesAreNotReadBack(t *testing.T) {
 	if !r.settled {
 		t.Fatal("a file we have just written is not trusted by its signature")
 	}
-	r.entries["/marker"] = &ResidualRecord{}
+	r.entries.put("/marker", &ResidualRecord{})
 	r.Refresh()
 	if !r.Has("/marker") {
 		t.Error("a file we had just written was read back")

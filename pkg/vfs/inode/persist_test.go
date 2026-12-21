@@ -229,7 +229,7 @@ func TestFailedPersistRestoresTheRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.entries["/unwritable"] = unencodable() // cannot be written, so nothing can
+	r.entries.put("/unwritable", unencodable()) // cannot be written, so nothing can
 	if err := r.Set("/a", &ResidualRecord{UID: uintp(2)}); err == nil {
 		t.Fatal("expected a failure")
 	}
@@ -294,7 +294,7 @@ func TestUnencodableStateIsNotWritten(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.entries["/unwritable"] = unencodable()
+	r.entries.put("/unwritable", unencodable())
 	if err := r.Save(); !errors.Is(err, syscall.EIO) {
 		t.Errorf("Save = %v, want EIO", err)
 	}

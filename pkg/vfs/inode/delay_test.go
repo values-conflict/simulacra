@@ -190,3 +190,16 @@ func TestWhatWaitsIsNotWrittenOverAFileThatCannotBeUsed(t *testing.T) {
 		t.Errorf("the file is %q, %v after the failed write, want it as it was found", got, err)
 	}
 }
+
+// Closing a Residual that has nothing waiting, or that is not written at all, writes nothing and is not an error.
+func TestCloseWithNothingWaiting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ResidualFileName)
+	for name, r := range map[string]*Residual{"writable": New(path, true), "in memory": New("", true), "read-only": New(path, false)} {
+		if err := r.Close(); err != nil {
+			t.Errorf("%s: Close = %v", name, err)
+		}
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("the file exists after closing Residuals that had no changes: %v", err)
+	}
+}
