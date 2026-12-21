@@ -1,13 +1,20 @@
 package inode
 
 import (
+	"bytes"
 	"fmt"
 	"maps"
 	"math/rand"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/go-json-experiment/json"
 )
 
 // scanUnder is what Under was before the index: every record looked at, which is the answer that the index has to give.
@@ -150,5 +157,139 @@ func TestTransactThatFailsLeavesTheIndexAsItWas(t *testing.T) {
 	}
 	if _, ok := r.entries.links["/a/b"]; !ok {
 		t.Error("the link of /a/b is not in the index after the change failed")
+	}
+}
+
+// oracleMarshal is how the file was made before the text of each record was kept: the whole document encoded at once, which the file that is made from the kept text has to be the same as, byte for byte.
+func oracleMarshal(r *Residual) ([]byte, error) {
+	file := residualFile{Version: ResidualVersion, Entries: make(map[string]*ResidualRecord, len(r.entries.byPath))}
+	for p, rec := range r.entries.byPath {
+		if utf8.ValidString(p) {
+			file.Entries[p] = rec.forDisk()
+			continue
+		}
+		if file.Raw == nil {
+			file.Raw = make(map[string]*ResidualRecord)
+		}
+		file.Raw[rawName(p)] = rec.forDisk()
+	}
+	return json.Marshal(file, json.Deterministic(true), json.FormatNilSliceAsNull(true))
+}
+
+func TestFileFromKeptTextIsTheFileMadeAtOnce(t *testing.T) {
+	pool := []string{"/", "/a", "/a/b", "/a/b-c", "/a-b", "/é", "/\uFF5E", "/😀", "/z", "/with\"quote", "/ctrl\x01", "/tab\tname", "/a\xff", "/a\xfe/b", "/\xc3", "/a/b/c/d"}
+	rng := rand.New(rand.NewSource(7))
+	record := func() *ResidualRecord {
+		rec := &ResidualRecord{}
+		if rng.Intn(2) == 0 {
+			rec.UID, rec.GID = uintp(uint32(rng.Intn(5))), uintp(uint32(rng.Intn(5)))
+		}
+		if rng.Intn(3) == 0 {
+			rec.Xattrs = map[string][]byte{"user.a": []byte("x"), "user.gone": nil}
+			if rng.Intn(2) == 0 {
+				rec.Xattrs["user.\xff"] = []byte("raw name")
+			}
+		}
+		if rng.Intn(4) == 0 {
+			rec.Link = "/a"
+		}
+		if rng.Intn(5) == 0 {
+			rec.Whiteout = true
+		}
+		if rec.Empty() {
+			rec.Opaque = true
+		}
+		return rec
+	}
+	r := New("", true)
+	for i := 0; i < 1500; i++ {
+		p := pool[rng.Intn(len(pool))]
+		switch rng.Intn(5) {
+		case 0:
+			r.Remove(p) //nolint:errcheck // in memory
+		case 1:
+			r.Transact(func(tx *Txn) error { //nolint:errcheck // in memory
+				tx.Set(p, record())
+				tx.Set(pool[rng.Intn(len(pool))], nil)
+				return nil
+			})
+		default:
+			r.Set(p, record()) //nolint:errcheck // in memory
+		}
+		if rng.Intn(4) != 0 && i%50 != 49 {
+			continue // the text is kept over several changes, and asked for only some of the time
+		}
+		r.mu.Lock()
+		got, err1 := r.marshalLocked()
+		want, err2 := oracleMarshal(r)
+		r.mu.Unlock()
+		if err1 != nil || err2 != nil {
+			t.Fatalf("step %d: %v, %v", i, err1, err2)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("step %d:\n got %s\nwant %s", i, got, want)
+		}
+	}
+	// what is written is what is read back
+	back, err := parse(marshaled(t, r))
+	if err != nil || len(back) != len(r.entries.byPath) {
+		t.Errorf("parse of what was written: %v, %d records, want %d", err, len(back), len(r.entries.byPath))
+	}
+}
+
+func marshaled(t *testing.T, r *Residual) []byte {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b, err := r.marshalLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// Asking for the paths in order is the same whether they were sorted all at once or merged in a few at a time.
+func TestPathsInOrderAfterChanges(t *testing.T) {
+	rng := rand.New(rand.NewSource(3))
+	s := newRecords(nil)
+	for i := 0; i < 3000; i++ {
+		p := fmt.Sprintf("/d%d/f%d", rng.Intn(30), rng.Intn(30))
+		if rng.Intn(3) == 0 {
+			s.del(p)
+		} else {
+			s.put(p, &ResidualRecord{})
+		}
+		if rng.Intn(7) == 0 {
+			got := s.paths()
+			want := slices.Sorted(maps.Keys(s.byPath))
+			if !slices.Equal(got, want) {
+				t.Fatalf("step %d: paths = %v, want %v", i, got, want)
+			}
+		}
+	}
+}
+
+// BenchmarkFlush is what a flush costs when a few records have changed since the last, for layers of different sizes: the text of the others is kept, so it is the copying of them and the write that remain.
+func BenchmarkFlush(b *testing.B) {
+	for _, n := range []int{1000, 10000, 100000} {
+		b.Run(fmt.Sprintf("records=%d", n), func(b *testing.B) {
+			r := New(filepath.Join(b.TempDir(), ResidualFileName), true)
+			r.SetDelay(time.Hour) // the changes wait for Save
+			for i := 0; i < n; i++ {
+				r.Set(fmt.Sprintf("/d%d/f%d", i/100, i), &ResidualRecord{UID: uintp(0), GID: uintp(0)}) //nolint:errcheck // the first one is written, the rest wait
+			}
+			if err := r.Save(); err != nil {
+				b.Fatal(err)
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				for k := 0; k < 10; k++ {
+					r.Set(fmt.Sprintf("/d%d/f%d", (i+k)%(n/100), (i+k)%n), &ResidualRecord{UID: uintp(uint32(i))}) //nolint:errcheck // waits for Save
+				}
+				if err := r.Save(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

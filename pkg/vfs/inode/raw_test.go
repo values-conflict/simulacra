@@ -74,3 +74,18 @@ func TestEveryRecordThatIsWrittenCanBeRead(t *testing.T) {
 		t.Errorf("reloaded = %v, want %v", again.Entries(), r.Entries())
 	}
 }
+
+// A record of a name that is not UTF-8 that the format cannot write fails the write as any other does, and is the same the next time.
+func TestRawRecordThatCannotBeWritten(t *testing.T) {
+	r := New(filepath.Join(t.TempDir(), ResidualFileName), true)
+	r.entries.put("/caf\xe9", unencodable())
+	if err := r.Save(); err == nil {
+		t.Error("a record that the format cannot hold was written")
+	}
+	r.mu.Lock()
+	_, err := r.marshalLocked()
+	r.mu.Unlock()
+	if err == nil {
+		t.Error("the second try wrote it")
+	}
+}

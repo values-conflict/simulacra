@@ -3,6 +3,9 @@ package inode
 import (
 	"sort"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/go-json-experiment/json"
 )
 
 // records is the records of a Residual by path, and an index of what is below a path, so that the records under a directory are found by walking down to them and not by looking at every record of the layer: a create asks for them (to clear what was recorded of the name before), and with every record looked at that is n of work for each of n creates, which took a third of the time of a run that made 40,000 files.
@@ -14,11 +17,18 @@ type records struct {
 
 	// links is the paths whose record says that the name is another name of a file (Link is not empty), which what a rename or a removal has to look through, and which there are few of
 	links map[string]struct{}
+
+	// What the file is made of, kept from one write to the next so that a write costs what has changed, and the copying of the rest, and not the encoding of every record again (a flush of 100,000 records was 150 milliseconds of encoding, with the lock that every path resolution takes held): the text of the file for each path that is UTF-8 (its name and its record, as they are written), those paths in order as of the last time they were asked for, and the ones that came or went since.  The paths that are not UTF-8 are the file's "raw" member, which there are few of, and are encoded each time.
+	member  map[string][]byte
+	order   []string
+	ordered bool
+	moved   map[string]struct{}
+	raw     map[string]struct{}
 }
 
 // newRecords makes the index of m, which it keeps and which nothing else may change.
 func newRecords(m map[string]*ResidualRecord) *records {
-	s := &records{byPath: m, below: make(map[string]map[string]struct{}), links: make(map[string]struct{})}
+	s := &records{byPath: m, below: make(map[string]map[string]struct{}), links: make(map[string]struct{}), member: make(map[string][]byte), moved: make(map[string]struct{}), raw: make(map[string]struct{})}
 	if s.byPath == nil {
 		s.byPath = make(map[string]*ResidualRecord)
 	}
@@ -26,6 +36,9 @@ func newRecords(m map[string]*ResidualRecord) *records {
 		s.attach(p)
 		if rec.Link != "" {
 			s.links[p] = struct{}{}
+		}
+		if !utf8.ValidString(p) {
+			s.raw[p] = struct{}{}
 		}
 	}
 	return s
@@ -83,7 +96,12 @@ func (s *records) lookup(p string) (*ResidualRecord, bool) {
 func (s *records) put(p string, rec *ResidualRecord) {
 	if _, had := s.byPath[p]; !had {
 		s.attach(p)
+		s.moved[p] = struct{}{}
+		if !utf8.ValidString(p) {
+			s.raw[p] = struct{}{}
+		}
 	}
+	delete(s.member, p)
 	s.byPath[p] = rec
 	if rec.Link != "" {
 		s.links[p] = struct{}{}
@@ -99,6 +117,9 @@ func (s *records) del(p string) {
 	}
 	delete(s.byPath, p)
 	delete(s.links, p)
+	delete(s.member, p)
+	delete(s.raw, p)
+	s.moved[p] = struct{}{}
 	s.detach(p)
 }
 
@@ -120,4 +141,68 @@ func (s *records) under(p string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// paths is the paths that are UTF-8, in byte order, which is the order that the file has them in.  What came or went since the last time is merged into the order that was kept, so that it costs the walk through them and the sorting of what changed, and not the sorting of them all.
+func (s *records) paths() []string {
+	if !s.ordered {
+		s.order = s.order[:0]
+		for p := range s.byPath {
+			if _, raw := s.raw[p]; !raw {
+				s.order = append(s.order, p)
+			}
+		}
+		sort.Strings(s.order)
+		s.ordered = true
+		clear(s.moved)
+		return s.order
+	}
+	if len(s.moved) == 0 {
+		return s.order
+	}
+	var adds []string
+	for p := range s.moved {
+		_, there := s.byPath[p]
+		_, raw := s.raw[p]
+		if there && !raw {
+			adds = append(adds, p)
+		}
+	}
+	sort.Strings(adds)
+	merged := make([]string, 0, len(s.order)+len(adds))
+	i, j := 0, 0
+	for {
+		for i < len(s.order) {
+			if _, moved := s.moved[s.order[i]]; !moved {
+				break
+			}
+			i++ // gone, or in adds again
+		}
+		switch {
+		case i == len(s.order) && j == len(adds):
+			s.order = merged
+			clear(s.moved)
+			return s.order
+		case j == len(adds) || i < len(s.order) && s.order[i] < adds[j]:
+			merged = append(merged, s.order[i])
+			i++
+		default:
+			merged = append(merged, adds[j])
+			j++
+		}
+	}
+}
+
+// text is what the file has for p, which has to be a path that is UTF-8 and has a record: its name and its record, as they are written.
+func (s *records) text(p string) ([]byte, error) {
+	if b, ok := s.member[p]; ok {
+		return b, nil
+	}
+	b, err := json.Marshal(map[string]*ResidualRecord{p: s.byPath[p].forDisk()}, json.Deterministic(true), json.FormatNilSliceAsNull(true))
+	if err != nil {
+		return nil, err
+	}
+	b = b[1 : len(b)-1] // without the braces of the object that it was made in
+	s.member[p] = b
+	return b, nil
 }

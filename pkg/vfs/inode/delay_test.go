@@ -203,3 +203,38 @@ func TestCloseWithNothingWaiting(t *testing.T) {
 		t.Errorf("the file exists after closing Residuals that had no changes: %v", err)
 	}
 }
+
+// A write that takes long is followed by a long wait, whatever delay was asked for: a layer of a million records written every 100 milliseconds would be written all the time.
+func TestAWriteThatTakesLongIsFollowedByALongWait(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ResidualFileName)
+	r := New(path, true)
+	r.SetDelay(10 * time.Millisecond)
+	n := uint32(1)
+	if err := r.Set("/first", &ResidualRecord{UID: &n}); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.wait(); got < 10*time.Millisecond {
+		t.Errorf("wait = %v, which is less than the delay", got)
+	}
+	r.mu.Lock()
+	r.cost = 30 * time.Millisecond // as if the file were large, and the disk slow
+	r.mu.Unlock()
+	if got, want := r.wait(), 300*time.Millisecond; got != want {
+		t.Fatalf("wait = %v after a write of 30ms, want %v", got, want)
+	}
+	start := time.Now()
+	if err := r.Set("/later", &ResidualRecord{UID: &n}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // ten times the delay, and a third of the wait
+	if got := writesOf(r); got != 1 {
+		t.Errorf("the file was written %d times in the first 100ms, want the one write and no more: the wait is 300ms", got)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for writesOf(r) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if took := time.Since(start); writesOf(r) != 2 || took < 250*time.Millisecond {
+		t.Errorf("the change was written after %v (%d writes), want it after the wait, which is 300ms", took, writesOf(r))
+	}
+}

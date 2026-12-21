@@ -223,7 +223,7 @@ func buildTmpfsLayer(ms *MountSpec) (vfs.Layer, error) {
 // defaultShmSize is the size of the tmpfs at /dev/shm that the guest has unless it was given one, which is what Docker gives a container.
 const defaultShmSize = 64 << 20
 
-// residualDelay is how long a layer's Residual keeps a change back to write it with the others that come: every write replaces the whole file, so a program that makes thousands of files (an install, an extraction) would otherwise write it thousands of times, and its cost grows with the square of the count (3000 files took 14 seconds).  The first change after a quiet time is written at once, so that a Residual that cannot be written fails that change, and a crash loses what was made in the last 100 milliseconds.
+// residualDelay is how long a layer's Residual keeps a change back to write it with the others that come: every write replaces the whole file, so a program that makes thousands of files (an install, an extraction) would otherwise write it thousands of times, and its cost grows with the square of the count (3000 files took 14 seconds).  The first change after a quiet time is written at once, so that a Residual that cannot be written fails that change, and a crash loses what was made in this long, or in ten times what a write took if that is longer (a large layer, a slow disk: see `inode.Residual.SetDelay`).
 const residualDelay = 100 * time.Millisecond
 
 // buildBindLayer opens one bind-mount layer: the os.Root-confined backend plus its Residual.  residual=off suppresses the Residual entirely (no load, no write target); a present file loads read-only for ro mounts and residual=ro; an absent file becomes an in-memory writable Residual only on writable mounts (writes land in Phase 4).

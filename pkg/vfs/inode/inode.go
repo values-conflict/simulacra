@@ -209,7 +209,8 @@ type Residual struct {
 	pending   map[string]struct{}
 	timer     *time.Timer
 	lastWrite time.Time
-	writes    int // how many times the file was replaced, for the tests
+	writes    int           // how many times the file was replaced, for the tests
+	cost      time.Duration // how long the last write took, from which a layer that is large or a disk that is slow is given more time between them (see [Residual.wait])
 }
 
 // fileSig is what a stat tells of the Residual file: enough to notice, cheaply, that it was replaced or edited.  The zero value matches no file.
@@ -759,7 +760,7 @@ func (r *Residual) Save() error {
 	return r.writeNowLocked()
 }
 
-// SetDelay makes a burst of changes one write: a change that comes less than d after the last write is kept in memory and written within d of it, with the others that come by then, and the first change after a quiet time is written at once, so that a file that cannot be written is the first change's error and not a later one's.  What the file holds can be as much as d behind the changes, and a crash in that time loses them; [Residual.Close] and [Residual.Save] write them now.  A zero d (the default) writes every change before it returns.
+// SetDelay makes a burst of changes one write: a change that comes less than d after the last write is kept in memory and written within d of it, with the others that come by then, and the first change after a quiet time is written at once, so that a file that cannot be written is the first change's error and not a later one's.  What the file holds can be as much as d behind the changes (more, if a write takes long: see [Residual.wait]), and a crash in that time loses them; [Residual.Close] and [Residual.Save] write them now.  A zero d (the default) writes every change before it returns.
 func (r *Residual) SetDelay(d time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -801,10 +802,16 @@ func (r *Residual) flush() {
 	}
 }
 
+// costShare is how many times as long as a write takes the file is left alone after it, so that writing it is at most a tenth of the time, whatever the file's size and the disk's speed are.
+const costShare = 10
+
+// wait is how long after a write a change is kept in memory before the next: the delay that was asked for, or costShare times the last write if that is longer.  A write replaces the whole file, so what it costs grows with the layer, and a delay that is right for a hundred records is a flush that never ends for a million.
+func (r *Residual) wait() time.Duration { return max(r.delay, costShare*r.cost) }
+
 // armLocked has the changes that are waiting written within the delay.
 func (r *Residual) armLocked() {
 	if r.timer == nil && r.delay > 0 {
-		r.timer = time.AfterFunc(r.delay, r.flush)
+		r.timer = time.AfterFunc(r.wait(), r.flush)
 	}
 }
 
@@ -824,7 +831,7 @@ func (r *Residual) persistLocked(paths ...string) error {
 	if !r.Writable || r.Path == "" {
 		return nil
 	}
-	if r.delay > 0 && time.Since(r.lastWrite) < r.delay { // in a burst: the next write has this one, and others
+	if r.delay > 0 && time.Since(r.lastWrite) < r.wait() { // in a burst: the next write has this one, and others
 		if r.pending == nil {
 			r.pending = make(map[string]struct{})
 		}
@@ -842,12 +849,13 @@ func (r *Residual) writeNowLocked() error {
 	if !r.Writable || r.Path == "" {
 		return nil
 	}
+	start := time.Now()
 	err := r.rewriteLocked()
 	r.noteWrite(err)
 	if err != nil {
 		return writeError(r.Path, err)
 	}
-	r.lastWrite, r.writes = time.Now(), r.writes+1
+	r.lastWrite, r.writes, r.cost = time.Now(), r.writes+1, time.Since(start)
 	clear(r.pending)
 	return nil
 }
@@ -896,18 +904,32 @@ func lockDir(dir string) (unlock func()) {
 
 // marshalLocked renders the Residual as JSON: "version" first, then all path keys in ascending byte order (deterministic, jq --sort-keys compatible).  A nil slice must be written as null: as an xattr value it is a whiteout, which "" would turn into an empty attribute.
 func (r *Residual) marshalLocked() ([]byte, error) {
-	file := residualFile{Version: ResidualVersion, Entries: make(map[string]*ResidualRecord, len(r.entries.byPath))}
-	for p, rec := range r.entries.byPath {
-		if utf8.ValidString(p) {
-			file.Entries[p] = rec.forDisk()
-			continue
+	paths := r.entries.paths()
+	var buf bytes.Buffer
+	buf.Grow(64 * (len(paths) + 1))
+	buf.WriteString(`{"version":` + strconv.Itoa(ResidualVersion))
+	if len(r.entries.raw) > 0 { // the names that are not UTF-8: few, and encoded each time
+		raw := make(map[string]*ResidualRecord, len(r.entries.raw))
+		for p := range r.entries.raw {
+			raw[rawName(p)] = r.entries.byPath[p].forDisk()
 		}
-		if file.Raw == nil {
-			file.Raw = make(map[string]*ResidualRecord)
+		b, err := json.Marshal(raw, json.Deterministic(true), json.FormatNilSliceAsNull(true))
+		if err != nil {
+			return nil, err
 		}
-		file.Raw[rawName(p)] = rec.forDisk()
+		buf.WriteString(`,"raw":`)
+		buf.Write(b)
 	}
-	return json.Marshal(file, json.Deterministic(true), json.FormatNilSliceAsNull(true))
+	for _, p := range paths { // the text of each is kept from the last write, and made again only for what changed
+		text, err := r.entries.text(p)
+		if err != nil {
+			return nil, err
+		}
+		buf.WriteByte(',')
+		buf.Write(text)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
 }
 
 // Clone returns a copy of r that shares nothing a caller could change through it (nil for nil).
