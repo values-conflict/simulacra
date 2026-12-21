@@ -99,6 +99,7 @@ type node struct {
 	whiteout  bool             // this name is deleted: nothing is here, and no layer below is to show through
 	opaque    bool             // a directory's: what a layer below has of it is hidden
 	children  map[string]*node // a directory's entries, whiteouts among them
+	live      int              // how many of the children are not whiteouts, kept by setChild and delChild, since a directory's size, and the answer to whether it is empty, ask for it at every lookup of the directory
 	parent    *node            // a directory's parent, itself for the root
 	target    string           // a symbolic link's target
 	size      int64            // a regular file's size
@@ -215,15 +216,26 @@ func split(p string) ([]string, error) {
 	return names, nil
 }
 
-// entries is how many names a directory has that are not deleted ones.
-func (n *node) entries() int {
-	count := 0
-	for _, c := range n.children {
-		if !c.whiteout {
-			count++
-		}
+// entries is how many names a directory has that are not deleted ones.  It is kept and not counted: the size of a directory is asked for each time a path goes through it, and a directory of 12,000 names, counted each time, made the renaming of them take ten times as long as it did for a quarter of them.
+func (n *node) entries() int { return n.live }
+
+// setChild makes child the entry of dir called name, in place of what was there, and keeps the count of the entries that are not whiteouts.  No other code writes dir.children.
+func setChild(dir *node, name string, child *node) {
+	if old, ok := dir.children[name]; ok && !old.whiteout {
+		dir.live--
 	}
-	return count
+	if !child.whiteout {
+		dir.live++
+	}
+	dir.children[name] = child
+}
+
+// delChild takes the entry called name out of dir.
+func delChild(dir *node, name string) {
+	if old, ok := dir.children[name]; ok && !old.whiteout {
+		dir.live--
+	}
+	delete(dir.children, name)
 }
 
 // visible is the entry of dir called name, if there is one: a whiteout is the nothing it stands for.
@@ -294,7 +306,7 @@ func (b *Backend) touch(n *node, data bool) {
 
 // addEntry puts child in dir under name, as a new link to it.
 func (b *Backend) addEntry(dir *node, name string, child *node) {
-	dir.children[name] = child
+	setChild(dir, name, child)
 	if child.isDir() {
 		child.parent = dir
 		dir.nlink++
@@ -305,7 +317,7 @@ func (b *Backend) addEntry(dir *node, name string, child *node) {
 // removeEntry takes name out of dir, and frees the node it led to if that was its last link and nothing holds it open.
 func (b *Backend) removeEntry(dir *node, name string) {
 	child := dir.children[name]
-	delete(dir.children, name)
+	delChild(dir, name)
 	if child.isDir() {
 		dir.nlink--
 		child.nlink = 0
@@ -664,7 +676,8 @@ func (b *Backend) Rename(oldpath, newpath string, flags uint32) error {
 				}
 			}
 		}
-		oldDir.children[oldName], newDir.children[newName] = target, moved
+		setChild(oldDir, oldName, target)
+		setChild(newDir, newName, moved)
 		b.reparent(oldDir, newDir, moved, target)
 		b.touch(moved, false)
 		b.touch(target, false)
@@ -685,8 +698,8 @@ func (b *Backend) Rename(oldpath, newpath string, flags uint32) error {
 	if exists {
 		b.removeEntry(newDir, newName)
 	}
-	delete(oldDir.children, oldName)
-	newDir.children[newName] = moved
+	delChild(oldDir, oldName)
+	setChild(newDir, newName, moved)
 	b.reparent(oldDir, newDir, moved, nil)
 	b.touch(moved, false)
 	b.touch(oldDir, true)

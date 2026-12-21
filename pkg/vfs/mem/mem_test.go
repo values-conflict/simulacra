@@ -2,7 +2,9 @@ package mem
 
 import (
 	"errors"
+	"fmt"
 	"io"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -1280,5 +1282,61 @@ func TestDefaultBackingAndLinkHandleErrors(t *testing.T) {
 	h.Close()
 	if err := b.LinkHandle(h, "/x"); err != syscall.EBADF {
 		t.Errorf("LinkHandle of a closed handle = %v, want EBADF", err)
+	}
+}
+
+// liveIsWhatIsCounted checks, in every directory, the count that is kept of its entries that are not whiteouts against a count of them.
+func liveIsWhatIsCounted(t *testing.T, b *Backend, step string) {
+	t.Helper()
+	var walk func(n *node, path string)
+	walk = func(n *node, path string) {
+		counted := 0
+		for name, c := range n.children {
+			if !c.whiteout {
+				counted++
+			}
+			if c.isDir() && !c.whiteout {
+				walk(c, path+"/"+name)
+			}
+		}
+		if n.live != counted {
+			t.Fatalf("%s: %q has %d entries that are not whiteouts and counts %d", step, path, counted, n.live)
+		}
+	}
+	walk(b.root, "")
+}
+
+func TestCountOfEntriesIsWhatIsThere(t *testing.T) {
+	b := newBackend(t, Options{})
+	rng := rand.New(rand.NewSource(11))
+	names := []string{"/a", "/b", "/c", "/a/x", "/a/y", "/b/x", "/b/y", "/a/x/z", "/c/w"}
+	pick := func() string { return names[rng.Intn(len(names))] }
+	for i := 0; i < 4000; i++ {
+		p, q := pick(), pick()
+		var op string
+		switch rng.Intn(9) {
+		case 0:
+			op, _ = "mkdir", b.Mkdir(p, 0o755, 0, 0)
+		case 1:
+			op = "create"
+			if h, _, err := b.Create(p, 0o644, 0, 0, false); err == nil {
+				h.Close() //nolint:errcheck // a handle of a test
+			}
+		case 2:
+			op, _ = "unlink", b.Unlink(p)
+		case 3:
+			op, _ = "rmdir", b.Rmdir(p)
+		case 4:
+			op, _ = "rename", b.Rename(p, q, 0)
+		case 5:
+			op, _ = "rename-noreplace", b.Rename(p, q, RenameNoReplace)
+		case 6:
+			op, _ = "rename-exchange", b.Rename(p, q, RenameExchange)
+		case 7:
+			op, _ = "whiteout", b.Whiteout(p, 0, 0)
+		default:
+			op, _ = "symlink", b.Symlink("x", p, 0, 0)
+		}
+		liveIsWhatIsCounted(t, b, fmt.Sprintf("step %d: %s %s %s", i, op, p, q))
 	}
 }
