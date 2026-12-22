@@ -51,6 +51,14 @@ func narrowResult(reg uint64) uint64 {
 	return uint64(uint32(reg))
 }
 
+// noRowLevel is the level that the refusal of a call with no row is logged at: a warning, since a program that makes a call it will not be served is worth hearing of, and not for the call -1, which is the kernel's "no call" and no program makes: when a process ends, its other threads are killed, and one of them that is stopped at the entry of a syscall is read as being at one with no number, which is refused as any is, and does it no harm.
+func noRowLevel(nr uintptr) slog.Level {
+	if nr == uintptr(^uint32(0)) {
+		return slog.LevelDebug
+	}
+	return slog.LevelWarn
+}
+
 // entryABI sets the ABI of the syscall that entered the kernel through arch in regs, reporting whether the supervisor has a table for it.
 func entryABI(regs *ptraceRegs, arch uint32) bool {
 	a, ok := abiOf(arch, syscallNumber(regs.nr()))

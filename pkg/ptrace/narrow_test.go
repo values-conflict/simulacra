@@ -3,6 +3,7 @@
 package ptrace
 
 import (
+	"log/slog"
 	"testing"
 
 	"github.com/values-conflict/simulacra/pkg/seccomp"
@@ -126,6 +127,20 @@ func TestEveryCallThatIsServedHasANumberInTheNarrowABIs(t *testing.T) {
 	for call, why := range absent {
 		if _, ok := served[call]; !ok {
 			t.Errorf("call %d is listed as absent from the 32-bit ABI, and nothing serves it: %s", call, why)
+		}
+	}
+}
+
+// a call that is no call, which the kernel reports for a task that is being killed at the entry of a syscall, is not worth a warning, and a call that has no row is
+func TestNoRowLevel(t *testing.T) {
+	for nr, want := range map[uintptr]slog.Level{
+		uintptr(^uint32(0)): slog.LevelDebug,
+		0:                   slog.LevelWarn,
+		1000:                slog.LevelWarn,
+		0x7fffffff:          slog.LevelWarn,
+	} {
+		if got := noRowLevel(nr); got != want {
+			t.Errorf("noRowLevel(%#x) = %v, want %v", nr, got, want)
 		}
 	}
 }

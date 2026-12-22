@@ -791,7 +791,7 @@ func (s *supervisor) handleSyscallEntry(ctx context.Context, hostPID int, proc *
 	}
 	nr, ok := regs.call()
 	if !ok {
-		slog.Warn("refused a call of a 32-bit program that the supervisor has no table row for", "pid", proc.VirtualPID(), "nr", syscallNumber(regs.nr()), "comm", taskName(hostPID))
+		slog.Log(ctx, noRowLevel(syscallNumber(regs.nr())), "refused a call of a 32-bit program that the supervisor has no table row for", "pid", proc.VirtualPID(), "nr", syscallNumber(regs.nr()), "comm", taskName(hostPID))
 		s.refuseEntry(hostPID, thread, regs)
 		return
 	}
