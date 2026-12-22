@@ -1108,6 +1108,12 @@ func BenchmarkDirectoryLayer(b *testing.B) {
 		b.Run(fmt.Sprintf("records=%d", n), func(b *testing.B) {
 			f := newDirFixture(b)
 			f.Res.SetDelay(100 * time.Millisecond) // as a run has it: changes are written in bursts, and not each
+			// before the directory is removed (cleanups run last to first), as the write of a burst that waits would put the file back in it
+			b.Cleanup(func() {
+				if err := f.Res.Close(); err != nil {
+					b.Error(err)
+				}
+			})
 			hostUID, _ := hostOwner(b, f.Upper)
 			other := hostUID + 7
 			for i := 0; i < n; i++ {
