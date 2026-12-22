@@ -103,7 +103,7 @@ jobs:
     # arm64 images have no `latest` alias, so that runner is bumped by hand when `ubuntu-latest` moves
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
     # the tests take seven to twelve minutes (nine of them the compat test, under the race detector): a leg that hangs should cost a few more, not the default six hours
-    # the docker-max-simulation leg runs the guests of two steps on the kernel's own tmpfs, a mount for each, and took fourteen minutes and fifty seconds of fifteen
+    # the docker-max-simulation leg runs the guests of two steps on the kernel's own tmpfs, a mount for each, and a hosted runner's speed varies by a factor of two (the same `go test` step took four minutes and twenty seconds on one run and nine and a half on another), so it has twenty minutes where the others have fifteen
     timeout-minutes: ${{ matrix.go == 'docker-max-simulation' && 20 || 15 }}
     env:
       # Prevent Go from silently upgrading the toolchain when testing the go.mod floor.
