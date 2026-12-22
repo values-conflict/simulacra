@@ -5,6 +5,7 @@ package ptrace
 import (
 	"testing"
 
+	"github.com/values-conflict/simulacra/pkg/seccomp"
 	"golang.org/x/sys/unix"
 )
 
@@ -41,7 +42,7 @@ func TestNarrowNumbers(t *testing.T) {
 		t.Errorf("number 20 is call %d (%v), want getpid", call, ok)
 	}
 	// a call the table has no number for must never run as another's
-	r.setSyscall(unix.SYS_REBOOT)
+	r.setSyscall(0x7ffc0000) // a call that nothing names
 	if nr := r.nr(); nr != ^uint64(0) {
 		t.Errorf("a call with no 32-bit number is set as %#x, want -1 (which no table has)", nr)
 	}
@@ -82,5 +83,49 @@ func TestNarrowResult(t *testing.T) {
 				t.Errorf("result = %d, want %d", got, tt.want)
 			}
 		})
+	}
+}
+
+// absentFromNarrow are the calls that the supervisor serves, or that the allow list names, for which the 32-bit ABIs have no number, each with why: a call that is not in this list and has no row is a call that a 32-bit program is told ENOSYS for where a 64-bit one is served.  A call that is listed and has a row fails too, so that the list does not outlive what it says.
+func absentFromNarrow() map[uintptr]string {
+	absent := map[uintptr]string{}
+	for call, why := range archAbsentFromNarrow {
+		absent[call] = why
+	}
+	return absent
+}
+
+func TestEveryCallThatIsServedHasANumberInTheNarrowABIs(t *testing.T) {
+	absent := absentFromNarrow()
+	served := map[uintptr]string{}
+	for call := range handlers {
+		served[call] = "a handler"
+	}
+	for call := range mutations {
+		served[call] = "a mutation"
+	}
+	for call := range refused {
+		served[call] = "a refusal"
+	}
+	for call := range pidSyscalls {
+		served[call] = "a translation of IDs"
+	}
+	for _, call := range seccomp.Calls() {
+		served[call] = "the allow list"
+	}
+	for call, what := range served {
+		_, has := callToNarrow[call]
+		why, listed := absent[call]
+		switch {
+		case !has && !listed:
+			t.Errorf("call %d (%s) has no number in the 32-bit ABI, and is not listed as absent from it", call, what)
+		case has && listed:
+			t.Errorf("call %d (%s) has a number in the 32-bit ABI, and is listed as absent from it: %s", call, what, why)
+		}
+	}
+	for call, why := range absent {
+		if _, ok := served[call]; !ok {
+			t.Errorf("call %d is listed as absent from the 32-bit ABI, and nothing serves it: %s", call, why)
+		}
 	}
 }

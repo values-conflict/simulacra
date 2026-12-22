@@ -69,7 +69,7 @@ func (s *supervisor) refuseForeignABI(hostPID int, proc *simulation.Process, thr
 // refuseEntry fails the syscall at this entry stop with ENOSYS, and resumes the task.  No table has a call -1, so nothing runs: a replacement number would mean something else in another table.
 func (s *supervisor) refuseEntry(hostPID int, thread *simulation.TracedThread, regs *ptraceRegs) {
 	regs.setNr(^uint64(0))
-	if err := s.ptraceSetRegs(hostPID, regs); err != nil && !errors.Is(err, syscall.ESRCH) {
+	if err := s.ptraceSetRegs(hostPID, regs); err != nil && !errors.Is(err, syscall.ESRCH) { // coverage exception: a task that is stopped takes its registers back, and one that is gone is the other case
 		slog.Error("PTRACE_SETREGS refusing a syscall", "pid", hostPID, "err", err)
 	}
 	thread.HasPendingRaxRewrite = true
@@ -293,6 +293,7 @@ var narrowRows = []narrowRow{
 	{"writev", unix.SYS_WRITEV},
 	{"pread64", unix.SYS_PREAD64},
 	{"pwrite64", unix.SYS_PWRITE64},
+	{"pipe", sysPipe}, // which a C library that has no use for flags (musl's pipe) calls
 	{"pipe2", unix.SYS_PIPE2},
 	{"perf_event_open", unix.SYS_PERF_EVENT_OPEN},
 	{"openat2", unix.SYS_OPENAT2},
@@ -390,8 +391,75 @@ var narrowRows = []narrowRow{
 	{"gettimeofday", unix.SYS_GETTIMEOFDAY},
 	{"getrandom", unix.SYS_GETRANDOM},
 
+	// calls that nothing of the supervisor's looks at, which the unknown-syscall policy has natively (the kernel reads their arguments, which a 32-bit program gives in the same places): the inter-process queues, the asynchronous I/O, the keys, the futex and sendfile families, and the like.  Left out are the calls that act on the host as a whole (`reboot`, the modules, `kexec_load`, the host's name and clock), or on another task by a descriptor (`process_madvise`), which the census of Phase 5 classifies for every ABI together: a 32-bit program is refused them until then
+	{"add_key", unix.SYS_ADD_KEY},
+	{"request_key", unix.SYS_REQUEST_KEY},
+	{"keyctl", unix.SYS_KEYCTL},
+	{"cachestat", unix.SYS_CACHESTAT},
+	{"epoll_pwait2", unix.SYS_EPOLL_PWAIT2},
+	{"futex_requeue", unix.SYS_FUTEX_REQUEUE},
+	{"futex_wait", unix.SYS_FUTEX_WAIT},
+	{"futex_waitv", unix.SYS_FUTEX_WAITV},
+	{"futex_wake", unix.SYS_FUTEX_WAKE},
+	{"get_mempolicy", unix.SYS_GET_MEMPOLICY},
+	{"set_mempolicy", unix.SYS_SET_MEMPOLICY},
+	{"set_mempolicy_home_node", unix.SYS_SET_MEMPOLICY_HOME_NODE},
+	{"mbind", unix.SYS_MBIND},
+	{"io_setup", unix.SYS_IO_SETUP},
+	{"io_destroy", unix.SYS_IO_DESTROY},
+	{"io_submit", unix.SYS_IO_SUBMIT},
+	{"io_cancel", unix.SYS_IO_CANCEL},
+	{"io_getevents", unix.SYS_IO_GETEVENTS},
+	{"io_pgetevents", unix.SYS_IO_PGETEVENTS},
+	{"io_pgetevents_time64", unix.SYS_IO_PGETEVENTS},
+	{"io_uring_enter", unix.SYS_IO_URING_ENTER},
+	{"io_uring_register", unix.SYS_IO_URING_REGISTER},
+	{"personality", unix.SYS_PERSONALITY},
+	{"seccomp", unix.SYS_SECCOMP},
+	{"landlock_create_ruleset", unix.SYS_LANDLOCK_CREATE_RULESET},
+	{"landlock_add_rule", unix.SYS_LANDLOCK_ADD_RULE},
+	{"landlock_restrict_self", unix.SYS_LANDLOCK_RESTRICT_SELF},
+	{"lsm_get_self_attr", unix.SYS_LSM_GET_SELF_ATTR},
+	{"lsm_set_self_attr", unix.SYS_LSM_SET_SELF_ATTR},
+	{"lsm_list_modules", unix.SYS_LSM_LIST_MODULES},
+	{"map_shadow_stack", unix.SYS_MAP_SHADOW_STACK},
+	{"mseal", unix.SYS_MSEAL},
+	{"remap_file_pages", unix.SYS_REMAP_FILE_PAGES},
+	{"mq_open", unix.SYS_MQ_OPEN},
+	{"mq_unlink", unix.SYS_MQ_UNLINK},
+	{"mq_timedsend", unix.SYS_MQ_TIMEDSEND},
+	{"mq_timedsend_time64", unix.SYS_MQ_TIMEDSEND},
+	{"mq_timedreceive", unix.SYS_MQ_TIMEDRECEIVE},
+	{"mq_timedreceive_time64", unix.SYS_MQ_TIMEDRECEIVE},
+	{"mq_notify", unix.SYS_MQ_NOTIFY},
+	{"mq_getsetattr", unix.SYS_MQ_GETSETATTR},
+	{"msgget", unix.SYS_MSGGET},
+	{"msgsnd", unix.SYS_MSGSND},
+	{"msgrcv", unix.SYS_MSGRCV},
+	{"msgctl", unix.SYS_MSGCTL},
+	{"semget", unix.SYS_SEMGET},
+	{"semctl", unix.SYS_SEMCTL},
+	{"semtimedop_time64", sysSemtimedop},
+	{"shmget", unix.SYS_SHMGET},
+	{"shmat", unix.SYS_SHMAT},
+	{"shmdt", unix.SYS_SHMDT},
+	{"shmctl", unix.SYS_SHMCTL},
+	{"sendfile", unix.SYS_SENDFILE},
+	{"syncfs", unix.SYS_SYNCFS},
+	{"uselib", sysUselib},
+
 	// the allow list's: memory, thread plumbing, sleeping, signal returns, and exit
 	{"brk", unix.SYS_BRK},
+	{"mincore", unix.SYS_MINCORE},
+	{"mlock", unix.SYS_MLOCK},
+	{"mlock2", unix.SYS_MLOCK2},
+	{"mlockall", unix.SYS_MLOCKALL},
+	{"munlock", unix.SYS_MUNLOCK},
+	{"munlockall", unix.SYS_MUNLOCKALL},
+	{"msync", unix.SYS_MSYNC},
+	{"pkey_alloc", unix.SYS_PKEY_ALLOC},
+	{"pkey_free", unix.SYS_PKEY_FREE},
+	{"pkey_mprotect", unix.SYS_PKEY_MPROTECT},
 	{"mmap2", sysMmap},
 	{"mprotect", unix.SYS_MPROTECT},
 	{"munmap", unix.SYS_MUNMAP},
@@ -411,6 +479,12 @@ var narrowRows = []narrowRow{
 	{"exit_group", unix.SYS_EXIT_GROUP},
 }
 
+// commonNumberedRows are the calls both 32-bit ABIs number alike that the tables of x/sys do not name yet.
+var commonNumberedRows = []numberedRow{
+	{468, sysFileGetattr},
+	{469, sysFileSetattr},
+}
+
 var (
 	narrowToCall = map[uintptr]uintptr{}
 	callToNarrow = map[uintptr]uintptr{}
@@ -426,11 +500,11 @@ func init() {
 	for _, row := range append(narrowRows[:len(narrowRows):len(narrowRows)], archNarrowRows...) {
 		nr, ok := narrowNumbers[row.name]
 		if !ok {
-			panic(fmt.Sprintf("narrowRows: the 32-bit ABI has no call %q", row.name))
+			panic(fmt.Sprintf("narrowRows: the 32-bit ABI has no call %q", row.name)) // coverage exception: a row for a call that the ABI lacks is a mistake of the table, which stops the supervisor when it starts
 		}
 		add(nr, row.call)
 	}
-	for _, row := range archNumberedRows {
+	for _, row := range append(commonNumberedRows[:len(commonNumberedRows):len(commonNumberedRows)], archNumberedRows...) {
 		add(row.nr, row.call)
 	}
 }

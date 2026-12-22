@@ -11,6 +11,7 @@ func TestAcceptStandsInForNoOtherCall(t *testing.T) {
 		"get_thread_area": callGetThreadArea,
 		"socketcall":      callSocketcall,
 		"getrlimit":       callOldGetrlimit,
+		"ipc":             callIpc,
 	} {
 		if call == sysAccept {
 			t.Errorf("%s is call %#x, which is the number that stands for accept", name, call)

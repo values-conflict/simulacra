@@ -28,6 +28,7 @@ const (
 	sysMknod     = unix.SYS_MKNOD
 	sysOpen      = unix.SYS_OPEN
 	sysPause     = unix.SYS_PAUSE
+	sysPipe      = unix.SYS_PIPE
 	sysPoll      = unix.SYS_POLL
 	sysReadlink  = unix.SYS_READLINK
 	sysRename    = unix.SYS_RENAME

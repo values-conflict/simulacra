@@ -44,3 +44,19 @@ func TestMadviseThatInjectsMemoryErrorsIsNotAllowed(t *testing.T) {
 		}
 	}
 }
+
+// Calls lists each call of the allow list once, in order, and every one of them is allowed under some arguments.
+func TestCalls(t *testing.T) {
+	calls := Calls()
+	if len(calls) != len(allow) {
+		t.Fatalf("Calls() has %d calls, the allow list %d", len(calls), len(allow))
+	}
+	for i, nr := range calls {
+		if i > 0 && nr <= calls[i-1] {
+			t.Errorf("call %d follows call %d", nr, calls[i-1])
+		}
+		if _, ok := allow[nr]; !ok {
+			t.Errorf("call %d is not in the allow list", nr)
+		}
+	}
+}

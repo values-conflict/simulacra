@@ -269,6 +269,29 @@ func main() {
 	if got, err := syscall.ParseUnixCredentials(&msgs[0]); err != nil || *got != sent {
 		os.Exit(55)
 	}
+	// pipe, the call that a C library which has no use for flags makes (musl's pipe), as the 32-bit ABIs have it (it is 42 in both; the program is run by emulators as other architectures too, where 42 is another call)
+	if runtime.GOARCH == "386" || runtime.GOARCH == "arm" {
+		var pipe [2]int32
+		if _, _, e := syscall.RawSyscall(42, uintptr(unsafe.Pointer(&pipe[0])), 0, 0); e != 0 || pipe[0] <= 2 || pipe[1] <= 2 || pipe[0] == pipe[1] {
+			os.Exit(74)
+		}
+	}
+	// what only i386 has, as a program that has not gone through a C library would ask for it: the getrlimit whose limits are signed words (arm has only the one with unsigned), and a socketcall that is not one of the calls, or whose arguments are not there
+	if runtime.GOARCH == "386" {
+		var old [2]uint32
+		if _, _, e := syscall.RawSyscall(76, syscall.RLIMIT_NOFILE, uintptr(unsafe.Pointer(&old[0])), 0); e != 0 || old[0] == 0 || old[0] > 0x7fffffff || old[1] > 0x7fffffff {
+			os.Exit(70)
+		}
+		if _, _, e := syscall.RawSyscall(76, 99, uintptr(unsafe.Pointer(&old[0])), 0); e != syscall.EINVAL {
+			os.Exit(71)
+		}
+		if _, _, e := syscall.RawSyscall(102, 0, 0, 0); e != syscall.EINVAL {
+			os.Exit(72)
+		}
+		if _, _, e := syscall.RawSyscall(102, 1, 1, 0); e != syscall.EFAULT {
+			os.Exit(73)
+		}
+	}
 	// a child that is waited for: started by the 32-bit ABI's clone and execve, with a vector of 4-byte pointers, and reaped by wait4
 	child := exec.Command(os.Args[0], "child", "with an argument")
 	child.Stderr = os.Stderr
@@ -295,7 +318,7 @@ func main() {
 }
 `
 
-// buildGoGuest builds the Go guest for goarch in a directory of its own, with a script beside it whose interpreter it is, and returns its path.  The guest says what failed by its exit status: 10 the process ID, 11 the thread ID, 12 open, 13 read, 14 to 17 stat of a file, 18 and 19 a directory, 20 and 21 the working directory, 22 to 25 a child, and a script, that are run and waited for, 40 and 41 a robust lock released when its thread ends, 50 to 55 credentials sent through a socket, 60 to 65 a change of the tree, refused; others are the runtime itself.
+// buildGoGuest builds the Go guest for goarch in a directory of its own, with a script beside it whose interpreter it is, and returns its path.  The guest says what failed by its exit status: 10 the process ID, 11 the thread ID, 12 open, 13 read, 14 to 17 stat of a file, 18 and 19 a directory, 20 and 21 the working directory, 22 to 25 a child, and a script, that are run and waited for, 40 and 41 a robust lock released when its thread ends, 50 to 55 credentials sent through a socket, 60 to 65 a change of the tree, refused, 70 to 73 the calls that only i386 has (the old getrlimit, and a socketcall that is not one or has no arguments), 74 pipe; others are the runtime itself.
 func buildGoGuest(t *testing.T, goarch string) string {
 	t.Helper()
 	goBin, err := exec.LookPath("go")

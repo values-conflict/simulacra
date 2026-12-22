@@ -36,3 +36,8 @@ const narrowPadsWideArgs = false
 
 // ptraceSiginfoABI is the ABI whose siginfo_t layout PTRACE_GETSIGINFO and PTRACE_SETSIGINFO use in this build: a 32-bit tracer sees a task's siginfo in the 32-bit layout.
 const ptraceSiginfoABI = abiNarrow
+
+// archAbsentFromNarrow are the calls served that i386 has no number for.
+var archAbsentFromNarrow = map[uintptr]string{
+	sysAccept: "i386's is a form of socketcall, which is served as accept4",
+}

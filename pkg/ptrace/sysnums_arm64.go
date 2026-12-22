@@ -42,4 +42,5 @@ const (
 	sysUtime
 	sysUtimes
 	sysVfork
+	sysPipe
 )

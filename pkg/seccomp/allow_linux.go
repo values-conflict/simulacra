@@ -2,7 +2,11 @@
 
 package seccomp
 
-import "golang.org/x/sys/unix"
+import (
+	"slices"
+
+	"golang.org/x/sys/unix"
+)
 
 // futex command bits and the priority-inheritance commands, whose futex words hold thread IDs
 const (
@@ -50,6 +54,16 @@ var allow = map[uintptr]func(args [6]uintptr) bool{
 	unix.SYS_RESTART_SYSCALL: nil,
 	unix.SYS_RT_SIGRETURN:    nil,
 	unix.SYS_SIGALTSTACK:     nil,
+}
+
+// Calls lists the syscalls that the allow list names, whatever condition each has, by the number they have in the build's own ABI.
+func Calls() []uintptr {
+	calls := make([]uintptr, 0, len(allow))
+	for nr := range allow {
+		calls = append(calls, nr)
+	}
+	slices.Sort(calls)
+	return calls
 }
 
 func isAnonymousMmap(args [6]uintptr) bool { return args[3]&unix.MAP_ANONYMOUS != 0 }

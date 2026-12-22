@@ -42,3 +42,8 @@ const narrowPadsWideArgs = true
 
 // ptraceSiginfoABI is the ABI whose siginfo_t layout PTRACE_GETSIGINFO and PTRACE_SETSIGINFO use in this build: a 64-bit tracer sees every task's siginfo in the 64-bit layout, a 32-bit task's too.
 const ptraceSiginfoABI = abiNative
+
+// archAbsentFromNarrow are the calls served that arm32 has no number for.
+var archAbsentFromNarrow = map[uintptr]string{
+	sysUtime: "arm32 has only utimes",
+}

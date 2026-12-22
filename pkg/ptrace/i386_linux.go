@@ -12,6 +12,7 @@ const (
 	callGetThreadArea
 	callSocketcall
 	callOldGetrlimit
+	callIpc
 )
 
 // archNarrowRows are the calls the i386 ABI has that others do not.
@@ -21,8 +22,14 @@ var archNarrowRows = []narrowRow{
 	{"socketcall", callSocketcall},
 	{"getrlimit", callOldGetrlimit}, // whose limits are signed: arm32 has only ugetrlimit
 	{"utime", sysUtime},             // arm32 has only utimes
+	// the System V calls, which this ABI had no calls of their own for until Linux 5.1: nothing of the supervisor looks at them, so they are not unpacked as socketcall is, and the unknown-syscall policy has them as it has the calls of their own
+	{"ipc", callIpc},
 	{"alarm", unix.SYS_ALARM},
 	{"time", unix.SYS_TIME},
+	{"fadvise64", sysFadvise64},
+	{"fadvise64_64", sysFadvise64},
+	{"sync_file_range", sysSyncFileRange},
+	{"memfd_secret", unix.SYS_MEMFD_SECRET},
 }
 
 // archNumberedRows are calls with a number and no name in the tables.
