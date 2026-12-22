@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/values-conflict/simulacra/internal/covdir"
 	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
 )
 
@@ -24,7 +25,7 @@ func cpuProfileRun(t *testing.T, dir string, args ...string) (*exec.Cmd, string)
 	var stderr bytes.Buffer
 	cmd := exec.CommandContext(t.Context(), os.Args[0], append([]string{"run", "--unknown-syscall=passthrough"}, args...)...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), asSimulacra+"=1")
+	cmd.Env = covdir.Env(append(os.Environ(), asSimulacra+"=1"))
 	cmd.Stderr = &stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	_ = cmd.Run() // the status is checked by each test

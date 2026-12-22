@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/values-conflict/simulacra/internal/covdir"
 	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
 	"golang.org/x/sys/unix"
 )
@@ -183,11 +184,15 @@ func build(t *testing.T, dir, name, source string) string {
 	return bin
 }
 
-// simulacraCommand builds the command from this tree, once for the test that asks.
+// simulacraCommand builds the command from this tree, once for the test that asks.  Where the run collects coverage the command is built to write its own there as it ends, since what the programs reach of the supervisor is most of what there is to reach, and a command that is not built for it is not counted.
 func simulacraCommand(t *testing.T, dir string) string {
 	t.Helper()
 	bin := filepath.Join(dir, "simulacra")
-	if out, err := exec.Command("go", "build", "-o", bin, "github.com/values-conflict/simulacra").CombinedOutput(); err != nil {
+	args := []string{"build", "-o", bin}
+	if covdir.Dir() != "" {
+		args = append(args, "-cover", "-covermode=atomic", "-coverpkg=github.com/values-conflict/simulacra/...") // and it is run with the environment that covdir.Env makes (compat.go)
+	}
+	if out, err := exec.Command("go", append(args, "github.com/values-conflict/simulacra")...).CombinedOutput(); err != nil {
 		t.Fatalf("cannot build the simulacra command: %v\n%s", err, out)
 	}
 	return bin

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/values-conflict/simulacra/internal/covdir"
 	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
 	"golang.org/x/sys/unix"
 )
@@ -42,7 +43,7 @@ func simulacra(t *testing.T, args ...string) *exec.Cmd {
 	t.Helper()
 	supervisable.Require(t, args[0])
 	cmd := exec.CommandContext(t.Context(), os.Args[0], append([]string{"run", "--unknown-syscall=passthrough"}, args...)...)
-	cmd.Env = append(os.Environ(), asSimulacra+"=1")
+	cmd.Env = covdir.Env(append(os.Environ(), asSimulacra+"=1"))
 	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.WaitDelay = 10 * time.Second

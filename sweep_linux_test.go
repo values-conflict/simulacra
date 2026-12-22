@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/values-conflict/simulacra/internal/covdir"
 	"github.com/values-conflict/simulacra/internal/scratch"
 	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
 	"github.com/values-conflict/simulacra/pkg/simulation"
@@ -80,7 +81,7 @@ func TestTheNextRunTakesAwayWhatAKilledSupervisorLeft(t *testing.T) {
 				var stderr bytes.Buffer
 				cmd := exec.CommandContext(t.Context(), os.Args[0], "run", "--unknown-syscall=passthrough", "--tmpfs", "/scratch:noexec", "/bin/sh", "-c", guest)
 				// the one directory to look in, since a host that has another tmpfs (a container's /tmp is one that programs run from) is looked in as well, and is taken before a noexec one
-				cmd.Env = append(os.Environ(), asSimulacra+"=1", "TMPDIR="+tmp, simulation.TmpfsDirsEnv+"="+tmp, simulation.TmpfsBackendEnv+"="+backend)
+				cmd.Env = covdir.Env(append(os.Environ(), asSimulacra+"=1", "TMPDIR="+tmp, simulation.TmpfsDirsEnv+"="+tmp, simulation.TmpfsBackendEnv+"="+backend))
 				cmd.Stderr = &stderr
 				cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 				cmd.WaitDelay = 10 * time.Second

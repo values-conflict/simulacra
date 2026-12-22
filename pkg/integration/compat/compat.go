@@ -18,6 +18,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/values-conflict/simulacra/internal/covdir"
 )
 
 // Result is what a program did: what it printed and how it ended.
@@ -133,7 +135,7 @@ func (s Simulacra) Run(ctx context.Context, program string, args ...string) (Res
 			return Result{}, err
 		}
 		cmd := exec.CommandContext(ctx, s.Binary, append(append(flags, program, filepath.Join(dir, "work")), args...)...)
-		cmd.Env = append(append(os.Environ(), s.tmpfsEnv()...), "TMPDIR="+tmp)
+		cmd.Env = covdir.Env(append(append(os.Environ(), s.tmpfsEnv()...), "TMPDIR="+tmp))
 		return run(ctx, cmd)
 	case InMemory:
 		flags = append(flags, "--in-memory")
@@ -154,7 +156,7 @@ func (s Simulacra) Run(ctx context.Context, program string, args ...string) (Res
 		// the host's /tmp is under the layer, and the program makes its directory in it
 		cmd = exec.CommandContext(ctx, s.Binary, append(append(flags, program, "/tmp/compat-work"), args...)...)
 	}
-	cmd.Env = append(os.Environ(), s.tmpfsEnv()...)
+	cmd.Env = covdir.Env(append(os.Environ(), s.tmpfsEnv()...))
 	return run(ctx, cmd)
 }
 

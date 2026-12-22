@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/values-conflict/simulacra/internal/covdir"
 	"github.com/values-conflict/simulacra/internal/scratch"
 	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
 	"github.com/values-conflict/simulacra/pkg/simulation"
@@ -24,7 +25,7 @@ func backendCommand(t *testing.T, tmp, env string, script string, args ...string
 	var stderr bytes.Buffer
 	cmd := exec.CommandContext(t.Context(), os.Args[0], append(append([]string{"run", "--unknown-syscall=passthrough"}, args...), "/bin/sh", "-c", script)...)
 	// the one directory to look in, since a host that has another tmpfs (a container's /tmp is one that programs run from) is looked in as well, and is taken before a noexec one
-	cmd.Env = append(os.Environ(), asSimulacra+"=1", "TMPDIR="+tmp, simulation.TmpfsDirsEnv+"="+tmp, simulation.TmpfsBackendEnv+"="+env)
+	cmd.Env = covdir.Env(append(os.Environ(), asSimulacra+"=1", "TMPDIR="+tmp, simulation.TmpfsDirsEnv+"="+tmp, simulation.TmpfsBackendEnv+"="+env))
 	cmd.Stderr = &stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.WaitDelay = 10 * time.Second

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/values-conflict/simulacra/internal/covdir"
 )
 
 // noMounts is a host with no mounts, whose unmount is not to be called.
@@ -225,7 +227,7 @@ func TestSweepLooksOnceForEachDirectory(t *testing.T) {
 func TestHoldIsLetGoOfWhenTheProcessIsKilled(t *testing.T) {
 	parent := t.TempDir()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHoldHelper$")
-	cmd.Env = append(os.Environ(), "SCRATCH_HELPER_PARENT="+parent)
+	cmd.Env = covdir.Env(append(os.Environ(), "SCRATCH_HELPER_PARENT="+parent))
 	if _, err := cmd.StdinPipe(); err != nil { // the helper waits for it to close, which is when this process is gone too
 		t.Fatal(err)
 	}
