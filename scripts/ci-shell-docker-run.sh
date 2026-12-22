@@ -47,7 +47,7 @@ set -Eeuo pipefail
 #                        which comes with Phase 5: --cap-add SYS_ADMIN
 #                        --cap-add NET_RAW, as the image's own user (root), which is
 #                        what the supervisor needs to mount a tmpfs (Phase 4.5's
-#                        tier 1).  AppArmor is left out of it
+#                        mount backend).  AppArmor is left out of it
 #                        (--security-opt apparmor=unconfined): the profile that
 #                        Docker gives a container denies mount(2) to a process that
 #                        has the capability, and the runner has it

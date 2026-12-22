@@ -51,13 +51,13 @@ func mountsUnder(t *testing.T, dir string) []string {
 	return out
 }
 
-// A supervisor that is killed leaves its directory in the temporary directory, and for the tier of a real mount the mounts on it, which are memory that nothing names.  The next supervisor that makes one in the same directory takes them away, which it can tell is right by the lock that the kernel dropped when the first ended.
+// A supervisor that is killed leaves its directory in the temporary directory, and for the mount backend the mounts on it, which are memory that nothing names.  The next supervisor that makes one in the same directory takes them away, which it can tell is right by the lock that the kernel dropped when the first ended.
 func TestTheNextRunTakesAwayWhatAKilledSupervisorLeft(t *testing.T) {
 	supervisable.Require(t, "/bin/sh")
-	for _, tier := range []string{"directory", "mount"} {
-		t.Run(tier, func(t *testing.T) {
+	for _, backend := range []string{"directory", "mount"} {
+		t.Run(backend, func(t *testing.T) {
 			var tmp string
-			if tier == "directory" {
+			if backend == "directory" {
 				var err error
 				if tmp, err = os.MkdirTemp(hostTmpfs(t), "sweep-"); err != nil {
 					t.Fatal(err)
@@ -80,13 +80,13 @@ func TestTheNextRunTakesAwayWhatAKilledSupervisorLeft(t *testing.T) {
 				var stderr bytes.Buffer
 				cmd := exec.CommandContext(t.Context(), os.Args[0], "run", "--unknown-syscall=passthrough", "--tmpfs", "/scratch:noexec", "/bin/sh", "-c", guest)
 				// the one directory to look in, since a host that has another tmpfs (a container's /tmp is one that programs run from) is looked in as well, and is taken before a noexec one
-				cmd.Env = append(os.Environ(), asSimulacra+"=1", "TMPDIR="+tmp, simulation.TmpfsDirsEnv+"="+tmp, simulation.TmpfsTierEnv+"="+tier)
+				cmd.Env = append(os.Environ(), asSimulacra+"=1", "TMPDIR="+tmp, simulation.TmpfsDirsEnv+"="+tmp, simulation.TmpfsBackendEnv+"="+backend)
 				cmd.Stderr = &stderr
 				cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 				cmd.WaitDelay = 10 * time.Second
 				return cmd, &stderr
 			}
-			if tier == "mount" {
+			if backend == "mount" {
 				probe, stderr := run(":")
 				if err := probe.Run(); err != nil {
 					if strings.Contains(stderr.String(), "is not available") {
@@ -116,7 +116,7 @@ func TestTheNextRunTakesAwayWhatAKilledSupervisorLeft(t *testing.T) {
 					t.Fatalf("a killed supervisor took away %s itself: %v", d, err)
 				}
 			}
-			if tier == "mount" && len(mountsUnder(t, tmp)) == 0 {
+			if backend == "mount" && len(mountsUnder(t, tmp)) == 0 {
 				t.Fatal("a killed supervisor took away its mounts itself")
 			}
 

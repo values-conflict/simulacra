@@ -1,6 +1,6 @@
 // Package scratch is where the supervisor keeps what it makes on the host for one run: a directory of its own (simulacra-ID, in the temporary directory or in another), which the run takes away when it ends, and which the next supervisor to look takes away when the run did not end, because the supervisor was killed.
 //
-// A run that ends without its own cleanup leaves the directory and, for tier 1 of the tmpfs mounts, the mounts on it, which the kernel keeps until the container or the machine goes: a leak as big as what the guest had in its tmpfs.  What says that a supervisor is gone, with no process ID to be reused, is a lock: each holds an flock on a file in its directory, which the kernel drops when the process dies however it dies.
+// A run that ends without its own cleanup leaves the directory and, for the mount backend of the tmpfs mounts, the mounts on it, which the kernel keeps until the container or the machine goes: a leak as big as what the guest had in its tmpfs.  What says that a supervisor is gone, with no process ID to be reused, is a lock: each holds an flock on a file in its directory, which the kernel drops when the process dies however it dies.
 package scratch
 
 import (
@@ -72,7 +72,7 @@ func osHost() host {
 			return mountPoints(table), nil
 		},
 		unmount: func(target string) error {
-			// ISOLATION: unmount of a tmpfs that a supervisor which is gone mounted (tier 1).
+			// ISOLATION: unmount of a tmpfs that a supervisor which is gone mounted (the mount backend).
 			// Checked against: the isolation invariant -- the mount table is shared, and only the mounts that a supervisor made are taken out of it.
 			// Safe because: target is a mount point at or below a directory that the supervisor made for the purpose (simulacra-ID, mode 0700, the user's own), whose lock no supervisor holds, and MNT_DETACH leaves a mount that a file still holds to go when the last is closed.
 			return unix.Unmount(target, unix.MNT_DETACH)

@@ -1,4 +1,4 @@
-// Package upper implements the DirBackend: host-directory access for one VFS layer, confined to its root via os.Root so path-escape (symlink or ..) cannot cross the layer boundary.  It also owns the COW primitive (temp+rename) that phase 4 write support is built on.
+// Package upper implements the DirBackend: directory access for one VFS layer, confined to its root via os.Root so path-escape (symlink or ..) cannot cross the layer boundary.  It also owns the COW primitive (temp+rename) that phase 4 write support is built on.
 package upper
 
 import (
@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// DirBackend is one host-directory VFS layer.  All paths are layer-relative virtual paths ("/" rooted or empty); os.Root confines every operation to the layer directory.
+// DirBackend is one directory VFS layer.  All paths are layer-relative virtual paths ("/" rooted or empty); os.Root confines every operation to the layer directory.
 type DirBackend struct {
 	root *os.Root
 	dir  string // the layer's host directory (for error messages and COW source lookup)

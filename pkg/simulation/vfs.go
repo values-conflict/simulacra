@@ -21,7 +21,7 @@ import (
 
 // BuildVFS constructs the per-Simulation virtual filesystem from cfg.Mounts:
 //
-//   - bind and tmpfs mounts; other types are a startup error.  A tmpfs is kept in the first tier that the host allows and that can hold what it asks for ([TmpfsTier], tmpfstier.go): the kernel's own tmpfs, mounted for it, or a directory on a tmpfs of the host's (each a directory layer with its Residual, as a bind mount's is), or an in-memory layer (pkg/vfs/mem), which has no host source and no Residual (its metadata is in its inodes)
+//   - bind and tmpfs mounts; other types are a startup error.  A tmpfs is kept in the first backend that the host allows and that can hold what it asks for ([TmpfsBackend], tmpfsbackend.go): the kernel's own tmpfs, mounted for it, or a directory on a tmpfs of the host's (each a directory layer with its Residual, as a bind mount's is), or an in-memory layer (pkg/vfs/mem), which has no host source and no Residual (its metadata is in its inodes)
 //   - the single non-overlay mount per destination is the base layer; ,overlay mounts stack on top (declaration order = layer order, last = topmost)
 //   - when no non-overlay dst=/ mount exists, an implicit type=bind,src=/,dst=/ passthrough base is added
 //   - Config.InMemory is a tmpfs overlay at / above every other layer, wherever in cfg.Mounts the others are declared
@@ -29,7 +29,7 @@ import (
 //
 // Each bind layer loads its Residual from <src>/.simulacra-residual.json when present; absent files load as in-memory Residuals (no persistence target).
 func BuildVFS(cfg Config) (*vfs.VirtualFS, error) {
-	return buildVFS(cfg, runtimeCaps(cfg), osTierHost())
+	return buildVFS(cfg, runtimeCaps(cfg), osBackendHost())
 }
 
 // runtimeCaps is what the supervisor has of the host's capabilities: what the host says, unless the config gives it in place of that.
@@ -40,7 +40,7 @@ func runtimeCaps(cfg Config) RuntimeCaps {
 	return DetectRuntimeCaps()
 }
 
-func buildVFS(cfg Config, caps RuntimeCaps, host tierHost) (*vfs.VirtualFS, error) {
+func buildVFS(cfg Config, caps RuntimeCaps, host backendHost) (*vfs.VirtualFS, error) {
 	v := vfs.New()
 	v.SetCaps(caps)
 	backing, err := newTmpfsBacking(cfg, caps, v, host)

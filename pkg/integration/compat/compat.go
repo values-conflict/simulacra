@@ -68,9 +68,9 @@ type Simulacra struct {
 	Base string
 	// Layer is where the program's files are: InMemory is a tmpfs over the host's tree, Directory is a directory of the host (made for the run) over it, which is where the Residual keeps what the host's files cannot, and Bare is no layer at all, the host's own files changed as they are (by the user that the command has by default, the host's own).
 	Layer Layer
-	// Tier is what the in-memory layer's tmpfs is kept in: "" for the in-memory tree, and "directory" (a directory on the host's tmpfs, which TmpfsDir names) or "mount" (the kernel's own tmpfs, which the supervisor mounts) for the tiers that are the host's (DESIGN.md, "the performance tiers").  It is always said to the command, so that no run is of a tier that the host chose.
-	Tier string
-	// TmpfsDir is the tmpfs of the host's that a directory is made in, for the tier "directory".
+	// TmpfsBackend is what the in-memory layer's tmpfs is kept in: "" for the in-memory tree, and "directory" (a directory on the host's tmpfs, which TmpfsDir names) or "mount" (the kernel's own tmpfs, which the supervisor mounts) for the backends that are the host's (DESIGN.md, "the tmpfs backends").  It is always said to the command, so that no run is of a backend that the host chose.
+	TmpfsBackend string
+	// TmpfsDir is the tmpfs of the host's that a directory is made in, for the backend "directory".
 	TmpfsDir string
 }
 
@@ -90,19 +90,19 @@ func (s Simulacra) Name() string {
 	case Bare:
 		return "bare"
 	}
-	if s.Tier != "" {
-		return "in-memory-" + s.Tier
+	if s.TmpfsBackend != "" {
+		return "in-memory-" + s.TmpfsBackend
 	}
 	return "in-memory"
 }
 
-// tmpfsEnv is what the command is told of the tier of its tmpfs.
+// tmpfsEnv is what the command is told of the backend of its tmpfs.
 func (s Simulacra) tmpfsEnv() []string {
-	tier := s.Tier
-	if tier == "" {
-		tier = "memory"
+	backend := s.TmpfsBackend
+	if backend == "" {
+		backend = "builtin"
 	}
-	env := []string{"SIMULACRA_TMPFS_TIER=" + tier}
+	env := []string{"SIMULACRA_TMPFS_BACKEND=" + backend}
 	if s.TmpfsDir != "" {
 		env = append(env, "SIMULACRA_TMPFS_DIRS="+s.TmpfsDir)
 	}

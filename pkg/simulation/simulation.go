@@ -284,7 +284,7 @@ func NewSimulation(cfg Config) (*Simulation, error) {
 		}
 	}
 	caps := runtimeCaps(cfg)
-	vfs, err := buildVFS(cfg, caps, osTierHost())
+	vfs, err := buildVFS(cfg, caps, osBackendHost())
 	if err != nil {
 		return nil, err
 	}

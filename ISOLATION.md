@@ -6,7 +6,7 @@ Every place where the supervisor uses a resource of the host that guests share, 
 
 ## the isolation invariant
 
-- `internal/scratch/scratch.go`, `osHost`: unmount of a tmpfs that a supervisor which is gone mounted (tier 1).
+- `internal/scratch/scratch.go`, `osHost`: unmount of a tmpfs that a supervisor which is gone mounted (the mount backend).
   - Checked: the mount table is shared, and only the mounts that a supervisor made are taken out of it.
   - Safe because: target is a mount point at or below a directory that the supervisor made for the purpose (simulacra-ID, mode 0700, the user's own), whose lock no supervisor holds, and MNT_DETACH leaves a mount that a file still holds to go when the last is closed.
 
@@ -94,15 +94,15 @@ Every place where the supervisor uses a resource of the host that guests share, 
   - Checked: no resource shared outside the supervised process tree is modified.
   - Safe because: the kernel only lets a process wait for its own children, all of them supervised, and single PIDs are translated in both directions.
 
-- `pkg/simulation/tmpfstier.go`, `tmpfsBacking.canMount`: mount of a tmpfs, to find out whether the host allows it (tier 1).
+- `pkg/simulation/tmpfsbackend.go`, `tmpfsBacking.canMount`: mount of a tmpfs, to find out whether the host allows it (the mount backend).
   - Checked: the mount table of the supervisor's mount namespace is shared with the processes outside the supervised tree, and a mount is a change of it, so it is made only on a directory that the supervisor made for it alone (simulacra-ID, mode 0700, in a temporary directory), over nothing that was there, and is detached when the VirtualFS is closed, as the cgroup subtree the invariant allows is its own.
   - Safe because: the probe's directory is new and empty, the tmpfs is of 1 KiB and is unmounted at once, and the only thing that can see it in between is a listing of the mount table.
 
-- `pkg/simulation/tmpfstier.go`, `tmpfsBacking.layer`: mount of a tmpfs that is the backing of a guest's tmpfs (tier 1).
+- `pkg/simulation/tmpfsbackend.go`, `tmpfsBacking.layer`: mount of a tmpfs that is the backing of a guest's tmpfs (the mount backend).
   - Checked: the mount table of the supervisor's mount namespace is shared with the processes outside the supervised tree, and a mount is a change of it, so it is made only on a directory that the supervisor made for it alone (simulacra-ID, mode 0700, in a temporary directory), over nothing that was there, and is detached when the VirtualFS is closed, as the cgroup subtree the invariant allows is its own.
   - Safe because: the directory is the supervisor's own and empty, the mount is nosuid and nodev (a setuid file or a device node of the guest's is a record, never the host's), and the guest reaches it only by the paths of its own tree.
 
-- `pkg/simulation/tmpfstier.go`, `tmpfsBacking.layer`: unmount of the tmpfs that this supervisor mounted (tier 1).
+- `pkg/simulation/tmpfsbackend.go`, `tmpfsBacking.layer`: unmount of the tmpfs that this supervisor mounted (the mount backend).
   - Checked: the mount table is shared, and only the mounts that the supervisor made are taken out of it.
   - Safe because: dir is the path that the supervisor mounted a tmpfs on, a moment of its own history that nothing a guest does changes, and MNT_DETACH leaves a mount that a file still holds to go when the last is closed.
 

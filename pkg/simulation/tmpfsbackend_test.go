@@ -24,7 +24,7 @@ type fakeHost struct {
 }
 
 func newFakeHost(t *testing.T, ndirs int) *fakeHost {
-	t.Setenv(TmpfsTierEnv, "") // what the tests of this package set it to is not what these are of
+	t.Setenv(TmpfsBackendEnv, "") // what the tests of this package set it to is not what these are of
 	t.Setenv(TmpfsDirsEnv, "")
 	h := &fakeHost{t: t, fsType: map[string]int64{}, flags: map[string]int64{}}
 	for i := 0; i < ndirs; i++ {
@@ -40,8 +40,8 @@ func (h *fakeHost) tmpfs(dir string, noexec bool) {
 	}
 }
 
-func (h *fakeHost) host() tierHost {
-	return tierHost{
+func (h *fakeHost) host() backendHost {
+	return backendHost{
 		statfs: func(path string, st *unix.Statfs_t) error {
 			if _, err := os.Stat(path); err != nil {
 				return err
@@ -78,21 +78,23 @@ func sysAdmin() RuntimeCaps {
 	return RuntimeCaps{HasSysAdmin: true, Effective: 1 << unix.CAP_SYS_ADMIN}
 }
 
-func TestParseTmpfsTier(t *testing.T) {
-	for in, want := range map[string]TmpfsTier{"": TmpfsTierAuto, "auto": TmpfsTierAuto, "1": TmpfsTierMount, "Mount": TmpfsTierMount, "2": TmpfsTierDirectory, "directory": TmpfsTierDirectory, "3": TmpfsTierMemory, "memory": TmpfsTierMemory} {
-		got, err := ParseTmpfsTier(in)
+func TestParseTmpfsBackend(t *testing.T) {
+	for in, want := range map[string]TmpfsBackend{"": TmpfsBackendAuto, "auto": TmpfsBackendAuto, "mount": TmpfsBackendMount, "Mount": TmpfsBackendMount, "directory": TmpfsBackendDirectory, "builtin": TmpfsBackendBuiltin} {
+		got, err := ParseTmpfsBackend(in)
 		if err != nil || got != want {
-			t.Errorf("ParseTmpfsTier(%q) = %v, %v; want %v", in, got, err, want)
+			t.Errorf("ParseTmpfsBackend(%q) = %v, %v; want %v", in, got, err, want)
 		}
 		if got.String() == "" {
 			t.Errorf("%d has no name", got)
 		}
 	}
-	if _, err := ParseTmpfsTier("4"); err == nil || !strings.Contains(err.Error(), "no such tmpfs tier") {
-		t.Errorf("ParseTmpfsTier(4) = %v", err)
+	for _, in := range []string{"1", "4", "memory", "kernel", "tree", "kernel-mount", "host-directory", "memory-tree"} { // the numbers, and the names that these had before, are not spellings of a backend
+		if _, err := ParseTmpfsBackend(in); err == nil || !strings.Contains(err.Error(), "no such tmpfs backend") || !strings.Contains(err.Error(), "mount, directory and builtin") {
+			t.Errorf("ParseTmpfsBackend(%q) = %v", in, err)
+		}
 	}
-	if TmpfsTierAuto.String() != "auto" || TmpfsTierMount.String() != "mount" || TmpfsTierDirectory.String() != "directory" || TmpfsTierMemory.String() != "memory" {
-		t.Error("the names of the tiers are not the ones that ParseTmpfsTier takes")
+	if TmpfsBackendAuto.String() != "auto" || TmpfsBackendMount.String() != "mount" || TmpfsBackendDirectory.String() != "directory" || TmpfsBackendBuiltin.String() != "builtin" {
+		t.Error("the names of the backends are not the ones that ParseTmpfsBackend takes")
 	}
 }
 
@@ -110,7 +112,7 @@ func TestMountData(t *testing.T) {
 	}
 }
 
-func TestTmpfsTierChoice(t *testing.T) {
+func TestTmpfsBackendChoice(t *testing.T) {
 	big := TmpfsMount("/t").WithSize(1 << 20)
 	plain := TmpfsMount("/t")
 	for _, tt := range []struct {
@@ -118,33 +120,33 @@ func TestTmpfsTierChoice(t *testing.T) {
 		caps    RuntimeCaps
 		setup   func(h *fakeHost)
 		spec    MountSpec
-		forced  TmpfsTier
-		want    TmpfsTier
+		forced  TmpfsBackend
+		want    TmpfsBackend
 		wantErr string
 		why     string // a part of what is logged as the reason
 	}{
-		{name: "nothing of the host's: the tree", spec: plain, want: TmpfsTierMemory, why: "no tmpfs of the host's"},
-		{name: "a tmpfs that programs run from: a directory", spec: plain, setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], false) }, want: TmpfsTierDirectory, why: "is a tmpfs"},
-		{name: "a tmpfs that they do not run from is not one for a tree that programs are in", spec: plain, setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], true) }, want: TmpfsTierMemory, why: "programs do not run from"},
-		{name: "unless the mount is noexec itself", spec: func() MountSpec { s := plain; s.NoExec = true; return s }(), setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], true) }, want: TmpfsTierDirectory},
-		{name: "a tmpfs that programs run from is the second one, over a first that they do not", spec: plain, setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], true); h.tmpfs(h.dirs[1], false) }, want: TmpfsTierDirectory},
-		{name: "a directory cannot hold a limit", spec: big, setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], false) }, want: TmpfsTierMemory, why: "limit"},
-		{name: "nor a limit of inodes", spec: TmpfsMount("/t").WithInodes(10), setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], false) }, want: TmpfsTierMemory},
-		{name: "a real mount where it is allowed", caps: sysAdmin(), spec: plain, want: TmpfsTierMount, why: "can be mounted"},
-		{name: "and for a limit, which the kernel holds", caps: sysAdmin(), spec: big, want: TmpfsTierMount},
-		{name: "a mount that the host refuses, though the supervisor has the capability: a directory", caps: sysAdmin(), spec: plain, setup: func(h *fakeHost) { h.mountErr = syscall.EPERM; h.tmpfs(h.dirs[0], false) }, want: TmpfsTierDirectory, why: "refused"},
-		{name: "and the tree if there is none", caps: sysAdmin(), spec: plain, setup: func(h *fakeHost) { h.mountErr = syscall.EPERM }, want: TmpfsTierMemory},
-		{name: "mpol needs the mount", caps: sysAdmin(), spec: func() MountSpec { s := plain; s.Mpol = "bind:0"; return s }(), want: TmpfsTierMount},
+		{name: "nothing of the host's: the tree", spec: plain, want: TmpfsBackendBuiltin, why: "no tmpfs of the host's"},
+		{name: "a tmpfs that programs run from: a directory", spec: plain, setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], false) }, want: TmpfsBackendDirectory, why: "is a tmpfs"},
+		{name: "a tmpfs that they do not run from is not one for a tree that programs are in", spec: plain, setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], true) }, want: TmpfsBackendBuiltin, why: "programs do not run from"},
+		{name: "unless the mount is noexec itself", spec: func() MountSpec { s := plain; s.NoExec = true; return s }(), setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], true) }, want: TmpfsBackendDirectory},
+		{name: "a tmpfs that programs run from is the second one, over a first that they do not", spec: plain, setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], true); h.tmpfs(h.dirs[1], false) }, want: TmpfsBackendDirectory},
+		{name: "a directory cannot hold a limit", spec: big, setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], false) }, want: TmpfsBackendBuiltin, why: "limit"},
+		{name: "nor a limit of inodes", spec: TmpfsMount("/t").WithInodes(10), setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], false) }, want: TmpfsBackendBuiltin},
+		{name: "a real mount where it is allowed", caps: sysAdmin(), spec: plain, want: TmpfsBackendMount, why: "can be mounted"},
+		{name: "and for a limit, which the kernel holds", caps: sysAdmin(), spec: big, want: TmpfsBackendMount},
+		{name: "a mount that the host refuses, though the supervisor has the capability: a directory", caps: sysAdmin(), spec: plain, setup: func(h *fakeHost) { h.mountErr = syscall.EPERM; h.tmpfs(h.dirs[0], false) }, want: TmpfsBackendDirectory, why: "refused"},
+		{name: "and the tree if there is none", caps: sysAdmin(), spec: plain, setup: func(h *fakeHost) { h.mountErr = syscall.EPERM }, want: TmpfsBackendBuiltin},
+		{name: "mpol needs the mount", caps: sysAdmin(), spec: func() MountSpec { s := plain; s.Mpol = "bind:0"; return s }(), want: TmpfsBackendMount},
 		{name: "and is an error where there is none", spec: func() MountSpec { s := plain; s.Huge = "never"; return s }(), setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], false) }, wantErr: "huge= on type=tmpfs requires a real tmpfs mount"},
 		{name: "mpol is named when it is the one", spec: func() MountSpec { s := plain; s.Mpol = "default"; return s }(), wantErr: "mpol= on type=tmpfs requires"},
-		{name: "memory asked for", caps: sysAdmin(), spec: plain, forced: TmpfsTierMemory, want: TmpfsTierMemory, why: "asked for"},
-		{name: "memory asked for does not hold an mpol", caps: sysAdmin(), spec: func() MountSpec { s := plain; s.Mpol = "default"; return s }(), forced: TmpfsTierMemory, wantErr: "the in-memory tree was asked for"},
-		{name: "a mount asked for", caps: sysAdmin(), spec: plain, forced: TmpfsTierMount, want: TmpfsTierMount},
-		{name: "a mount asked for that is not there is an error, so that a run that means to test it does not test another", spec: plain, forced: TmpfsTierMount, wantErr: "was asked for and is not available: the supervisor does not have CAP_SYS_ADMIN"},
-		{name: "a directory asked for takes a tmpfs that programs do not run from", spec: plain, forced: TmpfsTierDirectory, setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], true) }, want: TmpfsTierDirectory, why: "that programs do not run from"},
-		{name: "a directory asked for holds no limit, and that is the tree and not an error (every run has a /dev/shm of 64 MiB)", spec: big, forced: TmpfsTierDirectory, setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], false) }, want: TmpfsTierMemory},
-		{name: "a directory asked for that is not there is an error", spec: plain, forced: TmpfsTierDirectory, wantErr: "was asked for and is not available"},
-		{name: "a directory asked for does not hold an mpol", spec: func() MountSpec { s := plain; s.Huge = "always"; return s }(), forced: TmpfsTierDirectory, setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], false) }, wantErr: "huge= on type=tmpfs requires"},
+		{name: "builtin asked for", caps: sysAdmin(), spec: plain, forced: TmpfsBackendBuiltin, want: TmpfsBackendBuiltin, why: "asked for"},
+		{name: "builtin asked for does not hold an mpol", caps: sysAdmin(), spec: func() MountSpec { s := plain; s.Mpol = "default"; return s }(), forced: TmpfsBackendBuiltin, wantErr: "the in-memory tree was asked for"},
+		{name: "mount asked for", caps: sysAdmin(), spec: plain, forced: TmpfsBackendMount, want: TmpfsBackendMount},
+		{name: "mount asked for that is not there is an error, so that a run that means to test it does not test another", spec: plain, forced: TmpfsBackendMount, wantErr: "was asked for and is not available: the supervisor does not have CAP_SYS_ADMIN"},
+		{name: "directory asked for takes a tmpfs that programs do not run from", spec: plain, forced: TmpfsBackendDirectory, setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], true) }, want: TmpfsBackendDirectory, why: "that programs do not run from"},
+		{name: "directory asked for holds no limit, and that is the tree and not an error (every run has a /dev/shm of 64 MiB)", spec: big, forced: TmpfsBackendDirectory, setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], false) }, want: TmpfsBackendBuiltin},
+		{name: "directory asked for that is not there is an error", spec: plain, forced: TmpfsBackendDirectory, wantErr: "was asked for and is not available"},
+		{name: "directory asked for does not hold an mpol", spec: func() MountSpec { s := plain; s.Huge = "always"; return s }(), forced: TmpfsBackendDirectory, setup: func(h *fakeHost) { h.tmpfs(h.dirs[0], false) }, wantErr: "huge= on type=tmpfs requires"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newFakeHost(t, 2)
@@ -153,7 +155,7 @@ func TestTmpfsTierChoice(t *testing.T) {
 			}
 			v := vfs.New()
 			defer v.Close() //nolint:errcheck
-			b, err := newTmpfsBacking(Config{TmpfsTier: tt.forced}, tt.caps, v, h.host())
+			b, err := newTmpfsBacking(Config{TmpfsBackend: tt.forced}, tt.caps, v, h.host())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -186,8 +188,8 @@ func TestTmpfsProbesAreMadeOnceAndOnlyWhereTheyCanWork(t *testing.T) {
 	}
 	for i := 0; i < 3; i++ {
 		spec := TmpfsMount("/t")
-		if tier, _, err := b.choose(&spec); err != nil || tier != TmpfsTierMount {
-			t.Fatalf("choose %d = %v, %v", i, tier, err)
+		if backend, _, err := b.choose(&spec); err != nil || backend != TmpfsBackendMount {
+			t.Fatalf("choose %d = %v, %v", i, backend, err)
 		}
 	}
 	if got := strings.Join(h.order, ","); got != "mount,unmount" {
@@ -197,41 +199,41 @@ func TestTmpfsProbesAreMadeOnceAndOnlyWhereTheyCanWork(t *testing.T) {
 		t.Errorf("the probe mounted %q, want a tmpfs of 1k on a directory that is its own", h.mounts)
 	}
 
-	// without CAP_SYS_ADMIN nothing is made at all for tier 1: the capability is the cheap test
+	// without CAP_SYS_ADMIN nothing is made at all for the mount backend: the capability is the cheap test
 	h2 := newFakeHost(t, 1)
 	v2 := vfs.New()
 	defer v2.Close() //nolint:errcheck
 	b2, _ := newTmpfsBacking(Config{}, RuntimeCaps{}, v2, h2.host())
 	spec := TmpfsMount("/t")
-	if tier, _, err := b2.choose(&spec); err != nil || tier != TmpfsTierMemory {
-		t.Fatalf("choose = %v, %v", tier, err)
+	if backend, _, err := b2.choose(&spec); err != nil || backend != TmpfsBackendBuiltin {
+		t.Fatalf("choose = %v, %v", backend, err)
 	}
 	if entries, _ := os.ReadDir(h2.dirs[0]); len(entries) != 0 || len(h2.order) != 0 {
 		t.Errorf("a host without the capability was asked %v and has %d entries made in it", h2.order, len(entries))
 	}
 }
 
-func TestTmpfsTierFromTheEnvironment(t *testing.T) {
+func TestTmpfsBackendFromTheEnvironment(t *testing.T) {
 	h := newFakeHost(t, 1)
 	h.tmpfs(h.dirs[0], false)
-	t.Setenv(TmpfsTierEnv, "memory")
+	t.Setenv(TmpfsBackendEnv, "builtin")
 	v := vfs.New()
 	defer v.Close() //nolint:errcheck
 	b, err := newTmpfsBacking(Config{}, sysAdmin(), v, h.host())
-	if err != nil || b.forced != TmpfsTierMemory {
+	if err != nil || b.forced != TmpfsBackendBuiltin {
 		t.Fatalf("the environment says memory: %v, %v", b, err)
 	}
-	// a config that names a tier is not overridden by it
-	b, _ = newTmpfsBacking(Config{TmpfsTier: TmpfsTierMount}, sysAdmin(), v, h.host())
-	if b.forced != TmpfsTierMount {
+	// a config that names a backend is not overridden by it
+	b, _ = newTmpfsBacking(Config{TmpfsBackend: TmpfsBackendMount}, sysAdmin(), v, h.host())
+	if b.forced != TmpfsBackendMount {
 		t.Errorf("the config asked for a mount and the environment changed it to %v", b.forced)
 	}
-	t.Setenv(TmpfsTierEnv, "fast")
-	if _, err := newTmpfsBacking(Config{}, sysAdmin(), v, h.host()); err == nil || !strings.Contains(err.Error(), TmpfsTierEnv) {
-		t.Errorf("a tier that is none: %v", err)
+	t.Setenv(TmpfsBackendEnv, "fast")
+	if _, err := newTmpfsBacking(Config{}, sysAdmin(), v, h.host()); err == nil || !strings.Contains(err.Error(), TmpfsBackendEnv) {
+		t.Errorf("a backend that is none: %v", err)
 	}
 	// and the directories
-	t.Setenv(TmpfsTierEnv, "")
+	t.Setenv(TmpfsBackendEnv, "")
 	t.Setenv(TmpfsDirsEnv, "/a:/b")
 	if b, _ := newTmpfsBacking(Config{}, RuntimeCaps{}, v, h.host()); strings.Join(b.dirs, ",") != "/a,/b" {
 		t.Errorf("the environment's directories are %v", b.dirs)
@@ -245,18 +247,18 @@ func TestTmpfsTierFromTheEnvironment(t *testing.T) {
 	}
 }
 
-func TestOsTierHostDirectories(t *testing.T) {
+func TestOsBackendHostDirectories(t *testing.T) {
 	t.Setenv("TMPDIR", "")
-	if got := osTierHost().tmpdirs(); len(got) != 1 || got[0] != "/tmp" {
+	if got := osBackendHost().tmpdirs(); len(got) != 1 || got[0] != "/tmp" {
 		t.Errorf("tmpdirs with no $TMPDIR = %v", got)
 	}
 	t.Setenv("TMPDIR", "/var/tmp")
-	if got := osTierHost().tmpdirs(); len(got) != 2 || got[0] != "/var/tmp" || got[1] != "/tmp" {
+	if got := osBackendHost().tmpdirs(); len(got) != 2 || got[0] != "/var/tmp" || got[1] != "/tmp" {
 		t.Errorf("tmpdirs with $TMPDIR = %v, want it first and /tmp after", got)
 	}
 }
 
-// A tier 2 mount is a directory with a Residual, whose root is as a tmpfs's is, and that is gone when the VirtualFS is closed.
+// A directory tmpfs is a directory with a Residual, whose root is as a tmpfs's is, and that is gone when the VirtualFS is closed.
 func TestTmpfsDirectoryLayer(t *testing.T) {
 	h := newFakeHost(t, 1)
 	h.tmpfs(h.dirs[0], false)
@@ -316,7 +318,7 @@ func TestTmpfsDirectoryLayer(t *testing.T) {
 	}
 }
 
-// A tier 1 mount is a real mount on a directory of its own with the limits of the mount as its data, and it is unmounted, before the directory is taken away, when the VirtualFS is closed.
+// A mount tmpfs is a real mount on a directory of its own with the limits of the mount as its data, and it is unmounted, before the directory is taken away, when the VirtualFS is closed.
 func TestTmpfsMountLayer(t *testing.T) {
 	h := newFakeHost(t, 1)
 	cfg := Config{ReadOnly: true, Mounts: []MountSpec{TmpfsMount("/m").WithSize(8192).WithInodes(50).WithMode(0o755).WithOwner(1, 2)}}
@@ -367,7 +369,7 @@ func TestTmpfsMountFailureIsAnErrorAndLeavesNothing(t *testing.T) {
 	}
 }
 
-// What the host refuses is the reason for another tier, or the error of the run when the tier was asked for, and what had been made is not left.
+// What the host refuses is the reason for another backend, or the error of the run when the backend was asked for, and what had been made is not left.
 func TestTmpfsHostFailures(t *testing.T) {
 	plain := TmpfsMount("/t")
 	t.Run("a directory that cannot be made in", func(t *testing.T) {
@@ -378,9 +380,9 @@ func TestTmpfsHostFailures(t *testing.T) {
 		v := vfs.New()
 		defer v.Close() //nolint:errcheck
 		b, _ := newTmpfsBacking(Config{}, sysAdmin(), v, host)
-		tier, why, err := b.choose(&plain)
-		if err != nil || tier != TmpfsTierMemory || !strings.Contains(why, "no directory to mount it on") || !strings.Contains(why, "no tmpfs of the host's to keep it in") {
-			t.Errorf("choose = %v, %q, %v: the host takes no directory, so the tree, and it says why of both", tier, why, err)
+		backend, why, err := b.choose(&plain)
+		if err != nil || backend != TmpfsBackendBuiltin || !strings.Contains(why, "no directory to mount it on") || !strings.Contains(why, "no tmpfs of the host's to keep it in") {
+			t.Errorf("choose = %v, %q, %v: the host takes no directory, so the tree, and it says why of both", backend, why, err)
 		}
 	})
 	t.Run("a directory that cannot be held", func(t *testing.T) {
@@ -397,9 +399,9 @@ func TestTmpfsHostFailures(t *testing.T) {
 		v := vfs.New()
 		defer v.Close() //nolint:errcheck
 		b, _ := newTmpfsBacking(Config{}, sysAdmin(), v, host)
-		tier, why, err := b.choose(&plain)
-		if err != nil || tier != TmpfsTierMemory || !strings.Contains(why, "file exists") {
-			t.Errorf("choose = %v, %q, %v: a directory that cannot be held is none, so the tree", tier, why, err)
+		backend, why, err := b.choose(&plain)
+		if err != nil || backend != TmpfsBackendBuiltin || !strings.Contains(why, "file exists") {
+			t.Errorf("choose = %v, %q, %v: a directory that cannot be held is none, so the tree", backend, why, err)
 		}
 		if left, _ := os.ReadDir(h.dirs[0]); len(left) != 0 {
 			t.Errorf("a directory that could not be held was left: %d entries", len(left))
@@ -412,8 +414,8 @@ func TestTmpfsHostFailures(t *testing.T) {
 		v := vfs.New()
 		defer v.Close() //nolint:errcheck
 		b, _ := newTmpfsBacking(Config{}, RuntimeCaps{}, v, h.host())
-		if tier, _, err := b.choose(&plain); err != nil || tier != TmpfsTierDirectory {
-			t.Errorf("choose = %v, %v: the one that is there is used", tier, err)
+		if backend, _, err := b.choose(&plain); err != nil || backend != TmpfsBackendDirectory {
+			t.Errorf("choose = %v, %v: the one that is there is used", backend, err)
 		}
 	})
 	t.Run("a probe that is not made", func(t *testing.T) {
@@ -428,7 +430,7 @@ func TestTmpfsHostFailures(t *testing.T) {
 		}
 		v := vfs.New()
 		defer v.Close() //nolint:errcheck
-		b, _ := newTmpfsBacking(Config{TmpfsTier: TmpfsTierMount}, sysAdmin(), v, host)
+		b, _ := newTmpfsBacking(Config{TmpfsBackend: TmpfsBackendMount}, sysAdmin(), v, host)
 		if _, _, err := b.choose(&plain); err == nil || !strings.Contains(err.Error(), "no space left") {
 			t.Errorf("choose = %v, want the probe's error", err)
 		}

@@ -15,19 +15,19 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// tierConfig is a simulation with two tmpfs of the supervisor's (/mnt, and /owned with a mode and an owner) over the host's tree, made in the tier that the test names, or a skip where the host has no such tier: a directory needs a tmpfs of the host's that it can make a directory in, and a real mount needs the capability and a host that allows it.  A directory on a tmpfs of the host's is taken though programs do not run from it (as /dev/shm is mounted in most containers), since what the tests of it ask is not that.
-func tierConfig(t testing.TB, tier simulation.TmpfsTier) simulation.Config {
+// backendConfig is a simulation with two tmpfs of the supervisor's (/mnt, and /owned with a mode and an owner) over the host's tree, made in the backend that the test names, or a skip where the host has no such backend: a directory needs a tmpfs of the host's that it can make a directory in, and a real mount needs the capability and a host that allows it.  A directory on a tmpfs of the host's is taken though programs do not run from it (as /dev/shm is mounted in most containers), since what the tests of it ask is not that.
+func backendConfig(t testing.TB, backend simulation.TmpfsBackend) simulation.Config {
 	t.Helper()
 	cfg := simulation.Config{
-		ReadOnly:  true, // the host's tree is read-only: a run that means to change it says so
-		TmpfsTier: tier,
-		Mounts:    []simulation.MountSpec{simulation.TmpfsMount("/mnt"), simulation.TmpfsMount("/owned").WithMode(0o750).WithOwner(7, 8)},
+		ReadOnly:     true, // the host's tree is read-only: a run that means to change it says so
+		TmpfsBackend: backend,
+		Mounts:       []simulation.MountSpec{simulation.TmpfsMount("/mnt"), simulation.TmpfsMount("/owned").WithMode(0o750).WithOwner(7, 8)},
 	}
-	switch tier {
-	case simulation.TmpfsTierDirectory:
+	switch backend {
+	case simulation.TmpfsBackendDirectory:
 		dir := hostTmpfsDir(t)
 		cfg.TmpfsDirs = []string{dir}
-	case simulation.TmpfsTierMount:
+	case simulation.TmpfsBackendMount:
 		if !simulation.DetectRuntimeCaps().HasSysAdmin {
 			t.Skip("the supervisor does not have CAP_SYS_ADMIN, which a real mount of a tmpfs needs")
 		}
@@ -69,7 +69,7 @@ func leftIn(t *testing.T, dir string) []string {
 	return left
 }
 
-// What a guest sees of a tmpfs does not tell it the tier: the root has the mode and the owner that a tmpfs's has (or the ones the mount says), the filesystem is a tmpfs of its own, and the changes that a guest makes of a file are the file's.
+// What a guest sees of a tmpfs does not tell it the backend: the root has the mode and the owner that a tmpfs's has (or the ones the mount says), the filesystem is a tmpfs of its own, and the changes that a guest makes of a file are the file's.
 const tmpfsAlikeGuest = `
 #define _GNU_SOURCE
 #include <errno.h>
@@ -115,15 +115,15 @@ int main(void) {
 }
 `
 
-func TestTmpfsTiersAreAlikeToAGuest(t *testing.T) {
-	for _, tier := range []simulation.TmpfsTier{simulation.TmpfsTierMemory, simulation.TmpfsTierDirectory, simulation.TmpfsTierMount} {
-		t.Run(tier.String(), func(t *testing.T) {
-			runCGuestIn(t, tierConfig(t, tier), tmpfsAlikeGuest)
+func TestTmpfsBackendsAreAlikeToAGuest(t *testing.T) {
+	for _, backend := range []simulation.TmpfsBackend{simulation.TmpfsBackendBuiltin, simulation.TmpfsBackendDirectory, simulation.TmpfsBackendMount} {
+		t.Run(backend.String(), func(t *testing.T) {
+			runCGuestIn(t, backendConfig(t, backend), tmpfsAlikeGuest)
 		})
 	}
 }
 
-// On the tiers that are the host's, a watch of a file of a tmpfs is the kernel's, and says what happens to it: the tree could not (DESIGN.md, "the performance tiers").
+// On the backends that are the host's, a watch of a file of a tmpfs is the kernel's, and says what happens to it: the tree could not (DESIGN.md, "the tmpfs backends").
 const tmpfsInotifyGuest = `
 #define _GNU_SOURCE
 #include <errno.h>
@@ -177,10 +177,10 @@ int main(void) {
 }
 `
 
-func TestTmpfsInotifyWorksOnTheHostsTiers(t *testing.T) {
-	for _, tier := range []simulation.TmpfsTier{simulation.TmpfsTierDirectory, simulation.TmpfsTierMount} {
-		t.Run(tier.String(), func(t *testing.T) {
-			runCGuestIn(t, tierConfig(t, tier), tmpfsInotifyGuest)
+func TestTmpfsInotifyWorksOnTheHostsBackends(t *testing.T) {
+	for _, backend := range []simulation.TmpfsBackend{simulation.TmpfsBackendDirectory, simulation.TmpfsBackendMount} {
+		t.Run(backend.String(), func(t *testing.T) {
+			runCGuestIn(t, backendConfig(t, backend), tmpfsInotifyGuest)
 		})
 	}
 }
@@ -189,13 +189,13 @@ func TestTmpfsInotifyWorksOnTheHostsTiers(t *testing.T) {
 func TestTmpfsDirectoryLeavesNothingOnTheHost(t *testing.T) {
 	dir := hostTmpfsDir(t)
 	before := leftIn(t, dir)
-	runCGuestIn(t, tierConfig(t, simulation.TmpfsTierDirectory), tmpfsAlikeGuest)
+	runCGuestIn(t, backendConfig(t, simulation.TmpfsBackendDirectory), tmpfsAlikeGuest)
 	if after := leftIn(t, dir); len(after) != len(before) {
 		t.Errorf("the host's %s had %v and has %v: a run of a directory-backed tmpfs left its own", dir, before, after)
 	}
 }
 
-// A guest that makes, looks at, opens, renames, lists and removes files in a tmpfs, a hundred to a directory, and says what each took per file.  What it finds it checks, so that it is a test of the tiers at a size that a small one does not reach (a directory's count of entries, the order of names), and the timings are the same work in each tier, which makes them comparable between tiers and between runs on one host, and not between hosts.
+// A guest that makes, looks at, opens, renames, lists and removes files in a tmpfs, a hundred to a directory, and says what each took per file.  What it finds it checks, so that it is a test of the backends at a size that a small one does not reach (a directory's count of entries, the order of names), and the timings are the same work in each backend, which makes them comparable between backends and between runs on one host, and not between hosts.
 const tmpfsTimingsGuest = `
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -312,16 +312,16 @@ int main(void) {
 }
 `
 
-// tierFiles is the number of files that the timings of the tiers are of: 300, which is a second or so in a tier, or what SIMULACRA_TIER_FILES says (20000 shows what a run of a build or an install does to a tier).  A tier that is a directory of a tmpfs of the host's has the host's space for the files: a file is a page, so 20000 of them are 80 MiB, which the 64 MiB of /dev/shm in a container does not hold.
-func tierFiles(t testing.TB) int {
+// backendFiles is the number of files that the timings of the backends are of: 300, which is a second or so in a backend, or what SIMULACRA_BACKEND_FILES says (20000 shows what a run of a build or an install does to a backend).  A backend that is a directory of a tmpfs of the host's has the host's space for the files: a file is a page, so 20000 of them are 80 MiB, which the 64 MiB of /dev/shm in a container does not hold.
+func backendFiles(t testing.TB) int {
 	t.Helper()
-	v := os.Getenv("SIMULACRA_TIER_FILES")
+	v := os.Getenv("SIMULACRA_BACKEND_FILES")
 	if v == "" {
 		return 300
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil || n < 1 {
-		t.Fatalf("SIMULACRA_TIER_FILES=%q: want a number of files, one or more", v)
+		t.Fatalf("SIMULACRA_BACKEND_FILES=%q: want a number of files, one or more", v)
 	}
 	return n
 }
@@ -350,10 +350,10 @@ func capturedStdout(t testing.TB, run func()) (out string) {
 	return
 }
 
-// tmpfsTimings runs tmpfsTimingsGuest in a tier, and returns what the guest says each operation took per file, in nanoseconds, by the name of the operation.
-func tmpfsTimings(t testing.TB, tier simulation.TmpfsTier, files int) map[string]float64 {
+// tmpfsTimings runs tmpfsTimingsGuest in a backend, and returns what the guest says each operation took per file, in nanoseconds, by the name of the operation.
+func tmpfsTimings(t testing.TB, backend simulation.TmpfsBackend, files int) map[string]float64 {
 	t.Helper()
-	cfg := tierConfig(t, tier)
+	cfg := backendConfig(t, backend)
 	cfg.UnknownSyscall = simulation.UnknownSyscallPassthrough // the guest reads the clock, which is not handled, and a line for each would hide what it prints
 	guest := strings.ReplaceAll(tmpfsTimingsGuest, "FILES_IN_THE_RUN", strconv.Itoa(files))
 	out := capturedStdout(t, func() { runCGuestIn(t, cfg, guest) })
@@ -373,29 +373,29 @@ func tmpfsTimings(t testing.TB, tier simulation.TmpfsTier, files int) map[string
 
 var tmpfsTimedOperations = []string{"create", "stat", "open", "rename", "list", "unlink"}
 
-var allTiers = []simulation.TmpfsTier{simulation.TmpfsTierMemory, simulation.TmpfsTierDirectory, simulation.TmpfsTierMount}
+var allBackends = []simulation.TmpfsBackend{simulation.TmpfsBackendBuiltin, simulation.TmpfsBackendDirectory, simulation.TmpfsBackendMount}
 
-// TestTmpfsTierTimings runs tmpfsTimingsGuest in each tier, which checks what the guest finds of a tmpfs of some size, and logs the timings (go test -v shows them).  They are for comparing the tiers on one host, and one run of a tier with another of the same: BenchmarkTmpfsTiers repeats them.
-func TestTmpfsTierTimings(t *testing.T) {
-	files := tierFiles(t)
-	for _, tier := range allTiers {
-		t.Run(tier.String(), func(t *testing.T) {
-			timings := tmpfsTimings(t, tier, files)
+// TestTmpfsBackendTimings runs tmpfsTimingsGuest in each backend, which checks what the guest finds of a tmpfs of some size, and logs the timings (go test -v shows them).  They are for comparing the backends on one host, and one run of a backend with another of the same: BenchmarkTmpfsBackends repeats them.
+func TestTmpfsBackendTimings(t *testing.T) {
+	files := backendFiles(t)
+	for _, backend := range allBackends {
+		t.Run(backend.String(), func(t *testing.T) {
+			timings := tmpfsTimings(t, backend, files)
 			for _, op := range tmpfsTimedOperations {
-				t.Logf("%d files in the %s tier: %-7s %9.0f ns per file", files, tier, op, timings[op])
+				t.Logf("%d files in the %s backend: %-7s %9.0f ns per file", files, backend, op, timings[op])
 			}
 		})
 	}
 }
 
-// BenchmarkTmpfsTiers is what a guest's operations on the files of a tmpfs cost in each tier, as the metrics of each operation (create-ns/file, and so on).  It is the cost of a syscall of the guest from the guest's side, which is what the supervisor's own work and every stop of the guest add up to, so a change to the tracer, to the descriptor hand-over of the tree, or to a layer shows in it.  The ns/op of the benchmark is the whole run, with the compile of the guest, and is not what to read.  A run is a second or more, so each is one iteration: use -count to have several to compare (benchstat does).
-func BenchmarkTmpfsTiers(b *testing.B) {
-	files := tierFiles(b)
-	for _, tier := range allTiers {
-		b.Run(tier.String(), func(b *testing.B) {
+// BenchmarkTmpfsBackends is what a guest's operations on the files of a tmpfs cost in each backend, as the metrics of each operation (create-ns/file, and so on).  It is the cost of a syscall of the guest from the guest's side, which is what the supervisor's own work and every stop of the guest add up to, so a change to the tracer, to the descriptor hand-over of the tree, or to a layer shows in it.  The ns/op of the benchmark is the whole run, with the compile of the guest, and is not what to read.  A run is a second or more, so each is one iteration: use -count to have several to compare (benchstat does).
+func BenchmarkTmpfsBackends(b *testing.B) {
+	files := backendFiles(b)
+	for _, backend := range allBackends {
+		b.Run(backend.String(), func(b *testing.B) {
 			sums := map[string]float64{}
 			for i := 0; i < b.N; i++ {
-				for op, ns := range tmpfsTimings(b, tier, files) {
+				for op, ns := range tmpfsTimings(b, backend, files) {
 					sums[op] += ns
 				}
 			}
