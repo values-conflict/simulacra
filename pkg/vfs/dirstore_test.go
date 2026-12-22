@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/values-conflict/simulacra/internal/scaling"
 	"github.com/values-conflict/simulacra/pkg/vfs/inode"
 	"github.com/values-conflict/simulacra/pkg/vfs/upper"
 	"golang.org/x/sys/unix"
@@ -1106,38 +1107,70 @@ func TestAfterOpenIsNothingWhereAResidualSaysTheMode(t *testing.T) {
 func BenchmarkDirectoryLayer(b *testing.B) {
 	for _, n := range []int{1000, 10000} {
 		b.Run(fmt.Sprintf("records=%d", n), func(b *testing.B) {
-			f := newDirFixture(b)
-			f.Res.SetDelay(100 * time.Millisecond) // as a run has it: changes are written in bursts, and not each
-			// before the directory is removed (cleanups run last to first), as the write of a burst that waits would put the file back in it
-			b.Cleanup(func() {
-				if err := f.Res.Close(); err != nil {
-					b.Error(err)
-				}
-			})
-			hostUID, _ := hostOwner(b, f.Upper)
-			other := hostUID + 7
-			for i := 0; i < n; i++ {
-				dir := fmt.Sprintf("/d%d", i/100)
-				if i%100 == 0 {
-					must(b, f.S.Mkdir(dir, 0o755, other, other))
-				}
-				must(b, f.S.Mknod(fmt.Sprintf("%s/f%d", dir, i), unix.S_IFREG|0o644, 0, other, other))
-			}
-			b.Run("create-and-remove", func(b *testing.B) {
-				b.ReportAllocs()
-				for i := 0; i < b.N; i++ {
-					must(b, f.S.Mknod("/d0/new", unix.S_IFREG|0o644, 0, other, other))
-					must(b, f.S.Unlink("/d0/new"))
-				}
-			})
-			b.Run("resolve", func(b *testing.B) {
-				b.ReportAllocs()
-				for i := 0; i < b.N; i++ {
-					if _, err := f.V.Resolve("/d0/f1", ResolveOpts{}); err != nil {
-						b.Fatal(err)
+			for _, op := range directoryLayerOps {
+				b.Run(op.name, func(b *testing.B) {
+					do := op.build(b, n)
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						if err := do(); err != nil {
+							b.Fatal(err)
+						}
 					}
-				}
-			})
+				})
+			}
 		})
+	}
+}
+
+// directoryLayerOps are what BenchmarkDirectoryLayer times, each made for a layer of n records.
+var directoryLayerOps = []struct {
+	name  string
+	build scaling.Build
+}{
+	{"create-and-remove", func(tb testing.TB, n int) scaling.Op {
+		f, other := layerOf(tb, n)
+		return func() error {
+			if err := f.S.Mknod("/d0/new", unix.S_IFREG|0o644, 0, other, other); err != nil {
+				return err
+			}
+			return f.S.Unlink("/d0/new")
+		}
+	}},
+	{"resolve", func(tb testing.TB, n int) scaling.Op {
+		f, _ := layerOf(tb, n)
+		return func() error {
+			_, err := f.V.Resolve("/d0/f1", ResolveOpts{})
+			return err
+		}
+	}},
+}
+
+// layerOf is a directory layer that keeps n records, each of a file with an owner that the host's files cannot have, and that owner.
+func layerOf(tb testing.TB, n int) (*dirFixture, uint32) {
+	f := newDirFixture(tb)
+	f.Res.SetDelay(100 * time.Millisecond) // as a run has it: changes are written in bursts, and not each
+	// before the directory is removed (cleanups run last to first), as the write of a burst that waits would put the file back in it
+	tb.Cleanup(func() {
+		if err := f.Res.Close(); err != nil {
+			tb.Error(err)
+		}
+	})
+	hostUID, _ := hostOwner(tb, f.Upper)
+	other := hostUID + 7
+	for i := 0; i < n; i++ {
+		dir := fmt.Sprintf("/d%d", i/100)
+		if i%100 == 0 {
+			must(tb, f.S.Mkdir(dir, 0o755, other, other))
+		}
+		must(tb, f.S.Mknod(fmt.Sprintf("%s/f%d", dir, i), unix.S_IFREG|0o644, 0, other, other))
+	}
+	return f, other
+}
+
+// What BenchmarkDirectoryLayer shows, as a test: a create and a removal, and a lookup, cost the same in a layer of ten times the records, to within what the cache of a larger one costs (a look at every record of the layer is ten times as much).
+func TestDirectoryLayerDoesNotGrowWithItsRecords(t *testing.T) {
+	for _, op := range directoryLayerOps {
+		t.Run(op.name, func(t *testing.T) { scaling.Level(t, 1000, 10000, 5, op.build) })
 	}
 }

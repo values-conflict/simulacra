@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-json-experiment/json"
+	"github.com/values-conflict/simulacra/internal/scaling"
 )
 
 // scanUnder is what Under was before the index: every record looked at, which is the answer that the index has to give.
@@ -298,30 +299,43 @@ func BenchmarkFlush(b *testing.B) {
 func BenchmarkCreateAndRemove(b *testing.B) {
 	for _, n := range []int{1000, 10000, 100000} {
 		b.Run(fmt.Sprintf("records=%d", n), func(b *testing.B) {
-			r := New("", true)
-			for i := 0; i < n; i++ {
-				if err := r.Set(fmt.Sprintf("/d%d/f%d", i/100, i), &ResidualRecord{UID: uintp(0), GID: uintp(0)}); err != nil {
-					b.Fatal(err)
-				}
-			}
+			op := createAndRemove(b, n)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if err := r.Transact(func(tx *Txn) error {
-					tx.Links()
-					tx.Set("/d0/new", &ResidualRecord{UID: uintp(1), GID: uintp(1)})
-					return nil
-				}); err != nil {
-					b.Fatal(err)
-				}
-				if err := r.Transact(func(tx *Txn) error {
-					tx.Under("/d0/new")
-					tx.Set("/d0/new", nil)
-					return nil
-				}); err != nil {
+				if err := op(); err != nil {
 					b.Fatal(err)
 				}
 			}
 		})
 	}
+}
+
+// createAndRemove is a layer of n records, and the Residual's part of making a file in it and removing it.
+func createAndRemove(tb testing.TB, n int) scaling.Op {
+	r := New("", true)
+	for i := 0; i < n; i++ {
+		if err := r.Set(fmt.Sprintf("/d%d/f%d", i/100, i), &ResidualRecord{UID: uintp(0), GID: uintp(0)}); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	return func() error {
+		if err := r.Transact(func(tx *Txn) error {
+			tx.Links()
+			tx.Set("/d0/new", &ResidualRecord{UID: uintp(1), GID: uintp(1)})
+			return nil
+		}); err != nil {
+			return err
+		}
+		return r.Transact(func(tx *Txn) error {
+			tx.Under("/d0/new")
+			tx.Set("/d0/new", nil)
+			return nil
+		})
+	}
+}
+
+// What BenchmarkCreateAndRemove shows, as a test: a create and a removal cost the same in a layer of ten times the records, to within what the cache of a larger one costs (a look at every record is ten times as much).
+func TestCreateAndRemoveDoNotGrowWithTheLayer(t *testing.T) {
+	scaling.Level(t, 1000, 10000, 5, createAndRemove)
 }
