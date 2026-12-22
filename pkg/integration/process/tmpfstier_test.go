@@ -5,6 +5,7 @@ package process_test
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -189,5 +190,143 @@ func TestTmpfsDirectoryLeavesNothingOnTheHost(t *testing.T) {
 	runCGuestIn(t, tierConfig(t, simulation.TmpfsTierDirectory), tmpfsAlikeGuest)
 	if after := leftIn(t, dir); len(after) != len(before) {
 		t.Errorf("the host's %s had %v and has %v: a run of a directory-backed tmpfs left its own", dir, before, after)
+	}
+}
+
+// A guest that makes, looks at, opens, renames, lists and removes files in a tmpfs, a hundred to a directory, and says what each took per file.  What it finds it checks, so that it is a test of the tiers at a size that a small one does not reach (a directory's count of entries, the order of names), and the timings are the same work in each tier, which makes them comparable between tiers and between runs on one host, and not between hosts.
+const tmpfsTimingsGuest = `
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define FILES FILES_IN_THE_RUN
+#define PER 100 /* files to a directory */
+#define DIRS ((FILES + PER - 1) / PER)
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed at %d: %s (errno %d: %s)\n", n, i, #cond, errno, strerror(errno)); return n; } } while (0)
+
+static long long now(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static void report(const char *what, long long since) {
+	printf("timing %-7s %9lld ns per file\n", what, (now() - since) / FILES);
+	fflush(stdout);
+}
+
+static void path(char *out, size_t size, int i, char kind) {
+	snprintf(out, size, "/mnt/d%d/%c%d", i / PER, kind, i);
+}
+
+/* the number of names in a directory, not counting . and .. */
+static int names(const char *dir) {
+	DIR *d = opendir(dir);
+	int n = 0;
+	if (!d) return -1;
+	for (struct dirent *e; (e = readdir(d)) != NULL;) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) n++;
+	closedir(d);
+	return n;
+}
+
+int main(void) {
+	char p[64], q[64];
+	struct stat st;
+	int i = 0, fd;
+	long long t;
+
+	for (i = 0; i < DIRS; i++) {
+		snprintf(p, sizeof p, "/mnt/d%d", i);
+		CHECK(10, mkdir(p, 0755) == 0);
+	}
+
+	t = now();
+	for (i = 0; i < FILES; i++) {
+		path(p, sizeof p, i, 'f');
+		fd = open(p, O_CREAT | O_EXCL | O_WRONLY, 0600);
+		CHECK(20, fd >= 0 && write(fd, "0123456789abcdef", 16) == 16 && close(fd) == 0);
+	}
+	report("create", t);
+
+	t = now();
+	for (i = 0; i < FILES; i++) {
+		path(p, sizeof p, i, 'f');
+		CHECK(30, stat(p, &st) == 0 && st.st_size == 16 && S_ISREG(st.st_mode));
+	}
+	report("stat", t);
+
+	t = now();
+	for (i = 0; i < FILES; i++) {
+		path(p, sizeof p, i, 'f');
+		fd = open(p, O_RDONLY);
+		CHECK(40, fd >= 0 && close(fd) == 0);
+	}
+	report("open", t);
+
+	t = now();
+	for (i = 0; i < FILES; i++) {
+		path(p, sizeof p, i, 'f');
+		path(q, sizeof q, i, 'g');
+		CHECK(50, rename(p, q) == 0);
+	}
+	report("rename", t);
+
+	t = now();
+	for (i = 0; i < DIRS; i++) {
+		snprintf(p, sizeof p, "/mnt/d%d", i);
+		CHECK(60, names(p) == (i < DIRS - 1 || FILES % PER == 0 ? PER : FILES % PER));
+	}
+	i = 0;
+	CHECK(61, names("/mnt") == DIRS);
+	report("list", t);
+
+	/* what was renamed is under its new name only, and is what was written */
+	for (i = 0; i < FILES; i += 7) {
+		path(p, sizeof p, i, 'f');
+		path(q, sizeof q, i, 'g');
+		CHECK(70, stat(p, &st) < 0 && errno == ENOENT && stat(q, &st) == 0 && st.st_size == 16);
+	}
+
+	t = now();
+	for (i = 0; i < FILES; i++) {
+		path(q, sizeof q, i, 'g');
+		CHECK(80, unlink(q) == 0);
+	}
+	report("unlink", t);
+
+	for (i = 0; i < DIRS; i++) {
+		snprintf(p, sizeof p, "/mnt/d%d", i);
+		CHECK(90, names(p) == 0 && rmdir(p) == 0);
+	}
+	CHECK(91, names("/mnt") == 0);
+	return 0;
+}
+`
+
+// TestTmpfsTierTimings runs tmpfsTimingsGuest in each tier.  The size is 300 files, which is a second or so; SIMULACRA_TIER_FILES sets another (20000 shows what a run of a build or an install does to a tier), and go test -v shows the timings, which the guest prints.  A tier that is a directory of a tmpfs of the host's has the host's space for the files: a file is a page, so 20000 of them are 80 MiB, which the 64 MiB of /dev/shm in a container does not hold.
+func TestTmpfsTierTimings(t *testing.T) {
+	files := 300
+	if v := os.Getenv("SIMULACRA_TIER_FILES"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			t.Fatalf("SIMULACRA_TIER_FILES=%q: want a number of files, one or more", v)
+		}
+		files = n
+	}
+	guest := strings.ReplaceAll(tmpfsTimingsGuest, "FILES_IN_THE_RUN", strconv.Itoa(files))
+	for _, tier := range []simulation.TmpfsTier{simulation.TmpfsTierMemory, simulation.TmpfsTierDirectory, simulation.TmpfsTierMount} {
+		t.Run(tier.String(), func(t *testing.T) {
+			t.Logf("%d files in the %s tier", files, tier)
+			cfg := tierConfig(t, tier)
+			cfg.UnknownSyscall = simulation.UnknownSyscallPassthrough // the guest reads the clock, which is not handled, and a line for each would hide what it prints
+			runCGuestIn(t, cfg, guest)
+		})
 	}
 }

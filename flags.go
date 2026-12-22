@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"runtime/pprof"
 	"sync"
 
 	"github.com/spf13/pflag"
@@ -70,6 +71,29 @@ func (f *failsafeWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+// startCPUProfile starts a CPU profile of this process into the file at path, which is created (or emptied), and returns what ends it: stop writes the profile out and closes the file, and may be called more than once, since an exit that skips the deferred calls has to call it itself.  An empty path profiles nothing.
+//
+// What it samples is the supervisor and nothing else: the guest is a process of its own, which no sample of this one reaches, so the profile is of the cost of serving a guest and not of what the guest does.  It is CPU time, too: the time that the supervisor spends waiting for the guest is not in it.
+func startCPUProfile(path string) (stop func(), err error) {
+	if path == "" {
+		return func() {}, nil
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return nil, fmt.Errorf("--cpuprofile: %w", err)
+	}
+	if err := pprof.StartCPUProfile(f); err != nil {
+		f.Close() //nolint:errcheck // the profile is what failed
+		return nil, fmt.Errorf("--cpuprofile: %w", err)
+	}
+	return sync.OnceFunc(func() {
+		pprof.StopCPUProfile()
+		if err := f.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "simulacra: --cpuprofile: %v\n", err)
+		}
+	}), nil
 }
 
 // newLogHandler builds the log handler for --log-output: "" is stderr, "-" is stdout, "/dev/null" discards, and anything else is a file to create.  close releases that file.

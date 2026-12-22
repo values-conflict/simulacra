@@ -283,6 +283,12 @@ The supervisor continues running.  Do NOT crash on log write failure; logs are o
 
 **Rule of thumb:** `info` is for "what is the simulation doing?"; `debug` is for "how is the supervisor implementing it?"  If a message describes a guest-visible property (clock mode, kernel version, execution phase), it is `info`.  If it describes an internal mechanism choice (backing tier, transport, filter counts), it is `debug`.
 
+#### --cpuprofile flag
+
+`--cpuprofile=PATH` (a `run` flag) writes a CPU profile of simulacra itself to PATH, in the format that `go tool pprof` reads (`go tool pprof -top -cum simulacra PATH`).  It samples the supervisor and only the supervisor: the guest is a process of its own and is never sampled, so the profile is of the cost of serving a guest (reading its syscalls, the VFS, the tracer's hand-offs between threads) and not of what the guest does.  It is CPU time, so a wait is not in it, whether the supervisor waits for the guest or the guest for the supervisor: an operation that is slow and is a few per cent of the samples is slow in a wait, and a count of the stops it causes is what finds that.
+
+The file is created, or emptied if it is there.  PATH follows the explicit-path rule (a bare name is a startup error), a PATH that cannot be created is a startup error (125) before the guest runs, as a `--log-output` that cannot be opened is, and giving the flag twice is one too.  The profile is ended and closed whichever way the run ends (the guest's exit, its death by a signal, a guest that is not found); a supervisor that is itself killed leaves a profile that is not finished.  There is no memory or block profile: a find that needs one adds it the same way.
+
 #### Working directory
 
 Default: translate the supervisor's real `pwd` into a virtual path using the VFS mount table.
@@ -894,7 +900,7 @@ All other repeatable flags accumulate distinct entries (each occurrence adds a l
 
 **Bitset flags** (`--cap-add`, `--cap-drop`) are set operations: each occurrence unions its argument into the add or drop set.  Conflict detection applies (see `--cap-add`/`--cap-drop` section); the rules there supersede this general description.
 
-**Single-valued flags** (flags that set one scalar value) are a **startup error** if specified more than once.  Affected flags: `--hostname`, `--user`, `--log-level`, `--log-output`, `--color`, `--kernel-version`, `--uname-machine`, `--abstract-sockets`, `--unknown-syscall`, `--pid`, `--time`, `--time-mode`, `--cgroup-mode`, and `--ulimit` for the same resource name.
+**Single-valued flags** (flags that set one scalar value) are a **startup error** if specified more than once.  Affected flags: `--hostname`, `--user`, `--log-level`, `--log-output`, `--cpuprofile`, `--color`, `--kernel-version`, `--uname-machine`, `--abstract-sockets`, `--unknown-syscall`, `--pid`, `--time`, `--time-mode`, `--cgroup-mode`, and `--ulimit` for the same resource name.
 
 **Boolean flags** (`--read-only`, `--env-clear`) are idempotent -- specifying twice is equivalent to specifying once; no error.  `--in-memory` is the exception: it adds a layer, and giving it twice is a startup error.
 

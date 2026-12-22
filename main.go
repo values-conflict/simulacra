@@ -185,6 +185,8 @@ type runFlags struct {
 	inMemory bool
 	readOnly bool
 	workdir  string
+
+	cpuProfile string
 }
 
 // register declares the run subcommand's flags, bound to f.
@@ -209,7 +211,9 @@ func (f *runFlags) register(flags *pflag.FlagSet) {
 	flags.BoolVar(&f.inMemory, "in-memory", false, "make the guest's tree writable in memory: a tmpfs over every other layer of /, which what the guest makes goes to, and which nothing of leaves the process")
 	flags.BoolVar(&f.readOnly, "read-only", false, "make the guest's tree read-only, the host's own files too: a change is refused with EROFS (without it, a bare run changes the host's files)")
 	flags.StringVarP(&f.workdir, "workdir", "w", "", "guest initial working directory (virtual path; resolved through the VFS)")
-	singleValued(flags, "unknown-syscall", "pid", "user", "workdir")
+	flags.StringVar(&f.cpuProfile, "cpuprofile", "",
+		"write a CPU profile of simulacra itself to PATH, to read with go tool pprof.  It samples the supervisor's CPU time (serving the guest's syscalls, the VFS, the tracer) and not the guest, which is a process of its own and is not sampled, nor the time spent waiting for the guest")
+	singleValued(flags, "unknown-syscall", "pid", "user", "workdir", "cpuprofile")
 	// the other tools' name for it: sharing the value makes giving both a duplicate too
 	flags.AddFlag(&pflag.Flag{Name: "chdir", Usage: "alias for --workdir", Value: flags.Lookup("workdir").Value, Hidden: true})
 }
@@ -337,6 +341,22 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 	}
 	cfg.Workdir = f.workdir
 
+	// --cpuprofile: the last of the startup checks, so that a run that is refused leaves no file; every way out below that skips the deferred calls ends the profile itself
+	if f.cpuProfile != "" {
+		if err := explicitPath(f.cpuProfile); err != nil {
+			return fmt.Errorf("--cpuprofile: %w", err)
+		}
+	}
+	stopProfile, err := startCPUProfile(f.cpuProfile)
+	if err != nil {
+		return err
+	}
+	defer stopProfile()
+	exit := func(code int) {
+		stopProfile()
+		os.Exit(code)
+	}
+
 	signals, stopSignals := proxiedSignals()
 	defer stopSignals()
 	cfg.Signals = signals
@@ -351,29 +371,30 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 	if err != nil {
 		if errors.Is(err, simulation.ErrSupervisorCrashed) {
 			fmt.Fprintln(os.Stderr, "simulacra:", err)
-			os.Exit(1)
+			exit(1)
 		}
 		if errors.Is(err, simulation.ErrWatchdogStalled) {
 			fmt.Fprintln(os.Stderr, "simulacra:", err)
-			os.Exit(2)
+			exit(2)
 		}
 		errStr := err.Error()
 		if strings.Contains(errStr, "no such file") || strings.Contains(errStr, "not found") {
 			fmt.Fprintf(os.Stderr, "simulacra: %s: not found\n", binary)
-			os.Exit(127)
+			exit(127)
 		}
 		if strings.Contains(errStr, "permission denied") {
 			fmt.Fprintf(os.Stderr, "simulacra: %s: permission denied\n", binary)
-			os.Exit(126)
+			exit(126)
 		}
 		return err
 	}
 
 	closeLog()
+	stopProfile()
 	if result.Signal != 0 {
 		dieBySignal(result.Signal)
 	}
-	os.Exit(result.ExitCode)
+	exit(result.ExitCode)
 	return nil
 }
 
