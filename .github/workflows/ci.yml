@@ -253,9 +253,9 @@ jobs:
           [ ! -e /tmp/smoke-bare ]
 
           # Phase 4.5 (tmpfs tiers): a run leaves nothing of its own on the host, in whichever tier its tmpfs was kept (a directory of /tmp where that is a tmpfs, a mount where the supervisor can make one, the tree where neither), neither a directory nor a mount, and a tier that is none is refused at startup
-          before="$(ls -d /tmp/simulacra-* 2>/dev/null | wc -l)"
+          before="$(find /tmp -maxdepth 1 -name 'simulacra-*' | wc -l)"
           [ "$(/tmp/simulacra run --in-memory sh -c 'echo kept > /smoke-kept; cat /smoke-kept' 2>/dev/null)" = kept ]
-          [ "$(ls -d /tmp/simulacra-* 2>/dev/null | wc -l)" = "$before" ]
+          [ "$(find /tmp -maxdepth 1 -name 'simulacra-*' | wc -l)" = "$before" ]
           [ "$(grep -c ' /tmp/simulacra-' /proc/self/mounts || true)" = 0 ]
           rc=0
           SIMULACRA_TMPFS_TIER=fast /tmp/simulacra run true 2>/dev/null || rc=$?

@@ -600,8 +600,9 @@ int main(void) {
 }
 `
 
+// The limit is of the tree, which counts bytes: the kernel's tmpfs, which a run with SIMULACRA_TMPFS_TIER=mount makes of /small, holds whole pages, so that a size of 100 is a page of 4096 and a write of 60 more bytes is whole.
 func TestMemSizeLimit(t *testing.T) {
-	cfg := simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/small").WithSize(100), simulation.TmpfsMount("/big")}}
+	cfg := simulation.Config{TmpfsTier: simulation.TmpfsTierMemory, Mounts: []simulation.MountSpec{simulation.TmpfsMount("/small").WithSize(100), simulation.TmpfsMount("/big")}}
 	runCGuestIn(t, cfg, memLimitGuest)
 }
 
