@@ -79,7 +79,8 @@ func TestTheNextRunTakesAwayWhatAKilledSupervisorLeft(t *testing.T) {
 			run := func(guest string) (*exec.Cmd, *bytes.Buffer) {
 				var stderr bytes.Buffer
 				cmd := exec.CommandContext(t.Context(), os.Args[0], "run", "--unknown-syscall=passthrough", "--tmpfs", "/scratch:noexec", "/bin/sh", "-c", guest)
-				cmd.Env = append(os.Environ(), asSimulacra+"=1", "TMPDIR="+tmp, simulation.TmpfsTierEnv+"="+tier)
+				// the one directory to look in, since a host that has another tmpfs (a container's /tmp is one that programs run from) is looked in as well, and is taken before a noexec one
+				cmd.Env = append(os.Environ(), asSimulacra+"=1", "TMPDIR="+tmp, simulation.TmpfsDirsEnv+"="+tmp, simulation.TmpfsTierEnv+"="+tier)
 				cmd.Stderr = &stderr
 				cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 				cmd.WaitDelay = 10 * time.Second
@@ -100,13 +101,16 @@ func TestTheNextRunTakesAwayWhatAKilledSupervisorLeft(t *testing.T) {
 			t.Cleanup(func() { syscall.Kill(-first.Process.Pid, syscall.SIGKILL) }) //nolint:errcheck // gone, if the test got that far
 			expect(t, up, "up")
 			left, err := filepath.Glob(filepath.Join(tmp, scratch.Prefix+"*"))
-			if err != nil || len(left) == 0 {
-				t.Fatalf("the supervisor made no directory in %s: %v\n%s", tmp, err, stderr)
+			if err != nil {
+				t.Fatal(err)
 			}
 			if err := syscall.Kill(-first.Process.Pid, syscall.SIGKILL); err != nil { // the group, as a container's end kills it
 				t.Fatal(err)
 			}
 			first.Wait() //nolint:errcheck // killed
+			if len(left) == 0 {
+				t.Fatalf("the supervisor made no directory in %s\n%s", tmp, stderr)
+			}
 			for _, d := range left {
 				if _, err := os.Lstat(d); err != nil {
 					t.Fatalf("a killed supervisor took away %s itself: %v", d, err)
