@@ -13,16 +13,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/values-conflict/simulacra/internal/scratch"
 	"github.com/values-conflict/simulacra/pkg/vfs/mem"
 	"golang.org/x/sys/unix"
 )
 
 // backingStore is where the real FIFOs and sockets are made, and the copies of the programs of a tree that the kernel is to run.
 type backingStore struct {
-	mu    sync.Mutex
-	dir   string
-	next  uint64
-	names map[string]string // the name a guest bound each real socket by, by the real one's path
+	mu      sync.Mutex
+	dir     string
+	release func() // lets go of the lock that says to a later supervisor that this one is alive in dir
+	next    uint64
+	names   map[string]string // the name a guest bound each real socket by, by the real one's path
 
 	// programsMu is held while a copy is looked for or made, and while a description of one is opened, so that the copy a changed file replaces is never closed from under a description being opened of it.
 	programsMu sync.Mutex
@@ -91,11 +93,17 @@ func (b *backingStore) path() (string, error) {
 		// ISOLATION: a directory of the supervisor's own, made in the host's temporary directory.
 		// Checked against: the supervisor file access rule -- nothing of the guest's choosing is in the path.
 		// Safe because: it is made with mode 0700 by the supervisor's user, which is the guest's too, and holds only what the supervisor made in it; it is removed when the supervisor ends.
-		dir, err := os.MkdirTemp("", "simulacra-")
+		scratch.Sweep(os.TempDir())
+		dir, err := os.MkdirTemp("", scratch.Prefix)
 		if err != nil {
 			return "", err
 		}
-		b.dir = dir
+		release, err := scratch.Hold(dir)
+		if err != nil {
+			scratch.RemoveTree(dir) //nolint:errcheck // what could not be locked is not kept
+			return "", err
+		}
+		b.dir, b.release = dir, release
 	}
 	b.next++
 	return filepath.Join(b.dir, "n"+strconv.FormatUint(b.next, 36)), nil
@@ -277,6 +285,7 @@ func (b *backingStore) close() {
 		// Checked against: the supervisor file access rule -- the path is the one the store made, not a guest's.
 		// Safe because: it is a directory this supervisor made, and holds only what it made.
 		os.RemoveAll(b.dir) //nolint:errcheck // there is nothing to do about it
-		b.dir = ""
+		b.release()
+		b.dir, b.release = "", nil
 	}
 }

@@ -3,13 +3,13 @@ package simulation
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
+	"github.com/values-conflict/simulacra/internal/scratch"
 	"github.com/values-conflict/simulacra/pkg/vfs"
 	"golang.org/x/sys/unix"
 )
@@ -131,13 +131,22 @@ func newTmpfsBacking(cfg Config, caps RuntimeCaps, v *vfs.VirtualFS, host tierHo
 	return &tmpfsBacking{host: host, forced: forced, caps: caps, v: v, dirs: dirs}, nil
 }
 
-// root makes the directory simulacra-ID in d, and has it taken away, with what is in it, when the VirtualFS is closed.
+// root makes the directory simulacra-ID in d, and has it taken away, with what is in it, when the VirtualFS is closed.  It holds the lock that tells a later supervisor that this one is alive, and takes away first what a supervisor that was killed left in d ([scratch.Sweep]).
 func (b *tmpfsBacking) root(d string) (string, error) {
-	dir, err := b.host.mkdirTemp(d, "simulacra-")
+	scratch.Sweep(d)
+	dir, err := b.host.mkdirTemp(d, scratch.Prefix)
 	if err != nil {
 		return "", err
 	}
-	b.v.OnClose(func() error { return removeTree(dir) })
+	release, err := scratch.Hold(dir)
+	if err != nil {
+		scratch.RemoveTree(dir) //nolint:errcheck // what could not be locked is not kept
+		return "", err
+	}
+	b.v.OnClose(func() error {
+		defer release()
+		return scratch.RemoveTree(dir)
+	})
 	return dir, nil
 }
 
@@ -329,7 +338,7 @@ func (b *tmpfsBacking) layer(ms *MountSpec) (vfs.Layer, error) {
 		if err := b.host.mount("tmpfs", dir, "tmpfs", probeFlags&^unix.MS_NOEXEC, mountData(ms)); err != nil {
 			return vfs.Layer{}, fmt.Errorf("mount the tmpfs: %w", err)
 		}
-		// first made is last taken away: the mount goes (detached, so that a file that is still open does not keep it) before the directory it is on, which removeTree of the root then finds empty
+		// first made is last taken away: the mount goes (detached, so that a file that is still open does not keep it) before the directory it is on, which the removal of the root then finds empty
 		b.v.OnClose(func() error {
 			// ISOLATION: unmount of the tmpfs that this supervisor mounted (tier 1).
 			// Checked against: the isolation invariant -- the mount table is shared, and only the mounts that the supervisor made are taken out of it.
@@ -360,18 +369,4 @@ func (b *tmpfsBacking) layer(ms *MountSpec) (vfs.Layer, error) {
 		return vfs.Layer{}, fmt.Errorf("give the tmpfs its root: %w", err)
 	}
 	return layer, nil
-}
-
-// removeTree takes away a directory that the supervisor made for a mount, and all that a guest made in it, whatever modes the guest gave them (a directory that has none for its owner cannot be listed or emptied).
-func removeTree(dir string) error {
-	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error { //nolint:errcheck // what cannot be walked is left to RemoveAll to say
-		if d != nil && d.IsDir() {
-			os.Chmod(p, 0o700) //nolint:errcheck // a directory of the host's own, which only a guest's mode has made unreadable
-		}
-		return nil
-	})
-	// ISOLATION: removal of a directory tree of the host's.
-	// Checked against: the supervisor file access rule -- the path is one that the supervisor made (simulacra-ID, in a temporary directory), and what is below it a guest made.
-	// Safe because: RemoveAll does not follow a symbolic link, so a link that a guest made in it is removed and not what it names, and the directory is the supervisor's, taken away at the end of the run that made it.
-	return os.RemoveAll(dir)
 }

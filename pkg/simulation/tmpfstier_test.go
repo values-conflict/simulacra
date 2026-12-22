@@ -367,34 +367,6 @@ func TestTmpfsMountFailureIsAnErrorAndLeavesNothing(t *testing.T) {
 	}
 }
 
-// A directory that a guest gave a mode that its owner cannot use is still taken away.
-func TestRemoveTreeTakesAwayWhatAGuestLockedUp(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "simulacra-x")
-	if err := os.MkdirAll(filepath.Join(root, "a", "b"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "a", "b", "f"), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("/etc", filepath.Join(root, "a", "link")); err != nil {
-		t.Fatal(err)
-	}
-	for _, d := range []string{filepath.Join(root, "a", "b"), filepath.Join(root, "a")} {
-		if err := os.Chmod(d, 0o000); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := removeTree(root); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Lstat(root); !os.IsNotExist(err) {
-		t.Errorf("the tree is still there: %v", err)
-	}
-	if _, err := os.Stat("/etc/passwd"); err != nil {
-		t.Errorf("what the link named is gone: %v", err)
-	}
-}
-
 // What the host refuses is the reason for another tier, or the error of the run when the tier was asked for, and what had been made is not left.
 func TestTmpfsHostFailures(t *testing.T) {
 	plain := TmpfsMount("/t")
@@ -409,6 +381,28 @@ func TestTmpfsHostFailures(t *testing.T) {
 		tier, why, err := b.choose(&plain)
 		if err != nil || tier != TmpfsTierMemory || !strings.Contains(why, "no directory to mount it on") || !strings.Contains(why, "no tmpfs of the host's to keep it in") {
 			t.Errorf("choose = %v, %q, %v: the host takes no directory, so the tree, and it says why of both", tier, why, err)
+		}
+	})
+	t.Run("a directory that cannot be held", func(t *testing.T) {
+		h := newFakeHost(t, 1)
+		h.tmpfs(h.dirs[0], false)
+		host := h.host()
+		host.mkdirTemp = func(dir, pattern string) (string, error) {
+			root, err := os.MkdirTemp(dir, pattern)
+			if err != nil {
+				return "", err
+			}
+			return root, os.WriteFile(filepath.Join(root, ".lock"), nil, 0o600) // the name of the lock is taken
+		}
+		v := vfs.New()
+		defer v.Close() //nolint:errcheck
+		b, _ := newTmpfsBacking(Config{}, sysAdmin(), v, host)
+		tier, why, err := b.choose(&plain)
+		if err != nil || tier != TmpfsTierMemory || !strings.Contains(why, "file exists") {
+			t.Errorf("choose = %v, %q, %v: a directory that cannot be held is none, so the tree", tier, why, err)
+		}
+		if left, _ := os.ReadDir(h.dirs[0]); len(left) != 0 {
+			t.Errorf("a directory that could not be held was left: %d entries", len(left))
 		}
 	})
 	t.Run("a directory that is not there is not a tmpfs", func(t *testing.T) {
@@ -474,7 +468,11 @@ func TestTmpfsHostFailures(t *testing.T) {
 		calls := 0
 		host.mkdirTemp = func(dir, pattern string) (string, error) {
 			calls++
-			return filepath.Join(h.dirs[0], "not-a-directory", "root"), nil // the root is a path that has nothing to be made in
+			root, err := os.MkdirTemp(dir, pattern)
+			if err != nil {
+				return "", err
+			}
+			return root, os.WriteFile(filepath.Join(root, "mnt-1"), nil, 0o600) // the name of the first mount's directory is taken
 		}
 		if _, err := buildVFS(Config{ReadOnly: true, Mounts: []MountSpec{plain}}, RuntimeCaps{}, host); err == nil || !strings.Contains(err.Error(), "make the directory of the tmpfs") {
 			t.Errorf("buildVFS = %v, calls %d", err, calls)

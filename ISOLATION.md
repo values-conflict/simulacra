@@ -2,9 +2,13 @@
 
 Every place where the supervisor uses a resource of the host that guests share, or that a guest's choice could reach, carries an `// ISOLATION:` comment next to it, which says what it uses, which invariant of [DESIGN.md](DESIGN.md)'s "The Isolation Invariant" it was checked against, and why it is safe.  This file is generated from those comments by `go generate` (`gen_isolation.go`): do not edit it, change the comment.  A comment that is missing a part, or cites an invariant that DESIGN.md does not have, makes the generation fail.
 
-61 places.
+62 places.
 
 ## the isolation invariant
+
+- `internal/scratch/scratch.go`, `osHost`: unmount of a tmpfs that a supervisor which is gone mounted (tier 1).
+  - Checked: the mount table is shared, and only the mounts that a supervisor made are taken out of it.
+  - Safe because: target is a mount point at or below a directory that the supervisor made for the purpose (simulacra-ID, mode 0700, the user's own), whose lock no supervisor holds, and MNT_DETACH leaves a mount that a file still holds to go when the last is closed.
 
 - `pkg/ptrace/execmem_linux.go`, `supervisor.closeProgramFD`: native close in the guest process.
   - Checked: it closes one descriptor of the guest's own, which the supervisor gave it for the execve that failed and has just found to be still the same file.
@@ -107,6 +111,10 @@ Every place where the supervisor uses a resource of the host that guests share, 
   - Safe because: it is per-process, and guests regain the default at execve.
 
 ## the supervisor file access rule
+
+- `internal/scratch/scratch.go`, `RemoveTree`: removal of a directory tree of the host's.
+  - Checked: the path is one that the supervisor made (simulacra-ID, in a temporary directory), and what is below it a guest made.
+  - Safe because: RemoveAll does not follow a symbolic link, so a link that a guest made in it is removed and not what it names, and the directory is the supervisor's, taken away at the end of the run that made it, or by the next supervisor when its own was killed.
 
 - `pkg/ptrace/backing_linux.go`, `backingStore.close`: removal of the supervisor's own directory, by the name it made it with.
   - Checked: the path is the one the store made, not a guest's.
@@ -235,10 +243,6 @@ Every place where the supervisor uses a resource of the host that guests share, 
 - `pkg/ptrace/xattr_linux.go`, `hostXattrNames`: listing the attributes of a resolved file.
   - Checked: the path is what the VFS resolved.
   - Safe because: only attribute names are read.
-
-- `pkg/simulation/tmpfstier.go`, `removeTree`: removal of a directory tree of the host's.
-  - Checked: the path is one that the supervisor made (simulacra-ID, in a temporary directory), and what is below it a guest made.
-  - Safe because: RemoveAll does not follow a symbolic link, so a link that a guest made in it is removed and not what it names, and the directory is the supervisor's, taken away at the end of the run that made it.
 
 - `pkg/vfs/dirstore.go`, `dirStore.xattrState`: query of an extended attribute of the host file a layer holds.
   - Checked: the path is what the VFS resolved.

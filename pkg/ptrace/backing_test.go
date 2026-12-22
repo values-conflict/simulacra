@@ -5,6 +5,7 @@ package ptrace
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -267,5 +268,28 @@ func TestBackingStoreWithoutADirectory(t *testing.T) {
 		t.Errorf("program in memory with no directory: %q, %v, %v", host, f, err)
 	} else {
 		f.Close() //nolint:errcheck
+	}
+}
+
+// The store's directory is held for as long as the store is, so that the next supervisor to start does not take it away as one that a killed supervisor left, and a store that is closed leaves nothing, the lock included.
+func TestBackingStoreHoldsItsDirectory(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	var b backingStore
+	p, err := b.path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(p)
+	lock, err := os.Open(filepath.Join(dir, ".lock"))
+	if err != nil {
+		t.Fatalf("the directory has no lock: %v", err)
+	}
+	defer lock.Close() //nolint:errcheck
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+		t.Errorf("a lock on the directory of a store that is open = %v, want it held", err)
+	}
+	b.close()
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the directory of a store that is closed: %v", err)
 	}
 }
