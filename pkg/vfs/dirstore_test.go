@@ -4,6 +4,7 @@ package vfs
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -24,10 +25,10 @@ type dirFixture struct {
 	S            *dirStore
 }
 
-func newDirFixture(t *testing.T) *dirFixture { return newDirFixtureOver(t, nil) }
+func newDirFixture(t testing.TB) *dirFixture { return newDirFixtureOver(t, nil) }
 
 // newDirFixtureOver is a dirFixture whose host directory has the records lowerRes.
-func newDirFixtureOver(t *testing.T, lowerRes map[string]map[string]any) *dirFixture {
+func newDirFixtureOver(t testing.TB, lowerRes map[string]map[string]any) *dirFixture {
 	t.Helper()
 	lower, upperDir := t.TempDir(), t.TempDir()
 	layerTree(t, lower)
@@ -37,7 +38,7 @@ func newDirFixtureOver(t *testing.T, lowerRes map[string]map[string]any) *dirFix
 }
 
 // hostOwner is who owns what is made in dir, and in which group.
-func hostOwner(t *testing.T, dir string) (uid, gid uint32) {
+func hostOwner(t testing.TB, dir string) (uid, gid uint32) {
 	t.Helper()
 	var st unix.Stat_t
 	if err := unix.Stat(dir, &st); err != nil {
@@ -66,7 +67,7 @@ func (f *dirFixture) gone(t *testing.T, p string) {
 	}
 }
 
-func must(t *testing.T, err error) {
+func must(t testing.TB, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
@@ -1098,5 +1099,39 @@ func TestAfterOpenIsNothingWhereAResidualSaysTheMode(t *testing.T) {
 	f := newDirFixture(t)
 	if (&WriteTarget{Store: f.S, Rel: "/ro"}).AfterOpen(0o444) != nil {
 		t.Error("a layer with a Residual has something to be done after an open")
+	}
+}
+
+// BenchmarkDirectoryLayer is what a create and a removal in a directory layer cost, and a lookup of a name that has a record, when the layer keeps n records (what a guest that made a lot of files has, each with an owner that the host's files cannot have): a host directory, the Residual's part, and the lookup through the layers.  None may grow with n: a look at every record of the layer at each create made one of 40000 files take twice as long as the run of 20000 (the Residual alone is BenchmarkCreateAndRemove in the inode package).
+func BenchmarkDirectoryLayer(b *testing.B) {
+	for _, n := range []int{1000, 10000} {
+		b.Run(fmt.Sprintf("records=%d", n), func(b *testing.B) {
+			f := newDirFixture(b)
+			f.Res.SetDelay(100 * time.Millisecond) // as a run has it: changes are written in bursts, and not each
+			hostUID, _ := hostOwner(b, f.Upper)
+			other := hostUID + 7
+			for i := 0; i < n; i++ {
+				dir := fmt.Sprintf("/d%d", i/100)
+				if i%100 == 0 {
+					must(b, f.S.Mkdir(dir, 0o755, other, other))
+				}
+				must(b, f.S.Mknod(fmt.Sprintf("%s/f%d", dir, i), unix.S_IFREG|0o644, 0, other, other))
+			}
+			b.Run("create-and-remove", func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					must(b, f.S.Mknod("/d0/new", unix.S_IFREG|0o644, 0, other, other))
+					must(b, f.S.Unlink("/d0/new"))
+				}
+			})
+			b.Run("resolve", func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					if _, err := f.V.Resolve("/d0/f1", ResolveOpts{}); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		})
 	}
 }

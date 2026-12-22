@@ -21,7 +21,7 @@ import (
 //	│   ├── inner    "in"
 //	│   └── link -> inner
 //	└── link2 -> file1
-func layerTree(t *testing.T, dir string) {
+func layerTree(t testing.TB, dir string) {
 	t.Helper()
 	mustWrite := func(p, content string, mode os.FileMode) {
 		if err := os.WriteFile(filepath.Join(dir, p), []byte(content), mode); err != nil {
@@ -59,7 +59,7 @@ type testVFS struct {
 	Upper *inode.Residual
 }
 
-func buildTestVFS(t *testing.T, lowerDir, upperDir string, lowerRes, upperRes map[string]map[string]any) *testVFS {
+func buildTestVFS(t testing.TB, lowerDir, upperDir string, lowerRes, upperRes map[string]map[string]any) *testVFS {
 	t.Helper()
 	v := New()
 
@@ -91,7 +91,7 @@ func buildTestVFS(t *testing.T, lowerDir, upperDir string, lowerRes, upperRes ma
 }
 
 // seededResidual writes a version-1 Residual file from a path->record field map and loads it (writable).
-func seededResidual(t *testing.T, path string, fields map[string]map[string]any) *inode.Residual {
+func seededResidual(t testing.TB, path string, fields map[string]map[string]any) *inode.Residual {
 	t.Helper()
 	var b string
 	b += `{"version":1`

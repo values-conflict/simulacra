@@ -148,6 +148,11 @@ jobs:
         # this exercises load-bearing platform code that can vary by Go version.
         run: go test -tags posix_trap -coverpkg=./... -covermode=atomic ${{ matrix.go != 'docker-386' && '-race' || '' }} -timeout 12m -count=1 ./... -args -test.gocoverdir="$GOCOVERDIR"
 
+      - name: go test -bench (one iteration)
+        # each benchmark runs once, so that they keep running: a fixture that changed under one fails here, and not for the next person who measures.  It does not gate on a time, which a shared runner's noise does not allow; what a benchmark shows is read across the sizes of one run (DESIGN.md, "Benchmarks of the tree").
+        # TODO write a test that fails when the cost at ten times the size is over about five times as much, which would gate on a scan (a ratio taken within one run is not the runner's noise) with the benchmarks as its measure, if another scan is found that a test of a few files missed.
+        run: go test -run '^$' -bench . -benchtime=1x -count=1 -timeout 12m ./...
+
       - name: go test (386)
         # the 32-bit build, run natively on an x86-64 machine (no emulator): what it can supervise of the runner's 64-bit userland it does, and the tests skip the programs it cannot (it refuses a 64-bit image, as it must).  The same tests run whole in a 32-bit container, once there is a leg for that.  No -race: the race detector is 64-bit only, and the docker legs test what the runner's own leg tests.
         if: ${{ matrix.arch == 'amd64' && !startsWith(matrix.go, 'docker-') }}

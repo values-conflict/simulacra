@@ -6972,12 +6972,17 @@ Additionally, Go does not guarantee the order of `init()` functions across files
 
 ### Performance benchmarking
 
-The ptrace round-trip overhead (~10-50µs per intercepted syscall) has not been formally quantified for real workloads.  Before any production deployment, benchmark:
+The ptrace round-trip overhead has been measured for the supervisor's own operations (below), and not yet for real workloads.  A stop of the guest costs 60 to 70 µs here (a container, 2026-12-21), where this section once guessed 10 to 50 µs for a whole syscall: an intercepted syscall that the supervisor answers has two stops, and a stat of a file of a tmpfs takes 0.14 ms.  Each stop is about 2.75 ptrace requests, and each request is a round trip to the locked tracer thread, which is where half of the supervisor's CPU goes (the Go runtime parking and waking threads).  Before any production deployment, benchmark:
 
 - dockerd startup time under simulacra vs native
 - Container start latency under simulacra vs native
 - Throughput for file-I/O-heavy workloads
 - The Anomaly test performance at each nesting level
+
+**Benchmarks of the tree** are where a hot path that was measured is kept, so that it can be measured again.  `go test -run '^$' -bench . -benchmem ./pkg/vfs/... ./pkg/integration/process/` runs them (the last needs `cc`, and each run of a tier is a second or more); with `-count=10` for each of two commits, `benchstat` (golang.org/x/perf/cmd/benchstat, not a dependency of the module) says whether one moved.  What each is for:
+
+- Four are guards of scaling, which each found a cost that grew with the number of files a guest made: `BenchmarkCreateAndRemove` (the Residual's part of a create in a layer of 1000, 10000 and 100000 records), `BenchmarkFlush` (a write of the Residual after a few changes), `BenchmarkDirectory` of the tree (a stat of a directory, of a name in it, a rename, with 100 to 10000 entries) and `BenchmarkDirectoryLayer` (a create and a removal, and a lookup, in a directory layer of 1000 and 10000 records).  What they show is the ratio between the sizes, which is level when nothing scans, so it is read across the sizes of one run, and not against a number from another host: the scans that were found made the largest size 10 to 1000 times slower than the smallest.
+- `BenchmarkTmpfsTiers` is the cost of each operation of a guest in each tier, as metrics (`open-ns/file`): a change to the tracer, to the descriptor hand-over of the tree, or to a layer shows in it, and so does what a tier is worth over another.  A run on 2026-12-21 had the tree's `open` at 0.9 to 1.0 ms and a directory on a tmpfs of the host's at 0.28 ms, and its `create` at 1.2 to 1.7 ms against 0.5 to 0.6 ms; `stat`, `rename`, `list` and `unlink` were alike to within the noise.
 
 The seccomp-unotify fast path (Phase 5, using `SECCOMP_RET_USER_NOTIF`) is expected to significantly reduce overhead for passthrough syscalls, but this should be measured rather than assumed.
 

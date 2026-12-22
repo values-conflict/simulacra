@@ -85,7 +85,7 @@ func TestCGuest(t *testing.T) { runCGuest(t, cGuest) }
 func runCGuest(t *testing.T, program string) { runCGuestIn(t, simulation.Config{}, program) }
 
 // runCGuestIn is runCGuest in a simulation of the configuration cfg.
-func runCGuestIn(t *testing.T, cfg simulation.Config, program string) {
+func runCGuestIn(t testing.TB, cfg simulation.Config, program string) {
 	t.Helper()
 	cc, err := exec.LookPath("cc")
 	if err != nil {
@@ -113,7 +113,7 @@ func runCGuestIn(t *testing.T, cfg simulation.Config, program string) {
 }
 
 // reachable makes the directory that t.TempDir returned, and the one this test made above it, traversable by every user, and returns dir.  A guest that runs as a virtual user other than the real one reaches host paths through the same permission checks as any other path, and that parent is private to the real user, so a guest that is "uid 1000" cannot walk down to a file that the runner (uid 1001) made, however the file's own mode reads.  (Only those two: what is above them is not this test's, and a test that moves TMPDIR makes os.TempDir a poor place to stop.)
-func reachable(t *testing.T, dir string) string {
+func reachable(t testing.TB, dir string) string {
 	t.Helper()
 	for _, d := range []string{dir, filepath.Dir(dir)} {
 		fi, err := os.Stat(d)

@@ -1340,3 +1340,53 @@ func TestCountOfEntriesIsWhatIsThere(t *testing.T) {
 		liveIsWhatIsCounted(t, b, fmt.Sprintf("step %d: %s %s %s", i, op, p, q))
 	}
 }
+
+// BenchmarkDirectory is what a stat of a directory, a stat of a name in it, and a rename in it cost when the directory has n entries.  None of them may grow with n: the size of a directory (what stat says of it, and what rmdir asks) was a count of its entries made at each lookup, which made a build that kept thousands of files in one directory take several times as long.
+func BenchmarkDirectory(b *testing.B) {
+	for _, n := range []int{100, 1000, 10000} {
+		b.Run(fmt.Sprintf("entries=%d", n), func(b *testing.B) {
+			tree, err := New(Options{})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer tree.Close() //nolint:errcheck // a benchmark
+			if err := tree.Mkdir("/d", 0o755, 0, 0); err != nil {
+				b.Fatal(err)
+			}
+			for i := 0; i < n; i++ {
+				h, _, err := tree.Create(fmt.Sprintf("/d/f%d", i), 0o644, 0, 0, true)
+				if err != nil {
+					b.Fatal(err)
+				}
+				h.Close() //nolint:errcheck // a benchmark
+			}
+			b.Run("stat-directory", func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					if _, err := tree.Lstat("/d"); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+			b.Run("stat-name", func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					if _, err := tree.Lstat("/d/f1"); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+			b.Run("rename", func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					if err := tree.Rename("/d/f1", "/d/g1", 0); err != nil {
+						b.Fatal(err)
+					}
+					if err := tree.Rename("/d/g1", "/d/f1", 0); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		})
+	}
+}

@@ -3,6 +3,8 @@
 package process_test
 
 import (
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,7 +16,7 @@ import (
 )
 
 // tierConfig is a simulation with two tmpfs of the supervisor's (/mnt, and /owned with a mode and an owner) over the host's tree, made in the tier that the test names, or a skip where the host has no such tier: a directory needs a tmpfs of the host's that it can make a directory in, and a real mount needs the capability and a host that allows it.  A directory on a tmpfs of the host's is taken though programs do not run from it (as /dev/shm is mounted in most containers), since what the tests of it ask is not that.
-func tierConfig(t *testing.T, tier simulation.TmpfsTier) simulation.Config {
+func tierConfig(t testing.TB, tier simulation.TmpfsTier) simulation.Config {
 	t.Helper()
 	cfg := simulation.Config{
 		ReadOnly:  true, // the host's tree is read-only: a run that means to change it says so
@@ -42,7 +44,7 @@ func tierConfig(t *testing.T, tier simulation.TmpfsTier) simulation.Config {
 }
 
 // hostTmpfsDir is a directory of the host's that is a tmpfs and that a directory can be made in, or a skip.
-func hostTmpfsDir(t *testing.T) string {
+func hostTmpfsDir(t testing.TB) string {
 	t.Helper()
 	for _, d := range []string{"/dev/shm", "/tmp", os.TempDir()} {
 		var st unix.Statfs_t
@@ -310,23 +312,96 @@ int main(void) {
 }
 `
 
-// TestTmpfsTierTimings runs tmpfsTimingsGuest in each tier.  The size is 300 files, which is a second or so; SIMULACRA_TIER_FILES sets another (20000 shows what a run of a build or an install does to a tier), and go test -v shows the timings, which the guest prints.  A tier that is a directory of a tmpfs of the host's has the host's space for the files: a file is a page, so 20000 of them are 80 MiB, which the 64 MiB of /dev/shm in a container does not hold.
-func TestTmpfsTierTimings(t *testing.T) {
-	files := 300
-	if v := os.Getenv("SIMULACRA_TIER_FILES"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 {
-			t.Fatalf("SIMULACRA_TIER_FILES=%q: want a number of files, one or more", v)
-		}
-		files = n
+// tierFiles is the number of files that the timings of the tiers are of: 300, which is a second or so in a tier, or what SIMULACRA_TIER_FILES says (20000 shows what a run of a build or an install does to a tier).  A tier that is a directory of a tmpfs of the host's has the host's space for the files: a file is a page, so 20000 of them are 80 MiB, which the 64 MiB of /dev/shm in a container does not hold.
+func tierFiles(t testing.TB) int {
+	t.Helper()
+	v := os.Getenv("SIMULACRA_TIER_FILES")
+	if v == "" {
+		return 300
 	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		t.Fatalf("SIMULACRA_TIER_FILES=%q: want a number of files, one or more", v)
+	}
+	return n
+}
+
+// capturedStdout is what run writes to the process's standard output, which a guest of the supervisor's writes to as the supervisor does.  Nothing else is to run at the same time (no test of this package does).
+func capturedStdout(t testing.TB, run func()) (out string) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		read <- string(b)
+	}()
+	old := os.Stdout
+	os.Stdout = w
+	defer func() { // also when run skips or fails the test
+		os.Stdout = old
+		w.Close() //nolint:errcheck // the reader ends at it
+		out = <-read
+		r.Close() //nolint:errcheck // read to its end
+	}()
+	run()
+	return
+}
+
+// tmpfsTimings runs tmpfsTimingsGuest in a tier, and returns what the guest says each operation took per file, in nanoseconds, by the name of the operation.
+func tmpfsTimings(t testing.TB, tier simulation.TmpfsTier, files int) map[string]float64 {
+	t.Helper()
+	cfg := tierConfig(t, tier)
+	cfg.UnknownSyscall = simulation.UnknownSyscallPassthrough // the guest reads the clock, which is not handled, and a line for each would hide what it prints
 	guest := strings.ReplaceAll(tmpfsTimingsGuest, "FILES_IN_THE_RUN", strconv.Itoa(files))
-	for _, tier := range []simulation.TmpfsTier{simulation.TmpfsTierMemory, simulation.TmpfsTierDirectory, simulation.TmpfsTierMount} {
+	out := capturedStdout(t, func() { runCGuestIn(t, cfg, guest) })
+	timings := map[string]float64{}
+	for _, line := range strings.Split(out, "\n") {
+		var op string
+		var ns float64
+		if _, err := fmt.Sscanf(line, "timing %s %f ns per file", &op, &ns); err == nil {
+			timings[op] = ns
+		}
+	}
+	if len(timings) != len(tmpfsTimedOperations) {
+		t.Fatalf("the guest timed %v, want %v; it said:\n%s", timings, tmpfsTimedOperations, out)
+	}
+	return timings
+}
+
+var tmpfsTimedOperations = []string{"create", "stat", "open", "rename", "list", "unlink"}
+
+var allTiers = []simulation.TmpfsTier{simulation.TmpfsTierMemory, simulation.TmpfsTierDirectory, simulation.TmpfsTierMount}
+
+// TestTmpfsTierTimings runs tmpfsTimingsGuest in each tier, which checks what the guest finds of a tmpfs of some size, and logs the timings (go test -v shows them).  They are for comparing the tiers on one host, and one run of a tier with another of the same: BenchmarkTmpfsTiers repeats them.
+func TestTmpfsTierTimings(t *testing.T) {
+	files := tierFiles(t)
+	for _, tier := range allTiers {
 		t.Run(tier.String(), func(t *testing.T) {
-			t.Logf("%d files in the %s tier", files, tier)
-			cfg := tierConfig(t, tier)
-			cfg.UnknownSyscall = simulation.UnknownSyscallPassthrough // the guest reads the clock, which is not handled, and a line for each would hide what it prints
-			runCGuestIn(t, cfg, guest)
+			timings := tmpfsTimings(t, tier, files)
+			for _, op := range tmpfsTimedOperations {
+				t.Logf("%d files in the %s tier: %-7s %9.0f ns per file", files, tier, op, timings[op])
+			}
+		})
+	}
+}
+
+// BenchmarkTmpfsTiers is what a guest's operations on the files of a tmpfs cost in each tier, as the metrics of each operation (create-ns/file, and so on).  It is the cost of a syscall of the guest from the guest's side, which is what the supervisor's own work and every stop of the guest add up to, so a change to the tracer, to the descriptor hand-over of the tree, or to a layer shows in it.  The ns/op of the benchmark is the whole run, with the compile of the guest, and is not what to read.  A run is a second or more, so each is one iteration: use -count to have several to compare (benchstat does).
+func BenchmarkTmpfsTiers(b *testing.B) {
+	files := tierFiles(b)
+	for _, tier := range allTiers {
+		b.Run(tier.String(), func(b *testing.B) {
+			sums := map[string]float64{}
+			for i := 0; i < b.N; i++ {
+				for op, ns := range tmpfsTimings(b, tier, files) {
+					sums[op] += ns
+				}
+			}
+			for _, op := range tmpfsTimedOperations {
+				b.ReportMetric(sums[op]/float64(b.N), op+"-ns/file")
+			}
 		})
 	}
 }

@@ -293,3 +293,35 @@ func BenchmarkFlush(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkCreateAndRemove is what the Residual's part of making a file and removing it costs a layer of n records (one that is in memory, so that it is the index that is timed): the records that are links, which a create looks at to see what it takes over, and the record.  It must not grow with n: a look at every record at each create made a build that made 40000 files take twice as long as one of 20000 would.
+func BenchmarkCreateAndRemove(b *testing.B) {
+	for _, n := range []int{1000, 10000, 100000} {
+		b.Run(fmt.Sprintf("records=%d", n), func(b *testing.B) {
+			r := New("", true)
+			for i := 0; i < n; i++ {
+				if err := r.Set(fmt.Sprintf("/d%d/f%d", i/100, i), &ResidualRecord{UID: uintp(0), GID: uintp(0)}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := r.Transact(func(tx *Txn) error {
+					tx.Links()
+					tx.Set("/d0/new", &ResidualRecord{UID: uintp(1), GID: uintp(1)})
+					return nil
+				}); err != nil {
+					b.Fatal(err)
+				}
+				if err := r.Transact(func(tx *Txn) error {
+					tx.Under("/d0/new")
+					tx.Set("/d0/new", nil)
+					return nil
+				}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
