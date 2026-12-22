@@ -55,6 +55,24 @@ func TestMadviseThatInjectsMemoryErrorsIsRefused(t *testing.T) {
 	}
 }
 
+// What acts on the host as a whole is refused with EPERM whatever the arguments, as a program that is not root is by the kernel: a guest that is virtual root is not to reboot the host, load a module into its kernel, or set its name or its clock, which only a supervisor that is root could be made to do, and which the phases that serve a virtual one (Phase 6) take over.
+func TestWhatActsOnTheHostAsAWholeIsRefused(t *testing.T) {
+	for name, nr := range map[string]uintptr{
+		"reboot": unix.SYS_REBOOT, "kexec_load": unix.SYS_KEXEC_LOAD,
+		"init_module": unix.SYS_INIT_MODULE, "finit_module": unix.SYS_FINIT_MODULE, "delete_module": unix.SYS_DELETE_MODULE,
+		"sethostname": unix.SYS_SETHOSTNAME, "setdomainname": unix.SYS_SETDOMAINNAME, "vhangup": unix.SYS_VHANGUP,
+		"settimeofday": unix.SYS_SETTIMEOFDAY, "clock_settime": unix.SYS_CLOCK_SETTIME,
+		"adjtimex": unix.SYS_ADJTIMEX, "clock_adjtime": unix.SYS_CLOCK_ADJTIME,
+	} {
+		t.Run(name, func(t *testing.T) {
+			answered, errno := dispatchOne(t, nr, [6]uintptr{})
+			if !answered || errno != syscall.EPERM {
+				t.Errorf("answered=%v errno=%v, want an answer of EPERM", answered, errno)
+			}
+		})
+	}
+}
+
 // Raising a hard limit takes CAP_SYS_RESOURCE, which the one who asks has only as virtual root, whoever's limit it is.  The native prlimit that applies the change checks the supervisor's capabilities instead, so the asker's own must be checked first: a virtual non-root caller is refused before anything native is tried, which this shows by the target being no process at all (a root caller gets as far as the native call and its ESRCH).
 func TestRaisingAHardLimitNeedsVirtualRoot(t *testing.T) {
 	for name, tt := range map[string]struct {

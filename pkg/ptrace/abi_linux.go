@@ -210,6 +210,19 @@ var narrowRows = []narrowRow{
 	{"mount_setattr", unix.SYS_MOUNT_SETATTR},
 	{"statmount", unix.SYS_STATMOUNT},
 	{"listmount", unix.SYS_LISTMOUNT},
+	{"reboot", unix.SYS_REBOOT},
+	{"kexec_load", unix.SYS_KEXEC_LOAD},
+	{"init_module", unix.SYS_INIT_MODULE},
+	{"finit_module", unix.SYS_FINIT_MODULE},
+	{"delete_module", unix.SYS_DELETE_MODULE},
+	{"sethostname", unix.SYS_SETHOSTNAME},
+	{"setdomainname", unix.SYS_SETDOMAINNAME},
+	{"vhangup", unix.SYS_VHANGUP},
+	{"clock_settime", unix.SYS_CLOCK_SETTIME},
+	{"clock_settime64", unix.SYS_CLOCK_SETTIME},
+	{"adjtimex", unix.SYS_ADJTIMEX},
+	{"clock_adjtime", unix.SYS_CLOCK_ADJTIME},
+	{"clock_adjtime64", unix.SYS_CLOCK_ADJTIME},
 
 	// what a file has of its own, in the 32-bit ABI's own struct stat64 (statx has one layout everywhere)
 	{"stat64", sysStat},
@@ -391,7 +404,7 @@ var narrowRows = []narrowRow{
 	{"gettimeofday", unix.SYS_GETTIMEOFDAY},
 	{"getrandom", unix.SYS_GETRANDOM},
 
-	// calls that nothing of the supervisor's looks at, which the unknown-syscall policy has natively (the kernel reads their arguments, which a 32-bit program gives in the same places): the inter-process queues, the asynchronous I/O, the keys, the futex and sendfile families, and the like.  Left out are the calls that act on the host as a whole (`reboot`, the modules, `kexec_load`, the host's name and clock), or on another task by a descriptor (`process_madvise`), which the census of Phase 5 classifies for every ABI together: a 32-bit program is refused them until then
+	// calls that nothing of the supervisor's looks at, which the unknown-syscall policy has natively (the kernel reads their arguments, which a 32-bit program gives in the same places): the inter-process queues, the asynchronous I/O, the keys, the futex and sendfile families, and the like.  Left out is what acts on another task by a descriptor (`process_madvise`), which the census of Phase 5 classifies for every ABI together: a 32-bit program is refused it until then (and what acts on the host as a whole is refused for every ABI, in `changes_linux.go`)
 	{"add_key", unix.SYS_ADD_KEY},
 	{"request_key", unix.SYS_REQUEST_KEY},
 	{"keyctl", unix.SYS_KEYCTL},

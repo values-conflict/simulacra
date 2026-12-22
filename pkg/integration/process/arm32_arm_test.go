@@ -93,15 +93,17 @@ func TestArm32ThumbProgramRuns(t *testing.T) {
 	}
 }
 
-// A call the supervisor has no row for is refused, where the kernel would have run it: reboot(0, 0) would have failed EINVAL (the magic numbers are wrong), so ENOSYS shows it did not get there.  The same for a number that names nothing.
+// A call the supervisor has no row for is refused, where the kernel would have run it: sysfs(0, 0) would have failed EINVAL (the option is none), so ENOSYS shows it did not get there.  The same for a number that names nothing.  What acts on the host as a whole has a row, which refuses it with EPERM, where the kernel would have failed EINVAL (reboot's magic numbers are wrong) or asked for the privilege.
 func TestArm32CallsWithoutARowAreRefused(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 		nr   uint32
+		want syscall.Errno
 	}{
-		{"reboot", 88},
-		{"kexec_load", 347},
-		{"no such call", 1000},
+		{"sysfs", 135, syscall.ENOSYS},
+		{"no such call", 1000, syscall.ENOSYS},
+		{"reboot", 88, syscall.EPERM},
+		{"kexec_load", 347, syscall.EPERM},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := armProgram(t, func(uint32) []uint32 {
@@ -111,8 +113,8 @@ func TestArm32CallsWithoutARowAreRefused(t *testing.T) {
 					mov7 | exitGroup, svc,
 				}
 			}, "")
-			if got, want := runArm32(t, path), int(syscall.ENOSYS); got != want {
-				t.Errorf("exit status %d, want ENOSYS (%d)", got, want)
+			if got, want := runArm32(t, path), int(tt.want); got != want {
+				t.Errorf("exit status %d, want %v (%d)", got, tt.want, want)
 			}
 		})
 	}
