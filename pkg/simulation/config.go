@@ -75,7 +75,7 @@ type Config struct {
 	// Workdir is the guest's initial working directory as a VIRTUAL path (the --workdir flag).  The empty string (default) leaves the host working directory in place.  Resolved through the VFS at exec time; a path that does not resolve is a startup error.
 	Workdir string
 
-	// TODO: ExtraOptions -- escape hatch for plugin-contributed construction-time options; no concrete use case yet
+	// TODO ExtraOptions -- escape hatch for plugin-contributed construction-time options; no concrete use case yet
 }
 
 // AddOverlay appends a bind-mount overlay of the host path at dst=/ to c.Mounts, equivalent to the --overlay CLI flag.

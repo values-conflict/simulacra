@@ -641,7 +641,7 @@ Package-level doc comments go in a file named `doc.go` (if the package is large)
 When generating or editing Go code in this project:
 
 - **Do not add interfaces speculatively.**  If there is one concrete type, define a concrete type.  Extract an interface only when a second implementation exists or a test double is needed.
-- **Do not add `// TODO` comments** for things the current task does not require.  Leave the code clean.
+- **Do not add `// TODO` comments** for things the current task does not require.  Leave the code clean.  When one is wanted, it is `TODO` and then the thought, with no colon (`// TODO whether the mountpoint is left behind`), on one line.
 - **Do not add logging to library code.**  Libraries accept a `logger` if they must, or they return errors.  Printing to stderr from a library is almost always wrong.
 - **Do not add `context.Background()` as a default.**  If a function takes a context, require it from the caller.  Do not paper over the gap with `context.Background()` or `context.TODO()` inside library code.
 - **Match the existing style** in the file you are editing.  If the file uses `errors.New`, do not introduce `fmt.Errorf`.

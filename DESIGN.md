@@ -6609,7 +6609,7 @@ The filesystem plugins (`fs-tar`, `fs-jsonl`) communicate via socketpair and SCM
 - **Access**: read-only by default.  `rw` semantics (how writes are durably reflected back to the source) are not yet designed; `rw` returns an error until specified.
 - **src= fd**: regular file fd (seekable).  Plugin uses `io.ReaderAt` throughout (`pread` semantics; safe across SCM_RIGHTS fd passing).
 - **Implementation**: `github.com/jonjohnsonjr/targz` for random access into `.tar.gz` archives with seeking within compressed streams.
-- **Non-seekable sources** (piped tar stream): opt-in `stream-copy` mount option copies the stream to a temporary seekable file before mounting.  TODO: specify and implement.
+- **Non-seekable sources** (piped tar stream): opt-in `stream-copy` mount option copies the stream to a temporary seekable file before mounting.  TODO specify and implement.
 
 **type=jsonl** (`contrib/plugins/fs-jsonl/`) -- read-write JSONL filesystem, canonical rw VFSMount example:
 
@@ -8543,7 +8543,7 @@ type Config struct {
     PIDHost         bool                 // --pid=host
     Plugins         *PluginRegistry      // nil → no plugins
 
-    // TODO: ExtraOptions -- escape hatch for plugin-contributed construction-time options; no concrete use case yet
+    // TODO ExtraOptions -- escape hatch for plugin-contributed construction-time options; no concrete use case yet
 }
 
 // UlimitEntry is one ulimit entry in Config.Ulimits.

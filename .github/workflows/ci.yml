@@ -144,7 +144,7 @@ jobs:
         run: SIMULACRA_TMPFS_TIER=mount go test -count=1 -timeout 12m ./pkg/integration/process/ ./pkg/integration/vfs/ .
 
       - name: go test -tags posix_trap
-        # TODO: revisit whether all six matrix entries are necessary once tests grow;
+        # TODO revisit whether all six matrix entries are necessary once tests grow;
         # this exercises load-bearing platform code that can vary by Go version.
         run: go test -tags posix_trap -coverpkg=./... -covermode=atomic ${{ matrix.go != 'docker-386' && '-race' || '' }} -timeout 12m -count=1 ./... -args -test.gocoverdir="$GOCOVERDIR"
 
