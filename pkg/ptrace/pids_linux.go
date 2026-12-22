@@ -236,7 +236,7 @@ func (s *supervisor) userPriority(ctx *simulation.SyscallCtx, regs *ptraceRegs, 
 			switch {
 			case target.RUID != caller.EUID && target.EUID != caller.EUID && !caller.Privileged():
 				errno = syscall.EPERM
-			case !caller.Privileged() && 20-nice > int(p.GetRlimit(unix.RLIMIT_NICE).Cur) && nice < niceOf(call, tid):
+			case !caller.Privileged() && !niceWithinLimit(nice, p.GetRlimit(unix.RLIMIT_NICE).Cur) && nice < niceOf(call, tid):
 				errno = syscall.EACCES // a higher priority than the limit allows, to one that has not got it already
 			default:
 				if _, e := call(nr, tid, uintptr(nice)); e != 0 {
@@ -255,6 +255,11 @@ func (s *supervisor) userPriority(ctx *simulation.SyscallCtx, regs *ptraceRegs, 
 	default:
 		s.intercept(ctx.Thread, regs, 0)
 	}
+}
+
+// niceWithinLimit says whether RLIMIT_NICE, which is the number 20 - nice and not the nice value itself, lets a task that has no CAP_SYS_NICE have the nice value nice (-20 to 19), as the kernel's can_nice does: the two are compared as unsigned numbers, and a limit that is unlimited (every bit set) allows any.  A signed comparison, or one made in an int, took the unlimited limit for -1 and a limit of 2^31 or more, on a 32-bit build, for a negative one.
+func niceWithinLimit(nice int, limit uint64) bool {
+	return uint64(20-nice) <= limit
 }
 
 // niceOf is the nice value of the task tid, 20 for a task that is gone.

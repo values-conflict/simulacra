@@ -67,11 +67,22 @@ func (s *supervisor) xattrArguments(ctx *simulation.SyscallCtx, regs *ptraceRegs
 			s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT))
 			return c, true, false
 		}
-		c.nameAddr, c.buf, c.size = a[3], uintptr(binary.LittleEndian.Uint64(args)), uint64(binary.LittleEndian.Uint32(args[8:]))
+		value, fits := guestPointer(binary.LittleEndian.Uint64(args))
+		if !fits { // coverage exception: every 64-bit value is an address on a 64-bit build
+			s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT))
+			return c, true, false
+		}
+		c.nameAddr, c.buf, c.size = a[3], value, uint64(binary.LittleEndian.Uint32(args[8:]))
 	default:
 		return c, false, false
 	}
 	return c, true, true
+}
+
+// guestPointer is the address that a guest gave in a field of 64 bits (as `struct xattr_args` has its pointer, whatever the guest's ABI), and whether this build can address it: the address of a guest of a 32-bit build is no more than 32 bits, so one with higher bits set is none of the guest's, and is EFAULT to the caller, as it is to a 64-bit kernel, where the low half taken for it would be another address of the guest's.
+func guestPointer(v uint64) (uintptr, bool) {
+	p := uintptr(v)
+	return p, uint64(p) == v
 }
 
 // handleXattr serves the syscalls that read extended attributes, reporting whether ctx is one.

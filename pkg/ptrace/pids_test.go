@@ -3,6 +3,7 @@
 package ptrace
 
 import (
+	"math/bits"
 	"os"
 	"os/exec"
 	"syscall"
@@ -49,5 +50,42 @@ func TestTargetTaskAfterExit(t *testing.T) {
 				t.Errorf("targetTask = %v, want %v", ok, tt.want)
 			}
 		})
+	}
+}
+
+// The nice limit is 20 - nice compared as the unsigned numbers that they are, so that an unlimited limit allows any value and a limit above what an int of a 32-bit build holds is not a negative one.
+func TestNiceWithinLimit(t *testing.T) {
+	tests := []struct {
+		name  string
+		nice  int
+		limit uint64
+		want  bool
+	}{
+		{"no limit, no raise", 0, 0, false},
+		{"a limit that is the number", -5, 25, true},
+		{"one short of it", -6, 25, false},
+		{"the lowest value, the highest limit that is a number", -20, 40, true},
+		{"a nice value of 19, which any limit but none allows", 19, 1, true},
+		{"unlimited allows the lowest", -20, ^uint64(0), true},
+		{"a limit of 2^31", -20, 1 << 31, true},
+		{"a limit of 2^32", -20, 1 << 32, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := niceWithinLimit(tt.nice, tt.limit); got != tt.want {
+				t.Errorf("niceWithinLimit(%d, %d) = %t, want %t", tt.nice, tt.limit, got, tt.want)
+			}
+		})
+	}
+}
+
+// An address that a guest gave in a field of 64 bits is the address on a build that has as many bits, and on one that has 32 is none if it has more.
+func TestGuestPointer(t *testing.T) {
+	if p, ok := guestPointer(0x1000); !ok || p != 0x1000 {
+		t.Errorf("guestPointer(0x1000) = %#x, %t", p, ok)
+	}
+	_, ok := guestPointer(1 << 32)
+	if want := bits.UintSize == 64; ok != want {
+		t.Errorf("guestPointer(2^32) fits = %t, want %t on a build of %d bits", ok, want, bits.UintSize)
 	}
 }
