@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -24,6 +25,7 @@ func TestProxyHelper(t *testing.T) {
 	case "":
 		return
 	case "block":
+		os.Stdout.Write([]byte{'.'})   //nolint:errcheck // the test is waiting for it, and has no one to tell if it is not there
 		os.Stdin.Read(make([]byte, 1)) //nolint:errcheck // until it is killed
 	case "terminal":
 		if terminalSent(syscall.SIGINT, os.Getpid()) {
@@ -55,7 +57,7 @@ func proxyHelper(t *testing.T, mode string, attr *syscall.SysProcAttr) *exec.Cmd
 	return cmd
 }
 
-// blocked starts a guest that waits, in a process group of its own, and returns it with the pipe that keeps it waiting.
+// blocked starts a guest that waits, in a process group of its own, and returns it once it is running (a Go program, whose runtime has by then taken the signals that it handles) with the pipe that keeps it waiting.
 func blocked(t *testing.T) *exec.Cmd {
 	t.Helper()
 	cmd := proxyHelper(t, "block", &syscall.SysProcAttr{Setpgid: true})
@@ -64,22 +66,29 @@ func blocked(t *testing.T) *exec.Cmd {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { stdin.Close() })
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck // gone, if the test got that far
+	if _, err := io.ReadFull(stdout, make([]byte, 1)); err != nil {
+		t.Fatalf("the guest did not say that it is running: %v", err)
+	}
 	return cmd
 }
 
-// a signal that the supervisor received is passed on to the initial guest process, which is the only one it signals
+// a signal that the supervisor received is passed on to the initial guest process, which is the only one it signals.  The signal is SIGTERM because the guest is a Go program, which ends of SIGTERM however far it has got, where SIGUSR1 ends it only before its runtime has taken the signal, and is ignored after.
 func TestProxySignalPassesTheSignalToTheInitialProcess(t *testing.T) {
 	guest := blocked(t)
 	s := &supervisor{initHostPID: guest.Process.Pid}
-	s.proxySignal(syscall.SIGUSR1)
+	s.proxySignal(syscall.SIGTERM)
 	err := guest.Wait()
 	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGUSR1 {
-		t.Errorf("the guest ended with %v, want to be ended by SIGUSR1", err)
+	if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGTERM {
+		t.Errorf("the guest ended with %v, want to be ended by SIGTERM", err)
 	}
 }
 
