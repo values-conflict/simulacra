@@ -185,13 +185,18 @@ func TestTmpfsInotifyWorksOnTheHostsBackends(t *testing.T) {
 	}
 }
 
-// What the supervisor made on the host for a tmpfs is gone when the run is over, and nothing the guest made in it outlives it.
+// What the supervisor made on the host for a tmpfs is gone when the run is over, and nothing the guest made in it outlives it.  The run makes its directories in one of its own, since the host's tmpfs is shared with the other runs of the tests, which come and go beside this one.
 func TestTmpfsDirectoryLeavesNothingOnTheHost(t *testing.T) {
-	dir := hostTmpfsDir(t)
-	before := leftIn(t, dir)
-	runCGuestIn(t, backendConfig(t, simulation.TmpfsBackendDirectory), tmpfsAlikeGuest)
-	if after := leftIn(t, dir); len(after) != len(before) {
-		t.Errorf("the host's %s had %v and has %v: a run of a directory-backed tmpfs left its own", dir, before, after)
+	dir, err := os.MkdirTemp(hostTmpfsDir(t), "leaves-nothing-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) }) //nolint:errcheck // this test's own directory
+	cfg := backendConfig(t, simulation.TmpfsBackendDirectory)
+	cfg.TmpfsDirs = []string{dir}
+	runCGuestIn(t, cfg, tmpfsAlikeGuest)
+	if left := leftIn(t, dir); len(left) != 0 {
+		t.Errorf("a run of a directory-backed tmpfs left %v in %s, which was empty", left, dir)
 	}
 }
 
