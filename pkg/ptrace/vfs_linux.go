@@ -497,23 +497,16 @@ func (s *supervisor) handleGetdents(ctx *simulation.SyscallCtx, regs *ptraceRegs
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EBADF))
 		return
 	}
-	count := int(ctx.Args[2])
-	if count < 0 {
-		s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
-		return
-	}
-	var data []byte
-	if ctx.Nr == unix.SYS_GETDENTS64 {
-		data = cur.ServeGetdents64(count)
-	} else {
-		data = cur.ServeGetdents(count)
-	}
-	if len(data) == 0 && cur.Pending() {
+	count := int(int32(uint32(ctx.Args[2]))) // the kernel keeps its unsigned count in an int, so that one of 2^31 or more has room for nothing
+	n, pending, err := cur.Serve(ctx.Nr != unix.SYS_GETDENTS64, count, func(data []byte) error { return ctx.WriteMem(ctx.Args[1], data) })
+	switch {
+	case err != nil:
+		s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT)) // the buffer cannot be written, and the listing has not moved
+	case n == 0 && pending:
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL)) // not the end: the buffer cannot hold the next entry
-		return
+	default:
+		s.intercept(ctx.Thread, regs, uint64(n))
 	}
-	s.intercept(ctx.Thread, regs, uint64(len(data)))
-	ctx.Thread.StageWrite(ctx.Args[1], data)
 }
 
 // handleLseek repositions a supervisor-served directory listing (rewinddir, seekdir, telldir).  Other descriptors are the kernel's.
@@ -622,8 +615,8 @@ func (s *supervisor) handleGetcwd(ctx *simulation.SyscallCtx, regs *ptraceRegs) 
 		return
 	}
 	cwd := seenFromRoot(ctx.Process.Root(), ctx.Process.CWD()) // as the task sees it, from its root
-	size := int(ctx.Args[1])
-	if len(cwd)+1 > size {
+	// the size is an unsigned long, which the kernel compares as one: a length of 2^63 or more is room enough
+	if uint64(len(cwd)+1) > uint64(ctx.Args[1]) {
 		s.intercept(ctx.Thread, regs, negErrno(syscall.ERANGE))
 		return
 	}

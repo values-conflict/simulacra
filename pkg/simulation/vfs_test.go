@@ -1,6 +1,7 @@
 package simulation
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/values-conflict/simulacra/pkg/vfs"
@@ -125,3 +126,50 @@ func TestCWDThreadDelegation(t *testing.T) {
 		t.Fatalf("leader CWD after child SetCWD = %q, want /etc (child diverges)", got)
 	}
 }
+
+// TestDirCursorServeDelivers checks that a listing moves only past what was delivered: a buffer that cannot be written leaves it where it was, as the kernel's does, and the records are those of the format that was asked for.
+func TestDirCursorServeDelivers(t *testing.T) {
+	s, err := NewSimulation(Config{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	entries := []vfs.DirEntry{{Name: "a", Ino: 1, Mode: 0o100644}, {Name: "bb", Ino: 2, Mode: 0o40755}}
+	first64 := vfs.Dirent64Reclen(len("a"))
+	total64 := first64 + vfs.Dirent64Reclen(len("bb"))
+	cur := s.DirCursorFor(s.AllocateDirCursor(entries))
+
+	var got []byte
+	keep := func(b []byte) error { got = append(got[:0], b...); return nil }
+	refuse := func([]byte) error { return errBuffer }
+
+	if n, pending, err := cur.Serve(false, 4096, refuse); n != 0 || !pending || err != errBuffer {
+		t.Fatalf("a buffer that cannot be written = %d bytes, pending %t, %v; want 0, true, the error", n, pending, err)
+	}
+	if n, pending, err := cur.Serve(false, first64-1, keep); n != 0 || !pending || err != nil {
+		t.Fatalf("a buffer too small for the first entry = %d bytes, pending %t, %v; want 0, true, nil", n, pending, err)
+	}
+	if n, pending, err := cur.Serve(false, -1, keep); n != 0 || !pending || err != nil {
+		t.Fatalf("a count below zero = %d bytes, pending %t, %v; want 0, true, nil", n, pending, err)
+	}
+	if n, pending, err := cur.Serve(false, 4096, keep); n != total64 || pending || err != nil || len(got) != total64 {
+		t.Fatalf("the whole listing, after the refusals = %d bytes (%d delivered), pending %t, %v; want %d, false, nil: nothing was passed", n, len(got), pending, err, total64)
+	}
+	if n, pending, err := cur.Serve(false, 4096, refuse); n != 0 || pending || err != nil {
+		t.Fatalf("the end of the listing = %d bytes, pending %t, %v; want 0, false, nil: nothing is delivered, so nothing is refused", n, pending, err)
+	}
+
+	legacy := s.DirCursorFor(s.AllocateDirCursor(entries))
+	total32 := vfs.DirentReclen(len("a")) + vfs.DirentReclen(len("bb"))
+	if n, _, err := legacy.Serve(true, 4096, keep); n != total32 || err != nil || len(got) != total32 {
+		t.Fatalf("the legacy format = %d bytes (%d delivered), %v; want %d", n, len(got), err, total32)
+	}
+
+	// a count is a limit and not a size: one of 2 GiB serves the listing as any other does
+	huge := s.DirCursorFor(s.AllocateDirCursor(entries))
+	if n, _, err := huge.Serve(false, 1<<31-1, keep); n != total64 || err != nil {
+		t.Fatalf("a count of 2^31-1 = %d bytes, %v; want %d", n, err, total64)
+	}
+}
+
+var errBuffer = errors.New("the buffer cannot be written")

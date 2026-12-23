@@ -285,6 +285,8 @@ type DirCursor interface {
 	ServeGetdents64(count int) []byte
 	// ServeGetdents is the legacy linux_dirent variant.
 	ServeGetdents(count int) []byte
+	// Serve is ServeGetdents64 (ServeGetdents, if legacy) with the delivery inside it: deliver is given the records while the position is held, and the position moves past them only if it returns nil, so that a buffer that cannot be written leaves the listing where it was, as it does in the kernel.  It returns the number of bytes delivered and whether entries remain, which tells a buffer too small for the next one (none delivered, and some left) from the end of the listing.
+	Serve(legacy bool, count int, deliver func([]byte) error) (n int, pending bool, err error)
 	// Pending reports whether entries remain, which tells a buffer too small for the next one from the end of the listing.
 	Pending() bool
 	// Reposition moves the cursor as lseek(2) does on a directory, to an offset its entries reported, returning the new offset.  ok is false for what it cannot do.
@@ -295,19 +297,8 @@ type DirCursor interface {
 func (c *dirCursor) ServeGetdents64(count int) []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]byte, 0, count)
-	for c.pos < len(c.entries) {
-		e := c.entries[c.pos]
-		if len(out)+vfs.Dirent64Reclen(len(e.Name)) > count {
-			break
-		}
-		doff := int64(c.pos + 1)
-		if c.pos+1 == len(c.entries) {
-			doff = math.MaxInt32
-		}
-		out = vfs.SerializeDirent64(out, vfs.DirentWire{Ino: e.Ino, Off: doff, Type: vfs.DirentType(e.Mode), Name: e.Name})
-		c.pos++
-	}
+	out, next := c.records(false, count)
+	c.pos = next
 	return out
 }
 
@@ -315,20 +306,49 @@ func (c *dirCursor) ServeGetdents64(count int) []byte {
 func (c *dirCursor) ServeGetdents(count int) []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]byte, 0, count)
-	for c.pos < len(c.entries) {
-		e := c.entries[c.pos]
-		if len(out)+vfs.DirentReclen(len(e.Name)) > count {
+	out, next := c.records(true, count)
+	c.pos = next
+	return out
+}
+
+// Serve hands the records that fit in count bytes to deliver, and moves the position past them if it succeeds.
+func (c *dirCursor) Serve(legacy bool, count int, deliver func([]byte) error) (int, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out, next := c.records(legacy, count)
+	if len(out) > 0 {
+		if err := deliver(out); err != nil {
+			return 0, c.pos < len(c.entries), err
+		}
+	}
+	c.pos = next
+	return len(out), c.pos < len(c.entries), nil
+}
+
+// records serializes the entries from the position that fit in count bytes, and says where the position is after them, which it does not move: the caller holds c.mu.  The final entry carries the kernel's INT_MAX d_off sentinel.
+func (c *dirCursor) records(legacy bool, count int) (out []byte, next int) {
+	out = make([]byte, 0, min(max(count, 0), 4096)) // not what a caller asks for: a count is a limit, and a guest's can be 2 GiB
+	for next = c.pos; next < len(c.entries); next++ {
+		e := c.entries[next]
+		reclen := vfs.Dirent64Reclen(len(e.Name))
+		if legacy {
+			reclen = vfs.DirentReclen(len(e.Name))
+		}
+		if len(out)+reclen > count {
 			break
 		}
-		doff := int64(c.pos + 1)
-		if c.pos+1 == len(c.entries) {
+		doff := int64(next + 1)
+		if next+1 == len(c.entries) {
 			doff = math.MaxInt32
 		}
-		out = vfs.SerializeDirent(out, vfs.DirentWire{Ino: e.Ino, Off: doff, Type: vfs.DirentType(e.Mode), Name: e.Name})
-		c.pos++
+		wire := vfs.DirentWire{Ino: e.Ino, Off: doff, Type: vfs.DirentType(e.Mode), Name: e.Name}
+		if legacy {
+			out = vfs.SerializeDirent(out, wire)
+		} else {
+			out = vfs.SerializeDirent64(out, wire)
+		}
 	}
-	return out
+	return out, next
 }
 
 // Pending reports whether entries remain.

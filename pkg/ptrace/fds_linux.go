@@ -7,6 +7,7 @@ package ptrace
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"golang.org/x/sys/unix"
@@ -59,4 +60,21 @@ func (s *supervisor) execFDs(hostPID int, proc *simulation.Process) {
 		_, err := os.Lstat(fmt.Sprintf("/proc/%d/fd/%d", hostPID, fd))
 		return err == nil
 	})
+}
+
+// descriptorLink is what the host's /proc says that the guest's descriptor fd is (a path, "socket:[N]", "anon_inode:inotify"), and the empty string if it is none.  A call that takes a descriptor of one kind and is given another is the kernel's to answer (EBADF, ENOTSOCK, EINVAL), and it does that before it reads anything else of the call, so a supervisor that reads the other arguments first answers with the error of one of them (EFAULT, ENOENT, ENOSPC) in its place.
+func descriptorLink(hostPID int, fd uintptr) string {
+	// ISOLATION: read of the link of a guest descriptor in the host's /proc.
+	// Checked against: the supervisor file access rule -- the path is built from a supervised PID and a descriptor number.
+	// Safe because: nothing is opened or modified.
+	link, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", hostPID, int32(fd)))
+	if err != nil {
+		return ""
+	}
+	return link
+}
+
+// isSocket says whether the guest's descriptor fd is a socket.
+func isSocket(hostPID int, fd uintptr) bool {
+	return strings.HasPrefix(descriptorLink(hostPID, fd), "socket:[")
 }

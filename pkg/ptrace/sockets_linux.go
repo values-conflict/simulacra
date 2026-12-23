@@ -254,6 +254,8 @@ func (s *supervisor) handleAddress(ctx *simulation.SyscallCtx, regs *ptraceRegs,
 	switch {
 	case addr == 0:
 		return // no address to read, and a register cannot change under the kernel
+	case !isSocket(ctx.HostPID, ctx.Args[0]):
+		return // the kernel's to refuse (EBADF, ENOTSOCK), before it reads the address
 	case n < 0 || n > sockaddrMax:
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
 		return

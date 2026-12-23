@@ -37,6 +37,9 @@ var layersSource string
 //go:embed testdata/procs.c
 var procsSource string
 
+//go:embed testdata/badptr.c
+var badptrSource string
+
 //go:embed testdata/tools.sh
 var toolsSource string
 
@@ -65,6 +68,12 @@ var knownDifferences = map[string]map[string]map[string]string{
 	"fds": {
 		"in-memory":       inBoth(),
 		"directory-layer": without(inBoth(), "fstat-dir-removed"), // a directory of a directory layer has a host directory to ask
+	},
+	// what the supervisor answers of an address whatever it is
+	"badptr": {
+		"in-memory":       badAddressDifferences(true),
+		"directory-layer": badAddressDifferences(true),
+		"bare":            badAddressDifferences(false),
 	},
 	// what the first process of a guest is: the init of a PID namespace, which has no parent to say
 	"procs": {
@@ -119,6 +128,23 @@ func setuidFiles() map[string]string {
 
 func initHasNoParent() map[string]string {
 	return map[string]string{"ppid-positive": "the first process of a guest is the init of its PID namespace, whose parent is 0, as a container's is; on the host it is the test's"}
+}
+
+// badAddressDifferences are what the badptr program sees of calls that the supervisor answers whatever the address is, so that the kernel's answer for one that is not the program's is not the one it gives: the calls that it refuses outright, and the one of the groups that an identity that is given has not got.  Each is listed only where the host's kernel answers otherwise, since a difference that is not there fails the test.
+func badAddressDifferences(identityGiven bool) map[string]string {
+	m := map[string]string{}
+	if _, _, errno := unix.Syscall(unix.SYS_IO_URING_SETUP, 1, 1, 0); errno != unix.ENOSYS {
+		const reason = "the supervisor answers ENOSYS to io_uring_setup, whatever it is given, so that a program falls back to the I/O that it has without it, where the host's kernel (or a seccomp profile in front of it) answers for what it is given"
+		for _, address := range []string{"bad", "none", "edge"} {
+			m["io-uring-setup-"+address] = reason
+		}
+	}
+	if groups, _ := os.Getgroups(); identityGiven && len(groups) > 0 {
+		const reason = "an identity that is given has no supplementary groups (DESIGN.md), so getgroups has none to copy and never touches the address, where the host user's own groups are copied to it and a bad address is EFAULT"
+		m["getgroups-buf-bad"] = reason
+		m["getgroups-buf-none"] = reason
+	}
+	return m
 }
 
 // unreadable is the reason that a file of the layer below that the host user may not read cannot be copied, which a change of its mode is the first to need.
@@ -377,6 +403,13 @@ func TestProcesses(t *testing.T) {
 	dir := t.TempDir()
 	program := build(t, dir, "procs", commonSource+procsSource)
 	compare(t, "procs", program, simulacraCommand(t, dir), "", strconv.Itoa(os.Getuid()))
+}
+
+// The badptr program hands each call that the supervisor serves an address that is not its own (one that nothing maps, a page that nothing may touch, a name that runs into one), a buffer with less room than the answer takes, and a length that no buffer is, and says what each answered: the kernel's answers are the ones to give.
+func TestBadAddresses(t *testing.T) {
+	dir := t.TempDir()
+	program := build(t, dir, "badptr", commonSource+badptrSource)
+	compare(t, "badptr", program, simulacraCommand(t, dir), "")
 }
 
 // The tools script runs what people run to work with files (cp, mv, ln, rm, tar, find, install, touch, chmod, sed, the shell itself), and says what each did: the tools of the host, under simulacra, see what the kernel they were made for would show them.

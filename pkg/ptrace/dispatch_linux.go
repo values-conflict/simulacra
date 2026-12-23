@@ -68,6 +68,9 @@ func init() {
 
 	// the socket calls read their addresses and message headers through the ABI (msgLayout), and a 32-bit socketcall is unpacked into them
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		if !isSocket(ctx.HostPID, ctx.Args[0]) {
+			return // the kernel's to refuse (EBADF, ENOTSOCK), before it reads the header
+		}
 		if s.handleSend(ctx, regs) {
 			s.handleSendHeader(ctx, regs)
 		}

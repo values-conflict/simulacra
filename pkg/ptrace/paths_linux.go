@@ -140,6 +140,9 @@ func (s *supervisor) resolve(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath
 
 // handleInotifyAddWatch passes the watch of a host file to the kernel, with the host path.  A file of an in-memory tree is ENOSPC, the answer that a program takes to mean that it cannot watch and has to poll: the kernel would see nothing happen to it, since what a guest does to one by its descriptor is the kernel's to do on the supervisor's anonymous file, and what it does by name is the supervisor's, neither of which the kernel's watch can see; and the host path of one of its directories is the host's root, which a watch on it would be, in silence.
 func (s *supervisor) handleInotifyAddWatch(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	if descriptorLink(ctx.HostPID, ctx.Args[0]) != "anon_inode:inotify" {
+		return // the kernel's to refuse (EBADF, EINVAL), before it looks at the name
+	}
 	vpath, byFD, ok := s.virtualPath(ctx, regs, atFDCWD, ctx.Args[1], false)
 	if !ok || byFD {
 		return
