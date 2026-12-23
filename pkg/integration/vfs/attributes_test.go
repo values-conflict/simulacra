@@ -18,6 +18,7 @@ import (
 
 // xattrGuest reads the attributes of DIR_/file, whose real ones are user.real and user.gone, and whose Residual records user.recorded, user.empty, a capability, and the deletion of user.gone.
 const xattrGuest = cHelpers + `
+#include <stdint.h>
 #include <sys/xattr.h>
 
 struct xattr_args { unsigned long long value; unsigned size, flags; };
@@ -67,12 +68,14 @@ int main(void) {
 	CHECK(listxattr(DIR_ "/plain", list, sizeof list) == 0);
 	CHECK(listxattr("/dev/null", list, sizeof list) >= 0);
 
-	/* the newer calls, which this kernel may lack */
-	struct xattr_args args = {(unsigned long long)buf, sizeof buf, 0};
+	/* the newer calls, which this kernel may lack; the pointer goes through uintptr_t, since a 32-bit pointer cast to a 64-bit integer is sign-extended, so that a stack address, whose top bit is set, gets a high half of all ones, which is no address of the process */
+	struct xattr_args args = {(unsigned long long)(uintptr_t)buf, sizeof buf, 0};
 	CHECK(value(syscall(464, AT_FDCWD, file, 0, "user.recorded", &args, sizeof args), buf, "from the Residual", 17));
 	CHECK(value(syscall(464, fd, "", AT_EMPTY_PATH, "user.recorded", &args, sizeof args), buf, "from the Residual", 17));
 	WANT(syscall(464, AT_FDCWD, file, 0, "user.recorded", &args, 8), EINVAL);
 	WANT(syscall(464, AT_FDCWD, file, 0, "user.recorded", 1, sizeof args), EFAULT);
+	struct xattr_args high = {0xffffffff00000000ull | (uintptr_t)buf, sizeof buf, 0}; /* the address of buf, sign-extended: a 64-bit kernel takes it for another address, which is none of the process's */
+	WANT(syscall(464, AT_FDCWD, file, 0, "user.recorded", &high, sizeof high), EFAULT);
 	CHECK(syscall(465, AT_FDCWD, file, 0, list, sizeof list) == n);
 	return 0;
 }
