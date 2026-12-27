@@ -13,6 +13,9 @@ const (
 	attempts = 3                     // a ratio over the limit is taken again this many times, and fails only if every one is over
 )
 
+// clock is what a time is taken by: the wall clock, except in the tests of the guard itself, which give it one that the operations they make up move on by their cost.  What they ask of the guard is whether it tells a cost that grows from one that does not, which a wall clock on a machine that is busy cannot be asked: a process that is starved has trials that run across the gaps in its time, and an operation that is long enough to fall within one has a time of its own.
+var clock = time.Now
+
 // Op is one operation, whose time is taken.  Its error stops the measurement.
 type Op func() error
 
@@ -47,13 +50,13 @@ func least(op Op) (time.Duration, error) {
 	n := 1
 	best := time.Duration(-1)
 	for run := 0; run < trials; {
-		start := time.Now()
+		start := clock()
 		for i := 0; i < n; i++ {
 			if err := op(); err != nil {
 				return 0, err
 			}
 		}
-		elapsed := time.Since(start)
+		elapsed := clock().Sub(start)
 		if elapsed < trial && best < 0 { // the first runs find how many make a trial
 			n *= 2
 			continue
