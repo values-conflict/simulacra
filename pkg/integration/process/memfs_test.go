@@ -1123,6 +1123,15 @@ int main(void) {
 	FAILS(80, umount2("/mnt/m", 0x10), EINVAL);
 	FAILS(81, umount2("/nowhere", 0), ENOENT);
 	CHECK(82, mount("tmpfs", "/mnt/m", "ramfs", 0, NULL) == 0); // a ramfs is a tmpfs here
+
+	// an address that is not the guest's is EFAULT, whichever of the five it is: the source is read though a tmpfs has no use for it, and a remount has its type read as a new mount does
+	FAILS(90, mount((char *)1, "/mnt/m", "tmpfs", 0, NULL), EFAULT);
+	FAILS(91, mount("tmpfs", (char *)1, "tmpfs", 0, NULL), EFAULT);
+	FAILS(92, mount("tmpfs", "/mnt/m", (char *)1, 0, NULL), EFAULT);
+	FAILS(93, mount("tmpfs", "/mnt/m", "tmpfs", 0, (char *)1), EFAULT);
+	FAILS(94, mount(NULL, "/mnt/m", (char *)1, MS_REMOUNT, NULL), EFAULT);
+	FAILS(95, umount2((char *)1, 0), EFAULT);
+	FAILS(96, mount("tmpfs", "/mnt/m", NULL, 0, NULL), EINVAL); // a new mount has to have a type
 	return 0;
 }
 `
@@ -1131,7 +1140,7 @@ func TestMemGuestMount(t *testing.T) {
 	runCGuestIn(t, tmpfsConfig(), memMountGuest)
 }
 
-// Not root, a guest may not change the mount table.
+// Not root, a guest may not change the mount table: but it is asked what the kernel asks of any guest first, which is that its addresses be its own, and that what it names be there.
 const memMountUnprivilegedGuest = `
 #define _GNU_SOURCE
 #include <errno.h>
@@ -1141,10 +1150,19 @@ const memMountUnprivilegedGuest = `
 #include <unistd.h>
 
 #define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+#define FAILS(n, call, want) CHECK(n, (call) < 0 && errno == (want))
 
 int main(void) {
 	CHECK(10, mount("tmpfs", "/mnt", "tmpfs", 0, NULL) < 0 && errno == EPERM);
 	CHECK(11, umount2("/mnt", 0) < 0 && errno == EPERM);
+	FAILS(12, mount("tmpfs", "/nowhere", "tmpfs", 0, NULL), ENOENT);
+	FAILS(13, umount2("/nowhere", 0), ENOENT);
+	FAILS(14, mount((char *)1, "/mnt", "tmpfs", 0, NULL), EFAULT);
+	FAILS(15, mount("tmpfs", (char *)1, "tmpfs", 0, NULL), EFAULT);
+	FAILS(16, mount("tmpfs", "/mnt", (char *)1, 0, NULL), EFAULT);
+	FAILS(17, mount("tmpfs", "/mnt", "tmpfs", 0, (char *)1), EFAULT);
+	FAILS(18, umount2((char *)1, 0), EFAULT);
+	FAILS(19, umount2("/mnt", 0x10), EINVAL); // the flags are checked before anything else
 	return 0;
 }
 `

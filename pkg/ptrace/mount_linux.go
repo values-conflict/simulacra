@@ -20,42 +20,50 @@ func mayMount(c *simulation.SharedCreds) bool { return c.Snapshot().Privileged()
 // the flags of mount(2) that make a mount something other than a new one of a tmpfs
 const mountOther = unix.MS_BIND | unix.MS_MOVE | unix.MS_SHARED | unix.MS_PRIVATE | unix.MS_SLAVE | unix.MS_UNBINDABLE
 
-// handleMount serves mount(source, target, type, flags, data) of a tmpfs, and the remount of one.
+// handleMount serves mount(source, target, type, flags, data) of a tmpfs, and the remount of one.  The kernel copies in the type, the source and the data before it looks at the target, and looks at the target before it asks who is calling, so an address that is not the guest's is EFAULT and a target that is not there is ENOENT whether the guest may mount or not; the source, which a tmpfs has no use for, is read all the same.
 func (s *supervisor) handleMount(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	fail := func(errno syscall.Errno) { s.intercept(ctx.Thread, regs, negErrno(errno)) }
 	flags := simulation.MountFlags(uint64(ctx.Args[3]))
-	if !mayMount(ctx.Process.Creds()) {
-		fail(syscall.EPERM)
+	copyIn := func(addr uintptr) (string, bool) {
+		if addr == 0 { // none was given
+			return "", true
+		}
+		str, errno := readPath(ctx.ReadMem, addr)
+		if errno != 0 {
+			fail(errno)
+			return "", false
+		}
+		return str, true
+	}
+	typ, ok := copyIn(ctx.Args[2])
+	if !ok {
+		return
+	}
+	if _, ok = copyIn(ctx.Args[0]); !ok {
+		return
+	}
+	data, ok := copyIn(ctx.Args[4])
+	if !ok {
 		return
 	}
 	vpath, _, ok := s.virtualPath(ctx, regs, atFDCWD, ctx.Args[1], false)
 	if !ok {
 		return
 	}
-	var typ string
-	if flags&(unix.MS_REMOUNT|mountOther) == 0 { // the type means something only to a new mount
-		var errno syscall.Errno
-		if typ, errno = readPath(ctx.ReadMem, ctx.Args[2]); errno != 0 {
-			fail(errno)
-			return
-		}
-	}
 	r, err := ctx.Sim.VFS.Resolve(vpath, resolveOpts(ctx.Process, true))
 	switch {
 	case err != nil:
 		fail(vfs.ErrnoOf(err))
 		return
+	case !mayMount(ctx.Process.Creds()):
+		fail(syscall.EPERM)
+		return
+	case flags&(unix.MS_REMOUNT|mountOther) == 0 && ctx.Args[2] == 0: // the type means something only to a new mount, which has to have one
+		fail(syscall.EINVAL)
+		return
 	case flags&mountOther != 0 || flags&unix.MS_REMOUNT == 0 && typ != "tmpfs" && typ != "ramfs":
 		fail(syscall.EPERM) // not served yet
 		return
-	}
-	var data string
-	if ctx.Args[4] != 0 {
-		var errno syscall.Errno
-		if data, errno = readPath(ctx.ReadMem, ctx.Args[4]); errno != 0 {
-			fail(errno)
-			return
-		}
 	}
 	var spec simulation.MountSpec
 	simulation.ApplyTmpfsFlags(&spec, flags)
@@ -130,16 +138,12 @@ func (s *supervisor) remountTmpfs(ctx *simulation.SyscallCtx, regs *ptraceRegs, 
 	s.intercept(ctx.Thread, regs, 0)
 }
 
-// handleUmount2 serves umount2(target, flags) of a mount that the guest made: the one at target, with the one it covered showing again.  It is EBUSY while a process has a working directory or a file open in it, or a mount is on it, unless MNT_DETACH, which takes it from the table at once and lets what has it open go on with it.
+// handleUmount2 serves umount2(target, flags) of a mount that the guest made: the one at target, with the one it covered showing again.  It is EBUSY while a process has a working directory or a file open in it, or a mount is on it, unless MNT_DETACH, which takes it from the table at once and lets what has it open go on with it.  The kernel checks the flags, then looks up the target, and only then asks who is calling, so an address that is not the guest's is EFAULT and a target that is not there is ENOENT whether the guest may unmount or not.
 func (s *supervisor) handleUmount2(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	fail := func(errno syscall.Errno) { s.intercept(ctx.Thread, regs, negErrno(errno)) }
 	flags := ctx.Args[1]
-	switch {
-	case flags&^(unix.MNT_FORCE|unix.MNT_DETACH|unix.MNT_EXPIRE|unix.UMOUNT_NOFOLLOW) != 0, flags&unix.MNT_EXPIRE != 0:
+	if flags&^(unix.MNT_FORCE|unix.MNT_DETACH|unix.MNT_EXPIRE|unix.UMOUNT_NOFOLLOW) != 0 || flags&unix.MNT_EXPIRE != 0 {
 		fail(syscall.EINVAL) // an expiry is not served
-		return
-	case !mayMount(ctx.Process.Creds()):
-		fail(syscall.EPERM)
 		return
 	}
 	vpath, _, ok := s.virtualPath(ctx, regs, atFDCWD, ctx.Args[0], false)
@@ -149,6 +153,10 @@ func (s *supervisor) handleUmount2(ctx *simulation.SyscallCtx, regs *ptraceRegs)
 	r, err := ctx.Sim.VFS.Resolve(vpath, resolveOpts(ctx.Process, flags&unix.UMOUNT_NOFOLLOW == 0))
 	if err != nil {
 		fail(vfs.ErrnoOf(err))
+		return
+	}
+	if !mayMount(ctx.Process.Creds()) {
+		fail(syscall.EPERM)
 		return
 	}
 	m := r.Mount
