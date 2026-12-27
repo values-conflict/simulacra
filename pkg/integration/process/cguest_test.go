@@ -84,8 +84,8 @@ func TestCGuest(t *testing.T) { runCGuest(t, cGuest) }
 // runCGuest compiles source and runs it as a guest, expecting success.
 func runCGuest(t *testing.T, program string) { runCGuestIn(t, simulation.Config{}, program) }
 
-// runCGuestIn is runCGuest in a simulation of the configuration cfg.
-func runCGuestIn(t testing.TB, cfg simulation.Config, program string) {
+// compileCGuest builds the C program and returns where it is, or skips the test where there is no C compiler.
+func compileCGuest(t testing.TB, program string, flags ...string) string {
 	t.Helper()
 	cc, err := exec.LookPath("cc")
 	if err != nil {
@@ -96,10 +96,17 @@ func runCGuestIn(t testing.TB, cfg simulation.Config, program string) {
 	if err := os.WriteFile(source, []byte(program), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(cc, "-pthread", "-o", binary, source).CombinedOutput(); err != nil {
+	if out, err := exec.Command(cc, append(append([]string{"-pthread"}, flags...), "-o", binary, source)...).CombinedOutput(); err != nil {
 		t.Fatalf("cannot compile the C guest: %v\n%s", err, out)
 	}
 	supervisable.Require(t, binary)
+	return binary
+}
+
+// runCGuestIn is runCGuest in a simulation of the configuration cfg.
+func runCGuestIn(t testing.TB, cfg simulation.Config, program string) {
+	t.Helper()
+	binary := compileCGuest(t, program)
 	cfg.ReadOnly = true // a run that is not asked to changes the host's own files, and these are tests
 	rt := supervisor.New(cfg)
 	defer rt.Close()

@@ -23,6 +23,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/values-conflict/simulacra/internal/fault"
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"github.com/values-conflict/simulacra/pkg/vfs"
 	"golang.org/x/sys/unix"
@@ -392,6 +393,9 @@ func abortStart(hostPID int) {
 func (s *supervisor) execPtraceReq(req ptraceReq) {
 	var err error
 	for r := &req; r != nil && err == nil; r = r.then {
+		if err = fault.At(fault.Ptrace, r.pid, r.op); err != nil {
+			continue
+		}
 		if r.dataPtr != nil {
 			// Convert to uintptr in call expression (Go Rule 4).
 			_, _, e := unix.Syscall6(unix.SYS_PTRACE, r.op, uintptr(r.pid),

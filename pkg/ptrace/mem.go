@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	"github.com/values-conflict/simulacra/internal/fault"
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"golang.org/x/sys/unix"
 )
@@ -49,6 +50,9 @@ func probeCrossMemAttach() bool {
 // readMem reads len(buf) bytes from pid's memory at addr, using
 // process_vm_readv or /proc/PID/mem per sim.MemAccessBackend.
 func (s *supervisor) readMem(pid int, addr uintptr, buf []byte) error {
+	if err := fault.At(fault.ReadMem, pid, 0); err != nil {
+		return err
+	}
 	switch s.sim.MemAccessBackend {
 	case simulation.MemAccessProcfs:
 		return readMemProcfs(pid, addr, buf)
@@ -65,6 +69,9 @@ func (s *supervisor) readMem(pid int, addr uintptr, buf []byte) error {
 // writeMem writes buf to pid's memory at addr, using process_vm_writev or
 // /proc/PID/mem per sim.MemAccessBackend.
 func (s *supervisor) writeMem(pid int, addr uintptr, buf []byte) error {
+	if err := fault.At(fault.WriteMem, pid, 0); err != nil {
+		return err
+	}
 	switch s.sim.MemAccessBackend {
 	case simulation.MemAccessProcfs:
 		return writeMemProcfs(pid, addr, buf)
