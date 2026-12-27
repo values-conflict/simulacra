@@ -213,6 +213,9 @@ func reclen64(namlen int) int { return align8(19 + namlen + 1) }
 // reclen is the serialized size of a legacy linux_dirent entry: align_to_8(18 + namlen + 2) -- identical to the 64-bit formula for every namlen.
 func reclen(namlen int) int { return align8(18 + namlen + 2) }
 
+// reclen32 is the serialized size of a legacy linux_dirent entry in a program whose long is 4 bytes (the kernel's compat_linux_dirent, which a 32-bit program has): align_to_4(10 + namlen + 2).
+func reclen32(namlen int) int { return align4(10 + namlen + 2) }
+
 // Dirent64Reclen is the serialized size of one linux_dirent64 record for a name of namlen bytes.
 func Dirent64Reclen(namlen int) int { return reclen64(namlen) }
 
@@ -220,6 +223,11 @@ func Dirent64Reclen(namlen int) int { return reclen64(namlen) }
 func DirentReclen(namlen int) int { return reclen(namlen) }
 
 func align8(n int) int { return (n + 7) &^ 7 }
+
+func align4(n int) int { return (n + 3) &^ 3 }
+
+// Dirent32Reclen is the serialized size of one legacy linux_dirent record for a name of namlen bytes, in a program whose long is 4 bytes.
+func Dirent32Reclen(namlen int) int { return reclen32(namlen) }
 
 // SerializeDirent64 appends one linux_dirent64 record: ino, off, reclen, d_type at byte 18, NUL-terminated name, zero padding.
 func SerializeDirent64(buf []byte, e DirentWire) []byte {
@@ -245,8 +253,26 @@ func SerializeDirent(buf []byte, e DirentWire) []byte {
 	return append(buf, rec...)
 }
 
+// SerializeDirent32 appends one legacy linux_dirent record as a program whose long is 4 bytes has it: d_ino and d_off of 4 bytes each, so that the caller has checked that they fit (the kernel's answer for one that does not is EOVERFLOW), d_reclen at byte 8, the name from byte 10, and d_type at the last byte of the record, as in SerializeDirent.
+func SerializeDirent32(buf []byte, e DirentWire) []byte {
+	rl := reclen32(len(e.Name))
+	rec := make([]byte, rl)
+	le32(rec[0:4], uint32(e.Ino))
+	le32(rec[4:8], uint32(e.Off))
+	le16(rec[8:10], uint16(rl))
+	copy(rec[10:10+len(e.Name)], e.Name)
+	rec[rl-1] = e.Type
+	return append(buf, rec...)
+}
+
 func le64(b []byte, v uint64) {
 	for i := 0; i < 8; i++ {
+		b[i] = byte(v >> (8 * i))
+	}
+}
+
+func le32(b []byte, v uint32) {
+	for i := 0; i < 4; i++ {
 		b[i] = byte(v >> (8 * i))
 	}
 }

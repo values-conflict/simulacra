@@ -1,6 +1,7 @@
 package simulation
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 
@@ -143,32 +144,79 @@ func TestDirCursorServeDelivers(t *testing.T) {
 	keep := func(b []byte) error { got = append(got[:0], b...); return nil }
 	refuse := func([]byte) error { return errBuffer }
 
-	if n, pending, err := cur.Serve(false, 4096, refuse); n != 0 || !pending || err != errBuffer {
+	if n, pending, err := cur.Serve(Dirent64, 4096, refuse); n != 0 || !pending || err != errBuffer {
 		t.Fatalf("a buffer that cannot be written = %d bytes, pending %t, %v; want 0, true, the error", n, pending, err)
 	}
-	if n, pending, err := cur.Serve(false, first64-1, keep); n != 0 || !pending || err != nil {
+	if n, pending, err := cur.Serve(Dirent64, first64-1, keep); n != 0 || !pending || err != nil {
 		t.Fatalf("a buffer too small for the first entry = %d bytes, pending %t, %v; want 0, true, nil", n, pending, err)
 	}
-	if n, pending, err := cur.Serve(false, -1, keep); n != 0 || !pending || err != nil {
+	if n, pending, err := cur.Serve(Dirent64, -1, keep); n != 0 || !pending || err != nil {
 		t.Fatalf("a count below zero = %d bytes, pending %t, %v; want 0, true, nil", n, pending, err)
 	}
-	if n, pending, err := cur.Serve(false, 4096, keep); n != total64 || pending || err != nil || len(got) != total64 {
+	if n, pending, err := cur.Serve(Dirent64, 4096, keep); n != total64 || pending || err != nil || len(got) != total64 {
 		t.Fatalf("the whole listing, after the refusals = %d bytes (%d delivered), pending %t, %v; want %d, false, nil: nothing was passed", n, len(got), pending, err, total64)
 	}
-	if n, pending, err := cur.Serve(false, 4096, refuse); n != 0 || pending || err != nil {
+	if n, pending, err := cur.Serve(Dirent64, 4096, refuse); n != 0 || pending || err != nil {
 		t.Fatalf("the end of the listing = %d bytes, pending %t, %v; want 0, false, nil: nothing is delivered, so nothing is refused", n, pending, err)
 	}
 
 	legacy := s.DirCursorFor(s.AllocateDirCursor(entries))
 	total32 := vfs.DirentReclen(len("a")) + vfs.DirentReclen(len("bb"))
-	if n, _, err := legacy.Serve(true, 4096, keep); n != total32 || err != nil || len(got) != total32 {
+	if n, _, err := legacy.Serve(DirentLong, 4096, keep); n != total32 || err != nil || len(got) != total32 {
 		t.Fatalf("the legacy format = %d bytes (%d delivered), %v; want %d", n, len(got), err, total32)
 	}
 
 	// a count is a limit and not a size: one of 2 GiB serves the listing as any other does
 	huge := s.DirCursorFor(s.AllocateDirCursor(entries))
-	if n, _, err := huge.Serve(false, 1<<31-1, keep); n != total64 || err != nil {
+	if n, _, err := huge.Serve(Dirent64, 1<<31-1, keep); n != total64 || err != nil {
 		t.Fatalf("a count of 2^31-1 = %d bytes, %v; want %d", n, err, total64)
+	}
+}
+
+// The old getdents of a program whose long is 4 bytes has entries of its own width, and the kernel's answer for an inode number that does not fit them: EOVERFLOW, to the call that has no entry to give before it, and not to the one that has (which gives them, and is refused on the next), and after it has seen that the entry fits the buffer.
+func TestDirCursorServeNarrowLong(t *testing.T) {
+	s, err := NewSimulation(Config{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	entries := []vfs.DirEntry{
+		{Name: "a", Ino: 1, Mode: 0o100644},
+		{Name: "bb", Ino: 0xffffffff, Mode: 0o40755},
+		{Name: "ccc", Ino: 1 << 32, Mode: 0o120777},
+	}
+	var got []byte
+	keep := func(data []byte) error { got = append(got, data...); return nil }
+
+	cur := s.DirCursorFor(s.AllocateDirCursor(entries))
+	first, second := vfs.Dirent32Reclen(len("a")), vfs.Dirent32Reclen(len("bb"))
+	n, pending, err := cur.Serve(DirentLong32, 4096, keep)
+	if n != first+second || !pending || err != nil || len(got) != n {
+		t.Fatalf("the entries before one that does not fit = %d bytes (%d delivered), pending %t, %v; want %d, true, nil", n, len(got), pending, err, first+second)
+	}
+	// the fields of the first entry, which is a long of 4 bytes: d_ino, d_off, d_reclen, the name, and d_type at the end
+	if want := []byte{1, 0, 0, 0, 1, 0, 0, 0, byte(first), 0, 'a', 0}; !bytes.Equal(got[:12], want) || got[first-1] != vfs.DirentType(entries[0].Mode) {
+		t.Errorf("the first entry is %v, want it to start %v with its type last", got[:first], want)
+	}
+	if got[first+0] != 0xff || got[first+3] != 0xff {
+		t.Errorf("an inode number of 2^32-1 is %v, want it to fit", got[first:first+4])
+	}
+
+	// the entry that does not fit is the first of the call that comes next, and the listing stays where it is
+	for range 2 {
+		if n, pending, err := cur.Serve(DirentLong32, 4096, keep); n != 0 || !pending || !errors.Is(err, ErrDirentOverflow) {
+			t.Fatalf("the entry that does not fit = %d bytes, pending %t, %v; want 0, true, ErrDirentOverflow", n, pending, err)
+		}
+	}
+	// but a buffer that is too small for it is too small first, as it is in the kernel
+	if n, pending, err := cur.Serve(DirentLong32, vfs.Dirent32Reclen(len("ccc"))-1, keep); n != 0 || !pending || err != nil {
+		t.Fatalf("a buffer too small for the entry that does not fit = %d bytes, pending %t, %v; want 0, true, nil", n, pending, err)
+	}
+	// where the long is 8 bytes the same listing is whole
+	wide := s.DirCursorFor(s.AllocateDirCursor(entries))
+	got = nil
+	if n, pending, err := wide.Serve(DirentLong, 4096, keep); n != vfs.DirentReclen(1)+vfs.DirentReclen(2)+vfs.DirentReclen(3) || pending || err != nil {
+		t.Fatalf("the same entries with a long of 8 bytes = %d bytes, pending %t, %v; want them all", n, pending, err)
 	}
 }
 

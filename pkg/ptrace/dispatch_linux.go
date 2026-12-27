@@ -29,6 +29,9 @@ type handler struct {
 	abis serves
 }
 
+// serves says whether the handler serves a call that entered by the ABI that narrow says: every handler serves the native one, and one that is registered for the native only is refused the rest.
+func (h handler) serves(narrow bool) bool { return !narrow || h.abis == allABIs }
+
 var handlers = map[uintptr]handler{}
 
 // serve registers fn for calls.
@@ -188,7 +191,7 @@ func init() {
 	serve(allABIs, (*supervisor).handleOpenat2, unix.SYS_OPENAT2)                                                                                             // open_how has one layout, and its flags are checked to fit the registers they go in
 	serve(allABIs, (*supervisor).handleMemWrite, unix.SYS_WRITE, unix.SYS_PWRITE64, unix.SYS_WRITEV, unix.SYS_PWRITEV, unix.SYS_PWRITEV2, unix.SYS_FALLOCATE) // the size limit of an in-memory tree
 	serve(allABIs, (*supervisor).handleGetdents, unix.SYS_GETDENTS64)
-	serve(nativeOnly, (*supervisor).handleGetdents, sysGetdents) // its entries hold the C library's long, which a 32-bit program's is half the width of
+	serve(allABIs, (*supervisor).handleGetdents, sysGetdents) // its entries hold the C library's long, which a 32-bit program's is half the width of, and are written at the ABI's
 	serve(allABIs, (*supervisor).handleLseek, unix.SYS_LSEEK)
 	serve(allABIs, (*supervisor).handleLlseek, callLlseek)
 
@@ -237,10 +240,9 @@ func (s *supervisor) dispatchSyscall(ctx *simulation.SyscallCtx, regs *ptraceReg
 	}
 	narrow := regs.abi != abiNative
 	if h, ok := handlers[ctx.Nr]; ok {
-		switch {
-		case !narrow, h.abis == allABIs:
+		if h.serves(narrow) {
 			h.fn(s, ctx, regs)
-		default:
+		} else {
 			s.refuseNarrow(ctx, regs)
 		}
 		return

@@ -191,18 +191,3 @@ int main(void) { execl("` + target + `", "` + target + `", (char *)0); return 99
 		t.Errorf("exit status %d, want 1: the 32-bit program's getpid, the guest's own PID", result.ExitCode)
 	}
 }
-
-// A call with a row whose handler has not been reviewed for the ABI is refused too, where the kernel would have run it: getdents (the old call, whose entries hold the C library's `long`, which a 32-bit program's is half the width of) of descriptor 0 would have failed in the kernel, not with ENOSYS.
-func TestArm32UnreviewedHandlerIsRefused(t *testing.T) {
-	path := armProgram(t, func(uint32) []uint32 {
-		return []uint32{
-			mov0, mov1, mov2, // getdents(0, NULL, 0)
-			mov7 | 141, svc,
-			rsbR0,
-			mov7 | exitGroup, svc,
-		}
-	}, "")
-	if got, want := runArm32(t, path), int(syscall.ENOSYS); got != want {
-		t.Errorf("exit status %d, want ENOSYS (%d)", got, want)
-	}
-}

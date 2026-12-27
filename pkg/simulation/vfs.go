@@ -279,14 +279,26 @@ type dirCursor struct {
 	pos      int
 }
 
+// DirentForm is the layout of the records that a getdents call writes.
+type DirentForm uint8
+
+const (
+	Dirent64     DirentForm = iota // linux_dirent64, which getdents64 writes, and which has one layout in every ABI
+	DirentLong                     // linux_dirent of the old getdents, in a program whose long is 8 bytes
+	DirentLong32                   // and in one whose long is 4 bytes (the kernel's compat_linux_dirent), where an inode number that does not fit is ErrDirentOverflow
+)
+
+// ErrDirentOverflow is what Serve says when the next entry has an inode number of more than 32 bits and the form is DirentLong32, which the kernel answers EOVERFLOW to.  It is said only where no entry comes before it in the call, as the kernel does, so that a listing that has entries to give gives them first, and the call after them is the one that is refused.
+var ErrDirentOverflow = errors.New("an inode number does not fit the entry of the old getdents")
+
 // DirCursor is the supervisor-facing handle to one materialized directory listing cursor.
 type DirCursor interface {
 	// ServeGetdents64 atomically serializes linux_dirent64 records from the cursor position, advancing the position as far as fits within count bytes, and returns the serialized records (len 0 when exhausted or when the buffer is too small for the next record).  The final entry carries the kernel's INT_MAX d_off sentinel.
 	ServeGetdents64(count int) []byte
-	// ServeGetdents is the legacy linux_dirent variant.
+	// ServeGetdents is the legacy linux_dirent variant, of a program whose long is 8 bytes.
 	ServeGetdents(count int) []byte
-	// Serve is ServeGetdents64 (ServeGetdents, if legacy) with the delivery inside it: deliver is given the records while the position is held, and the position moves past them only if it returns nil, so that a buffer that cannot be written leaves the listing where it was, as it does in the kernel.  It returns the number of bytes delivered and whether entries remain, which tells a buffer too small for the next one (none delivered, and some left) from the end of the listing.
-	Serve(legacy bool, count int, deliver func([]byte) error) (n int, pending bool, err error)
+	// Serve is ServeGetdents64 (ServeGetdents, if the form is not Dirent64) with the delivery inside it: deliver is given the records while the position is held, and the position moves past them only if it returns nil, so that a buffer that cannot be written leaves the listing where it was, as it does in the kernel.  It returns the number of bytes delivered and whether entries remain, which tells a buffer too small for the next one (none delivered, and some left) from the end of the listing.
+	Serve(form DirentForm, count int, deliver func([]byte) error) (n int, pending bool, err error)
 	// Pending reports whether entries remain, which tells a buffer too small for the next one from the end of the listing.
 	Pending() bool
 	// Reposition moves the cursor as lseek(2) does on a directory, to an offset its entries reported, returning the new offset.  ok is false for what it cannot do.
@@ -297,7 +309,7 @@ type DirCursor interface {
 func (c *dirCursor) ServeGetdents64(count int) []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out, next := c.records(false, count)
+	out, next, _ := c.records(Dirent64, count)
 	c.pos = next
 	return out
 }
@@ -306,16 +318,19 @@ func (c *dirCursor) ServeGetdents64(count int) []byte {
 func (c *dirCursor) ServeGetdents(count int) []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out, next := c.records(true, count)
+	out, next, _ := c.records(DirentLong, count)
 	c.pos = next
 	return out
 }
 
-// Serve hands the records that fit in count bytes to deliver, and moves the position past them if it succeeds.
-func (c *dirCursor) Serve(legacy bool, count int, deliver func([]byte) error) (int, bool, error) {
+// Serve hands the records that fit in count bytes to deliver, and moves the position past them if it succeeds.  The entries come in the form asked for, and an inode number that the form cannot hold is ErrDirentOverflow where it is the first of the call.
+func (c *dirCursor) Serve(form DirentForm, count int, deliver func([]byte) error) (int, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out, next := c.records(legacy, count)
+	out, next, overflow := c.records(form, count)
+	if len(out) == 0 && overflow {
+		return 0, true, ErrDirentOverflow
+	}
 	if len(out) > 0 {
 		if err := deliver(out); err != nil {
 			return 0, c.pos < len(c.entries), err
@@ -325,30 +340,41 @@ func (c *dirCursor) Serve(legacy bool, count int, deliver func([]byte) error) (i
 	return len(out), c.pos < len(c.entries), nil
 }
 
-// records serializes the entries from the position that fit in count bytes, and says where the position is after them, which it does not move: the caller holds c.mu.  The final entry carries the kernel's INT_MAX d_off sentinel.
-func (c *dirCursor) records(legacy bool, count int) (out []byte, next int) {
+// records serializes the entries from the position that fit in count bytes, and says where the position is after them, which it does not move: the caller holds c.mu.  It says too whether it stopped at an entry that the form cannot hold (an inode number of more than 32 bits, in DirentLong32), which the kernel checks after it has seen that the entry fits.  The final entry carries the kernel's INT_MAX d_off sentinel.
+func (c *dirCursor) records(form DirentForm, count int) (out []byte, next int, overflow bool) {
 	out = make([]byte, 0, min(max(count, 0), 4096)) // not what a caller asks for: a count is a limit, and a guest's can be 2 GiB
 	for next = c.pos; next < len(c.entries); next++ {
 		e := c.entries[next]
-		reclen := vfs.Dirent64Reclen(len(e.Name))
-		if legacy {
+		var reclen int
+		switch form {
+		case DirentLong:
 			reclen = vfs.DirentReclen(len(e.Name))
+		case DirentLong32:
+			reclen = vfs.Dirent32Reclen(len(e.Name))
+		default:
+			reclen = vfs.Dirent64Reclen(len(e.Name))
 		}
 		if len(out)+reclen > count {
 			break
+		}
+		if form == DirentLong32 && e.Ino > math.MaxUint32 {
+			return out, next, true
 		}
 		doff := int64(next + 1)
 		if next+1 == len(c.entries) {
 			doff = math.MaxInt32
 		}
 		wire := vfs.DirentWire{Ino: e.Ino, Off: doff, Type: vfs.DirentType(e.Mode), Name: e.Name}
-		if legacy {
+		switch form {
+		case DirentLong:
 			out = vfs.SerializeDirent(out, wire)
-		} else {
+		case DirentLong32:
+			out = vfs.SerializeDirent32(out, wire)
+		default:
 			out = vfs.SerializeDirent64(out, wire)
 		}
 	}
-	return out, next
+	return out, next, false
 }
 
 // Pending reports whether entries remain.

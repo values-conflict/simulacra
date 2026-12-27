@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -972,6 +973,23 @@ func TestDirentSerialization(t *testing.T) {
 	}
 	if buf[18] != 'x' || buf[19] != 0 {
 		t.Errorf("legacy name = %v", buf[18:20])
+	}
+
+	// the legacy getdents of a program whose long is 4 bytes: the fields are 4 bytes wide, the name starts at 10, and the record is a multiple of 4
+	buf = buf[:0]
+	buf = SerializeDirent32(buf, DirentWire{Ino: 0x01020304, Off: 0x0a0b0c0d, Type: unix.DT_LNK, Name: "x"})
+	if len(buf) != 16 || Dirent32Reclen(1) != 16 {
+		t.Fatalf("32-bit legacy reclen = %d (%d), want 16", len(buf), Dirent32Reclen(1))
+	}
+	if want := []byte{4, 3, 2, 1, 0x0d, 0x0c, 0x0b, 0x0a, 16, 0, 'x', 0}; !bytes.Equal(buf[:12], want) {
+		t.Errorf("32-bit legacy record starts %v, want %v", buf[:12], want)
+	}
+	if buf[15] != unix.DT_LNK {
+		t.Errorf("32-bit legacy d_type at wrong offset: %v", buf)
+	}
+	// 10 + 4 + 2 is 16 as it stands, and 10 + 5 + 2 is 17, which is 20
+	if Dirent32Reclen(4) != 16 || Dirent32Reclen(5) != 20 {
+		t.Errorf("32-bit legacy reclens for names of 4 and 5 bytes = %d, %d; want 16, 20", Dirent32Reclen(4), Dirent32Reclen(5))
 	}
 }
 

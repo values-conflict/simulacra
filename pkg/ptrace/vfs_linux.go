@@ -7,6 +7,7 @@ package ptrace
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"math"
 	"path"
 	"strings"
@@ -485,7 +486,7 @@ func (s *supervisor) openTarget(thread *simulation.TracedThread, r *vfs.Resolved
 
 // ---- getdents (merged/synthetic listings) -------------------------------------
 
-// handleGetdents serves getdents64(2)/getdents(2) for fds carrying a listing cursor (merged or synthetic directories); cursor-less fds (pure passthrough directories) fall through to the kernel's native OFD cursor.
+// handleGetdents serves getdents64(2)/getdents(2) for fds carrying a listing cursor (merged or synthetic directories); cursor-less fds (pure passthrough directories) fall through to the kernel's native OFD cursor.  The records of getdents64 have one layout in every ABI; those of the old getdents hold the C library's long, so that a 32-bit program's are 4 bytes in the entry, and an inode number that does not fit is EOVERFLOW, as the kernel's compat call has it.
 func (s *supervisor) handleGetdents(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	e, ok := ctx.Process.GetFD(simulation.VirtualFD(int32(ctx.Args[0])))
 	if !ok || e.DirCursorKey == 0 {
@@ -498,8 +499,18 @@ func (s *supervisor) handleGetdents(ctx *simulation.SyscallCtx, regs *ptraceRegs
 		return
 	}
 	count := int(int32(uint32(ctx.Args[2]))) // the kernel keeps its unsigned count in an int, so that one of 2^31 or more has room for nothing
-	n, pending, err := cur.Serve(ctx.Nr != unix.SYS_GETDENTS64, count, func(data []byte) error { return ctx.WriteMem(ctx.Args[1], data) })
+	form := simulation.Dirent64
 	switch {
+	case ctx.Nr == unix.SYS_GETDENTS64:
+	case isNarrow(ctx):
+		form = simulation.DirentLong32
+	default:
+		form = simulation.DirentLong
+	}
+	n, pending, err := cur.Serve(form, count, func(data []byte) error { return ctx.WriteMem(ctx.Args[1], data) })
+	switch {
+	case errors.Is(err, simulation.ErrDirentOverflow):
+		s.intercept(ctx.Thread, regs, negErrno(syscall.EOVERFLOW)) // the inode number does not fit the entry
 	case err != nil:
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT)) // the buffer cannot be written, and the listing has not moved
 	case n == 0 && pending:

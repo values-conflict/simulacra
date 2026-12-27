@@ -125,7 +125,7 @@ var narrowRows = []narrowRow{
 	{"fcntl64", unix.SYS_FCNTL},
 	{"fcntl", unix.SYS_FCNTL},
 	{"getdents64", unix.SYS_GETDENTS64},
-	{"getdents", sysGetdents}, // its entries hold the C library's long: its handler is not yet read for the 32-bit ABIs, and the call is refused
+	{"getdents", sysGetdents}, // its entries hold the C library's long, which the handler writes at the ABI's width
 	{"lseek", unix.SYS_LSEEK},
 	{"_llseek", callLlseek},
 	{"ioctl", unix.SYS_IOCTL},

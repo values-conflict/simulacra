@@ -124,6 +124,7 @@ func runNarrow(t *testing.T, path string, arch uint32) int {
 const goProgram = `package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"os"
@@ -135,6 +136,43 @@ import (
 	"time"
 	"unsafe"
 )
+
+// sysGetdents is the number of the old getdents on i386 and on ARM, the architectures that it is made for: it is not on every one that this program is built for, and its entries are of the width of the program's long.
+const sysGetdents = 141
+
+// oldGetdents lists dir by the old getdents, whose entries hold a long of 4 bytes in this program: d_ino and d_off of 4 bytes each, d_reclen at 8, the name from 10, and the type in the last byte.  It returns the names, without . and .., each with whether it is a directory.
+func oldGetdents(dir string) (map[string]bool, bool) {
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, false
+	}
+	defer syscall.Close(fd)
+	found := map[string]bool{}
+	buf := make([]byte, 4096)
+	for {
+		n, _, errno := syscall.Syscall(sysGetdents, uintptr(fd), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+		if errno != 0 {
+			return nil, false
+		}
+		if n == 0 {
+			return found, true
+		}
+		for off := 0; off < int(n); {
+			reclen := int(binary.LittleEndian.Uint16(buf[off+8:]))
+			if reclen < 12 || reclen%4 != 0 || off+reclen > int(n) {
+				return nil, false
+			}
+			name := buf[off+10 : off+reclen-1]
+			if i := bytes.IndexByte(name, 0); i >= 0 {
+				name = name[:i]
+			}
+			if s := string(name); s != "." && s != ".." {
+				found[s] = buf[off+reclen-1] == 4 // DT_DIR
+			}
+			off += reclen
+		}
+	}
+}
 
 // robustLockReleased makes a thread hold a robust lock, ends the thread, and reports whether the kernel released the lock (it sets FUTEX_OWNER_DIED in the word), as it does only for a thread whose ID the lock holds as the kernel knows it.  The list head is the 32-bit ABI's: three words of 4 bytes.
 func robustLockReleased(mem []byte) bool {
@@ -213,8 +251,21 @@ func main() {
 	if root, err := os.Stat("/"); err != nil || !root.IsDir() {
 		os.Exit(18)
 	}
-	if entries, err := os.ReadDir("/"); err != nil || len(entries) == 0 {
+	entries, err := os.ReadDir("/")
+	if err != nil || len(entries) == 0 {
 		os.Exit(19)
+	}
+	// the same listing by the old call, which the library does not make: the names, and which are directories
+	if runtime.GOARCH == "386" || runtime.GOARCH == "arm" {
+		old, ok := oldGetdents("/")
+		if !ok || len(old) != len(entries) {
+			os.Exit(26)
+		}
+		for _, e := range entries {
+			if isDir, there := old[e.Name()]; !there || isDir != e.IsDir() {
+				os.Exit(27)
+			}
+		}
 	}
 	if err := os.Chdir("/"); err != nil {
 		os.Exit(20)
@@ -318,7 +369,7 @@ func main() {
 }
 `
 
-// buildGoGuest builds the Go guest for goarch in a directory of its own, with a script beside it whose interpreter it is, and returns its path.  The guest says what failed by its exit status: 10 the process ID, 11 the thread ID, 12 open, 13 read, 14 to 17 stat of a file, 18 and 19 a directory, 20 and 21 the working directory, 22 to 25 a child, and a script, that are run and waited for, 40 and 41 a robust lock released when its thread ends, 50 to 55 credentials sent through a socket, 60 to 65 a change of the tree, refused, 70 to 73 the calls that only i386 has (the old getrlimit, and a socketcall that is not one or has no arguments), 74 pipe; others are the runtime itself.
+// buildGoGuest builds the Go guest for goarch in a directory of its own, with a script beside it whose interpreter it is, and returns its path.  The guest says what failed by its exit status: 10 the process ID, 11 the thread ID, 12 open, 13 read, 14 to 17 stat of a file, 18 and 19 a directory, 20 and 21 the working directory, 26 and 27 the old getdents, 22 to 25 a child, and a script, that are run and waited for, 40 and 41 a robust lock released when its thread ends, 50 to 55 credentials sent through a socket, 60 to 65 a change of the tree, refused, 70 to 73 the calls that only i386 has (the old getrlimit, and a socketcall that is not one or has no arguments), 74 pipe; others are the runtime itself.
 func buildGoGuest(t *testing.T, goarch string) string {
 	t.Helper()
 	goBin, err := exec.LookPath("go")
