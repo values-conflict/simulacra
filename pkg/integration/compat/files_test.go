@@ -133,18 +133,36 @@ func initHasNoParent() map[string]string {
 // badAddressDifferences are what the badptr program sees of calls that the supervisor answers whatever the address is, so that the kernel's answer for one that is not the program's is not the one it gives: the calls that it refuses outright, and the one of the groups that an identity that is given has not got.  Each is listed only where the host's kernel answers otherwise, since a difference that is not there fails the test.
 func badAddressDifferences(identityGiven bool) map[string]string {
 	m := map[string]string{}
-	if _, _, errno := unix.Syscall(unix.SYS_IO_URING_SETUP, 1, 1, 0); errno != unix.ENOSYS {
-		const reason = "the supervisor answers ENOSYS to io_uring_setup, whatever it is given, so that a program falls back to the I/O that it has without it, where the host's kernel (or a seccomp profile in front of it) answers for what it is given"
-		for _, address := range []string{"bad", "none", "edge"} {
-			m["io-uring-setup-"+address] = reason
+	addresses := []string{"bad", "none", "edge"}
+	refused := func(call string, nr uintptr, args ...uintptr) {
+		var a [6]uintptr
+		copy(a[:], args)
+		if _, _, errno := unix.Syscall6(nr, a[0], a[1], a[2], a[3], a[4], a[5]); errno != unix.ENOSYS {
+			reason := "the supervisor answers ENOSYS to " + call + ", whatever it is given, so that a program falls back to what it has without it, where the host's kernel (or a seccomp profile in front of it) answers for what it is given"
+			for _, address := range addresses {
+				m[strings.ReplaceAll(call, "_", "-")+"-"+address] = reason
+			}
 		}
 	}
+	refused("io_uring_setup", unix.SYS_IO_URING_SETUP, 1, 1)
+	refused("clone3", unix.SYS_CLONE3) // a size of none, which the kernel that has the call refuses as too small, and writes nothing
 	if groups, _ := os.Getgroups(); identityGiven && len(groups) > 0 {
-		const reason = "an identity that is given has no supplementary groups (DESIGN.md), so getgroups has none to copy and never touches the address, where the host user's own groups are copied to it and a bad address is EFAULT"
+		const reason = "an identity that is given has no supplementary groups (DESIGN.md), so getgroups has none to copy and never touches the address, where the host user's own groups are copied to it and a bad address, or one with room for fewer of them, is EFAULT"
 		m["getgroups-buf-bad"] = reason
 		m["getgroups-buf-none"] = reason
+		if len(groups) > 1 { // the address at the edge has room for one
+			m["getgroups-buf-edge"] = reason
+		}
 	}
 	return m
+}
+
+// hostReads says whether the host's kernel itself answers the call, given an address that is not the process's, with EFAULT.  Where a filter in front of the kernel (a container's seccomp profile) answers EPERM first, the answer is the filter's, and not the kernel's order of checks that the supervisor's is to be compared with.
+func hostReads(nr uintptr, args ...uintptr) bool {
+	var a [6]uintptr
+	copy(a[:], args)
+	_, _, errno := unix.Syscall6(nr, a[0], a[1], a[2], a[3], a[4], a[5])
+	return errno == unix.EFAULT
 }
 
 // unreadable is the reason that a file of the layer below that the host user may not read cannot be copied, which a change of its mode is the first to need.
@@ -409,7 +427,23 @@ func TestProcesses(t *testing.T) {
 func TestBadAddresses(t *testing.T) {
 	dir := t.TempDir()
 	program := build(t, dir, "badptr", commonSource+badptrSource)
-	compare(t, "badptr", program, simulacraCommand(t, dir), "")
+	// the calls that the host's filter answers first are left out, where the supervisor has none
+	leftOut := ","
+	for _, call := range []struct {
+		name string
+		nr   uintptr
+		args []uintptr
+	}{
+		{"mount", unix.SYS_MOUNT, []uintptr{1, 1, 1}},
+		{"umount2", unix.SYS_UMOUNT2, []uintptr{1}},
+		{"chroot", unix.SYS_CHROOT, []uintptr{1}},
+	} {
+		if !hostReads(call.nr, call.args...) {
+			t.Logf("%s: the host answers it with something other than EFAULT for an address that is not ours, which is a filter's: left out", call.name)
+			leftOut += call.name + ","
+		}
+	}
+	compare(t, "badptr", program, simulacraCommand(t, dir), "", leftOut)
 }
 
 // The tools script runs what people run to work with files (cp, mv, ln, rm, tar, find, install, touch, chmod, sed, the shell itself), and says what each did: the tools of the host, under simulacra, see what the kernel they were made for would show them.

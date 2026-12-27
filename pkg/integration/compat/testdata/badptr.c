@@ -1,6 +1,7 @@
 /* What a program is told when it hands a call an address that is not its own, or a length that no buffer is: an address that nothing maps, a page that nothing may touch, a name that runs into one with no end before it, and a buffer with less room than the answer takes.  The supervisor reads and writes the program's memory itself for the calls that it serves, so each is to answer as the kernel does: EFAULT where the kernel touches the address, and what the kernel checks first (a descriptor that is not one, a name that is not there) where it does not get so far.  Each line is one call, and says what it answered.  */
 #include <linux/futex.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
@@ -15,16 +16,49 @@
 #include <sys/xattr.h>
 #include <time.h>
 
+/* A library that handles the address itself is killed by a bad one, where the kernel would have answered EFAULT: a 32-bit one converts the answer of a `stat` from a buffer of its own into the program's, and the times of `utimensat` from the program's into one of its own.  The call is then said to have been killed, and the ones after it go on, which they would not if the program had been (and a program that is killed says nothing of what is left). */
+static sigjmp_buf killed;
+static void kill_call(int sig) { siglongjmp(killed, 1); }
+#undef T
+#undef N
+#define T(label, call) do { if (sigsetjmp(killed, 1)) { printf("%s: SIGSEGV\n", label); break; } errno = 0; long r_ = (long)(call); if (r_ < 0) printf("%s: %s\n", label, errname(errno)); else printf("%s: ok\n", label); } while (0)
+#define N(label, call) do { if (sigsetjmp(killed, 1)) { printf("%s: SIGSEGV\n", label); break; } errno = 0; long r_ = (long)(call); if (r_ < 0) printf("%s: %s\n", label, errname(errno)); else printf("%s: %ld\n", label, r_); } while (0)
+
+/* The calls that the host does not answer for itself are left out: a filter in front of the kernel (a container's profile is one) answers EPERM before the kernel has looked at an address of the call, where the supervisor has none, and answers as the kernel does.  They are named in the second argument, with a comma before and after each. */
+static const char *left_out = "";
+static int asked(const char *call) {
+	char name[32];
+	snprintf(name, sizeof name, ",%s,", call);
+	return strstr(left_out, name) == NULL;
+}
+
 /* a name that is not the program's: one that nothing maps, one in a page that nothing may touch, and one at the end of a page with no end of its own before the page that follows */
 static char *addr[3];
 static const char *an[3] = {"bad", "none", "edge"};
 /* each call has the name as it was first made: a call that fails to write an answer into the readable bytes of the last has written what it could of it, as the kernel does, and a later name would be that */
 #define P(name, expr) do { for (int i_ = 0; i_ < 3; i_++) { memcpy(addr[2], "abcd", 4); char *p = addr[i_]; char l_[64]; snprintf(l_, sizeof l_, "%s-%s", name, an[i_]); T(l_, expr); } } while (0)
 
+/* the calls whose library form is not the kernel's on a 32-bit machine, which convert between the two with a buffer of their own: the kernel's, with the address that was given, is what the supervisor is asked */
+#ifdef SYS_fstatat64
+#define K_FSTATAT(dir, path, buf, flags) syscall(SYS_fstatat64, dir, path, buf, flags)
+#define K_FSTAT(fd, buf) syscall(SYS_fstat64, fd, buf)
+#else
+#define K_FSTATAT(dir, path, buf, flags) syscall(SYS_newfstatat, dir, path, buf, flags)
+#define K_FSTAT(fd, buf) syscall(SYS_fstat, fd, buf)
+#endif
+#ifdef SYS_utimensat_time64
+#define K_UTIMENSAT(dir, path, times, flags) syscall(SYS_utimensat_time64, dir, path, times, flags)
+#else
+#define K_UTIMENSAT(dir, path, times, flags) syscall(SYS_utimensat, dir, path, times, flags)
+#endif
+
 int main(int argc, char **argv) {
 	if (argc < 2) return 2;
+	if (argc > 2) left_out = argv[2];
 	setvbuf(stdout, NULL, _IOLBF, 0); /* a line is out before the call after it, and a child that is forked has none of its own to flush */
 	signal(SIGPIPE, SIG_IGN);
+	signal(SIGSEGV, kill_call);
+	signal(SIGBUS, kill_call);
 	umask(022);
 	mkdir(argv[1], 0755);
 	if (chdir(argv[1]) < 0) {
@@ -72,7 +106,7 @@ int main(int argc, char **argv) {
 	P("readlink", readlink(p, buf, sizeof buf));
 	P("readlinkat", readlinkat(AT_FDCWD, p, buf, sizeof buf));
 	P("chdir", chdir(p));
-	P("chroot", chroot(p));
+	if (asked("chroot")) P("chroot", chroot(p));
 	P("truncate", truncate(p, 0));
 	P("statfs", statfs(p, (struct statfs *)buf));
 	P("mkdir", mkdir(p, 0755));
@@ -106,10 +140,12 @@ int main(int argc, char **argv) {
 	P("inotify-add-watch", inotify_add_watch(ifd, p, IN_ALL_EVENTS));
 	P("execve", execve(p, argv, NULL));
 	P("execveat", syscall(SYS_execveat, AT_FDCWD, p, argv, NULL, 0));
-	P("mount-source", mount(p, "d", "tmpfs", 0, NULL));
-	P("mount-target", mount("none", p, "tmpfs", 0, NULL));
-	P("mount-type", mount("none", "d", p, 0, NULL));
-	P("umount2", umount2(p, 0));
+	if (asked("mount")) {
+		P("mount-source", mount(p, "d", "tmpfs", 0, NULL));
+		P("mount-target", mount("none", p, "tmpfs", 0, NULL));
+		P("mount-type", mount("none", "d", p, 0, NULL));
+	}
+	if (asked("umount2")) P("umount2", umount2(p, 0));
 	P("setxattr-path", setxattr(p, "user.x", "v", 1, 0));
 	P("setxattr-name", setxattr("a", p, "v", 1, 0));
 	P("setxattr-value", setxattr("a", "user.x", p, 100, 0)); /* more than the four bytes before the page that nothing may touch, so that none is set */
@@ -136,7 +172,7 @@ int main(int argc, char **argv) {
 	P("futimesat", syscall(SYS_futimesat, AT_FDCWD, p, NULL));
 	P("futimesat-times", syscall(SYS_futimesat, AT_FDCWD, "a", p));
 #endif
-	P("utimensat-times", utimensat(AT_FDCWD, "a", (struct timespec *)p, 0));
+	P("utimensat-times", K_UTIMENSAT(AT_FDCWD, "a", p, 0));
 #ifdef SYS_openat2
 	P("openat2-how", syscall(SYS_openat2, AT_FDCWD, "a", p, 24));
 	P("openat2-path", syscall(SYS_openat2, AT_FDCWD, p, buf, 24));
@@ -149,10 +185,10 @@ int main(int argc, char **argv) {
 	P("getcwd", getcwd(p, 100) == NULL ? -1 : 0);
 	P("readlink-buf", readlink("l", p, 100));
 	P("readlinkat-buf", readlinkat(AT_FDCWD, "l", p, 100));
-	P("fstat-buf", fstat(f, (struct stat *)p));
-	P("stat-buf", stat("a", (struct stat *)p));
-	P("lstat-buf", lstat("l", (struct stat *)p));
-	P("fstatat-buf", fstatat(AT_FDCWD, "a", (struct stat *)p, 0));
+	P("fstat-buf", K_FSTAT(f, p));
+	P("stat-buf", K_FSTATAT(AT_FDCWD, "a", p, 0));
+	P("lstat-buf", K_FSTATAT(AT_FDCWD, "l", p, AT_SYMLINK_NOFOLLOW));
+	P("fstatat-buf", K_FSTATAT(AT_FDCWD, "a", p, 0));
 	P("statx-buf", syscall(SYS_statx, AT_FDCWD, "a", 0, 0xfff, p));
 	P("statx-fd-buf", syscall(SYS_statx, f, "", AT_EMPTY_PATH, 0xfff, p));
 	P("statfs-buf", statfs("a", (struct statfs *)p));
@@ -259,7 +295,7 @@ int main(int argc, char **argv) {
 		c = fork();
 		if (c == 0) _exit(0);
 		snprintf(l, sizeof l, "wait4-rusage-%s", an[i]);
-		T(l, wait4(c, &s, 0, (struct rusage *)addr[i]));
+		T(l, syscall(SYS_wait4, c, &s, 0, addr[i]));
 		waitpid(c, &s, WNOHANG);
 	}
 
@@ -271,7 +307,7 @@ int main(int argc, char **argv) {
 	N("readlink-huge", readlink("l", buf, (size_t)-1));
 	N("readlink-int-min", readlink("l", buf, (size_t)1 << 31));
 	N("readlink-zero", readlink("l", buf, 0));
-	T("fstat-room", fstat(f, (struct stat *)room));
+	T("fstat-room", K_FSTAT(f, room));
 	T("statx-room", syscall(SYS_statx, AT_FDCWD, "a", 0, 0xfff, room));
 	T("statfs-room", statfs("a", (struct statfs *)room));
 	T("getdents64-room", syscall(SYS_getdents64, dfd, room, 4096));
@@ -281,7 +317,7 @@ int main(int argc, char **argv) {
 	memcpy(edge, "abcd", 4);
 	N("write-edge", write(f, edge, 100));
 	N("pwrite-edge", pwrite(f, edge, 100, 0));
-	T("write-huge", write(f, buf, (size_t)1 << 62));
+	T("write-huge", write(f, buf, (size_t)1 << (8 * sizeof(size_t) - 2)));
 	T("write-neg", write(f, buf, (size_t)-1));
 	T("pwrite-neg-offset", pwrite(f, buf, 1, -1));
 	T("read-huge", read(f, buf, (size_t)-1));
