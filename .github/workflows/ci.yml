@@ -307,9 +307,8 @@ jobs:
 
   # What the legs of `test` cover together (internal/covmerge): a statement is covered if any leg ran it, so what one leg's machine or confinement cannot reach and another's can is not a gap, and what no leg reaches is the list of what the tests are missing.  The legs that are added are the ones that are built by go.mod's Go: `go.mod`, and the `docker-*` legs, whose image is go.mod's version.  `oldstable` and `stable` move with the releases, and Go cuts a function into blocks differently from one version to another, so they are not added (the tool fails on a profile that is not cut as the first is, rather than leaving it out).  Code that no leg builds is not in a profile, and is not counted.
   coverage:
+    # only when every leg passed: a leg that failed uploads no profile, and the sum of the rest would call what that leg ran a gap
     needs: test
-    # a leg that failed has no profile, and the ones that passed are still worth reading
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
