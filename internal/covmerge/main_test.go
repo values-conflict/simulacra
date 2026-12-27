@@ -79,7 +79,7 @@ func TestTogether(t *testing.T) {
 	merged := filepath.Join(dir, "merged.out")
 
 	var out bytes.Buffer
-	if err := run(&out, merged, 15, nil, []string{dir}); err != nil {
+	if err := run(&out, merged, "", 15, nil, []string{dir}); err != nil {
 		t.Fatal(err)
 	}
 	// amd64 builds 32 statements and runs 26, arm64 builds 31 and runs 24; of the 35 that there are, the 5 of d.go that neither runs are left, and 30 are run
@@ -127,7 +127,7 @@ func TestTogether(t *testing.T) {
 
 	// run again, the profile that it wrote is not a leg
 	out.Reset()
-	if err := run(&out, merged, 15, nil, []string{dir}); err != nil || !strings.Contains(out.String(), "### 2 legs") {
+	if err := run(&out, merged, "", 15, nil, []string{dir}); err != nil || !strings.Contains(out.String(), "### 2 legs") {
 		t.Errorf("a second run: %v\n%s", err, out.String())
 	}
 }
@@ -141,7 +141,7 @@ func TestOnlyTheLegsThatAreNamed(t *testing.T) {
 	write(t, dir, "coverage-amd64.html", "<html>")
 
 	var out bytes.Buffer
-	if err := run(&out, "", 15, []string{"amd*", "arm64"}, []string{dir}); err != nil {
+	if err := run(&out, "", "", 15, []string{"amd*", "arm64"}, []string{dir}); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "### 2 legs: `amd64`, `arm64`") {
@@ -150,11 +150,11 @@ func TestOnlyTheLegsThatAreNamed(t *testing.T) {
 
 	// a leg that another version of Go built is an error that names it, and not a leg that is left out
 	out.Reset()
-	err := run(&out, "", 15, nil, []string{dir})
+	err := run(&out, "", "", 15, nil, []string{dir})
 	if err == nil || !strings.Contains(err.Error(), `"newer"`) || !strings.Contains(err.Error(), "same version of Go") {
 		t.Errorf("run with a leg of another version of Go: %v", err)
 	}
-	if err := run(&out, "", 15, []string{"newer"}, []string{dir}); err != nil || !strings.Contains(out.String(), "### 1 leg: `newer`") || !strings.Contains(out.String(), "The leg reaches") {
+	if err := run(&out, "", "", 15, []string{"newer"}, []string{dir}); err != nil || !strings.Contains(out.String(), "### 1 leg: `newer`") || !strings.Contains(out.String(), "The leg reaches") {
 		t.Errorf("run with the one leg: %v\n%s", err, out.String())
 	}
 }
@@ -197,7 +197,7 @@ func TestReportListsTheFilesWithTheMost(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "coverage-x.out", text.String())
 	var out bytes.Buffer
-	if err := run(&out, "", 2, nil, []string{dir}); err != nil {
+	if err := run(&out, "", "", 2, nil, []string{dir}); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"Statements that no leg ran: 24 (100.00%).", "| `fa.go` | 9 |", "| `fb.go` | 7 |", "and 8 more in 2 other files."} {

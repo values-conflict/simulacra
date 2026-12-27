@@ -275,7 +275,7 @@ func changeAttributes(creds *vfs.Creds, r *vfs.Resolved, t attributeTarget, own 
 		}
 		return errnoOf(t.Setxattr(op.name, op.value, int(op.flags))), true
 	}
-	return 0, false // coverage exception: every kind that is not for a name is handled above
+	return 0, false // every kind that is not for a name is handled above
 }
 
 // errnoOf is the errno of an error of the tree, or of the virtual filesystem.

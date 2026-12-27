@@ -68,7 +68,7 @@ func (s *supervisor) xattrArguments(ctx *simulation.SyscallCtx, regs *ptraceRegs
 			return c, true, false
 		}
 		value, fits := guestPointer(binary.LittleEndian.Uint64(args))
-		if !fits { // coverage exception: every 64-bit value is an address on a 64-bit build
+		if !fits { // a 64-bit build has no value that is not an address, so only a 32-bit one gets here
 			s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT))
 			return c, true, false
 		}

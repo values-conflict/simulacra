@@ -2,9 +2,11 @@
 //
 // A statement is covered if any leg ran it, which needs the legs to have the same blocks.  Go versions cut a function into blocks differently, so the legs that are put together are the ones that are known to be built by the same version, which the caller names with `-leg`; a profile that is cut differently from the first is an error, and not a leg that is quietly left out.  Only code that some leg builds is in a profile, so code that no leg builds (a file for an architecture that no hosted runner has) is not counted.
 //
-//	covmerge [-o merged.out] [-top N] [-leg GLOB]... DIRECTORY-OR-FILE...
+//	covmerge [-o merged.out] [-src DIR] [-top N] [-leg GLOB]... DIRECTORY-OR-FILE...
 //
 // It reads each file that it is given, and every `*.out` below each directory, of the legs that match a `-leg` (all of them, if there is none), writes a report in Markdown to its output, and fails if it finds no profile or one that it cannot read.
+//
+// Not every statement that no leg runs is a gap that a test is to fill: the branch for a call that has no reason to fail, failing, is one that no test is to arrange, and the code says so with a comment at the end of its line (`if err != nil { // coverage exception: the descriptor was opened a moment ago`).  The report reads those comments from the sources in `-src` (the module's directory, the current one if it is not given) and tells the statements that a comment excuses from the ones that are open, where the figures stay what the legs ran: an excuse does not count as a run, and the profile that `-o` writes has none.  A comment that excuses statements that a leg ran, or that is on no statement that the profiles have, is listed, since it is out of date.
 package main
 
 import (
@@ -26,6 +28,7 @@ import (
 func main() {
 	out := flag.String("o", "", "write the profile of the legs together to `file`")
 	top := flag.Int("top", 15, "list this many of the files with the most statements that no leg ran")
+	src := flag.String("src", ".", "read the `directory` of the module's sources for the comments that excuse a statement (empty: none)")
 	var legs []string
 	flag.Func("leg", "use only the legs whose name matches the `glob` (the NAME of `coverage-NAME.out`); may be given more than once", func(glob string) error {
 		if _, err := path.Match(glob, ""); err != nil {
@@ -35,13 +38,13 @@ func main() {
 		return nil
 	})
 	flag.Parse()
-	if err := run(os.Stdout, *out, *top, legs, flag.Args()); err != nil {
+	if err := run(os.Stdout, *out, *src, *top, legs, flag.Args()); err != nil {
 		fmt.Fprintln(os.Stderr, "covmerge:", err)
 		os.Exit(1)
 	}
 }
 
-func run(w io.Writer, out string, top int, legs, paths []string) error {
+func run(w io.Writer, out, src string, top int, legs, paths []string) error {
 	profiles, err := load(paths, out, legs)
 	if err != nil {
 		return err
@@ -50,8 +53,17 @@ func run(w io.Writer, out string, top int, legs, paths []string) error {
 	if err != nil {
 		return err
 	}
+	module := moduleOf(profiles)
+	if src != "" {
+		if module, err = moduleAt(src); err != nil {
+			return err
+		}
+		if err := s.excuse(src, module); err != nil {
+			return err
+		}
+	}
 	fmt.Fprint(w, "## What the legs cover together\n\n")
-	s.report(w, moduleOf(profiles), top)
+	s.report(w, module, top)
 	if out == "" {
 		return nil
 	}
@@ -219,6 +231,11 @@ func moduleOf(profiles []*profile) string {
 type set struct {
 	legs   []*profile
 	blocks map[block]*reach
+
+	// what the comments in the sources say, if they were read
+	sources bool
+	excuses []excuse
+	excused map[block]bool // the blocks that no leg ran, and a comment excuses
 }
 
 type reach struct {
@@ -311,7 +328,7 @@ func (s *set) report(w io.Writer, module string, top int) {
 		perLeg[i] = map[string]*tally{}
 	}
 	together := map[string]*tally{}
-	missed := map[string]int{}
+	missed, excusedIn := map[string]int{}, map[string]int{} // by file: what no leg ran, and of it what a comment excuses
 	onlyBuilt := make([]int, n)
 	onlyRan := make([]int, n)
 	for b, r := range s.blocks {
@@ -322,6 +339,8 @@ func (s *set) report(w io.Writer, module string, top int) {
 		if len(r.ran) > 0 {
 			all.ran += b.stmts
 			pt.ran += b.stmts
+		} else if s.excused[b] {
+			excusedIn[b.file()] += b.stmts
 		} else {
 			missed[b.file()] += b.stmts
 		}
@@ -378,24 +397,44 @@ func (s *set) report(w io.Writer, module string, top int) {
 	}
 
 	none := all.built - all.ran
-	fmt.Fprintf(w, "\nStatements that no leg ran: %d (%.2f%%).", none, 100*float64(none)/float64(max(all.built, 1)))
-	if none > 0 {
+	share := func(n int) float64 { return 100 * float64(n) / float64(max(all.built, 1)) }
+	fmt.Fprintf(w, "\nStatements that no leg ran: %d (%.2f%%).", none, share(none))
+	excused := 0
+	for _, n := range excusedIn {
+		excused += n
+	}
+	open := none - excused
+	if s.sources && none > 0 {
+		fmt.Fprintf(w, "  Excused by a `coverage exception` comment, which says why no test is to run them: %d.  Open: %d (%.2f%%).", excused, open, share(open))
+	}
+	if open > 0 {
 		files := make([]string, 0, len(missed))
 		for file := range missed {
 			files = append(files, file)
 		}
 		slices.SortFunc(files, func(a, b string) int { return cmp.Or(cmp.Compare(missed[b], missed[a]), cmp.Compare(a, b)) })
-		fmt.Fprint(w, "  The files with the most:\n\n| File | Statements |\n|---|--:|\n")
+		if s.sources {
+			fmt.Fprint(w, "  The files with the most that are open:\n\n| File | Open | Excused |\n|---|--:|--:|\n")
+		} else {
+			fmt.Fprint(w, "  The files with the most:\n\n| File | Statements |\n|---|--:|\n")
+		}
 		listed := 0
 		for _, file := range files[:min(top, len(files))] {
-			fmt.Fprintf(w, "| `%s` | %d |\n", relative(file, module), missed[file])
+			if s.sources {
+				fmt.Fprintf(w, "| `%s` | %d | %d |\n", relative(file, module), missed[file], excusedIn[file])
+			} else {
+				fmt.Fprintf(w, "| `%s` | %d |\n", relative(file, module), missed[file])
+			}
 			listed += missed[file]
 		}
-		if rest := none - listed; rest > 0 {
+		if rest := open - listed; rest > 0 {
 			fmt.Fprintf(w, "\nand %d more in %d other files.", rest, len(files)-min(top, len(files)))
 		}
 	}
 	fmt.Fprint(w, "\n\n")
+	if s.sources {
+		s.reportExcuses(w, module)
+	}
 
 	if n == 1 {
 		return
