@@ -72,8 +72,8 @@ func (s *supervisor) killMany(ctx *simulation.SyscallCtx, pid, sig int) uint64 {
 		}
 		// ISOLATION: native kill from the supervisor.
 		// Checked against: the isolation invariant -- only supervised processes are signalled.
-		// Safe because: targets come from the simulation's own process table, never from a host process group.
-		if err := syscall.Kill(target.HostTGID(), syscall.Signal(sig)); err == nil {
+		// Safe because: targets come from the simulation's own process table, never from a host process group, and each is signalled only if the kernel says that this supervisor traces it.
+		if err := signalTraced(target.HostTGID(), syscall.Signal(sig)); err == nil {
 			delivered = true
 		} else if errno, ok := err.(syscall.Errno); ok {
 			result = negErrno(errno)

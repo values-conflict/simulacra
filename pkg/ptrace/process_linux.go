@@ -54,6 +54,11 @@ func tracedByUs(hostTID int) bool {
 	return true
 }
 
+// isForkEvent reports whether event (the ptrace event of a stop, which is the high bits of its siginfo's code) is one that makes a task, whose message is that task's ID.
+func isForkEvent(event int) bool {
+	return event == unix.PTRACE_EVENT_FORK || event == unix.PTRACE_EVENT_VFORK || event == unix.PTRACE_EVENT_CLONE
+}
+
 func tidBytes(tid simulation.VirtualPID) []byte {
 	return binary.LittleEndian.AppendUint32(nil, uint32(tid))
 }
@@ -64,6 +69,13 @@ func (s *supervisor) handleForkClone(ctx context.Context, parentHostPID int, pro
 	if err != nil {
 		slog.Error("PTRACE_GETEVENTMSG", "pid", parentHostPID, "err", err)
 		s.adoptOrphans(parentHostPID)     // the thread was woken by a kill of its group, and the new thread is the group's too
+		s.ptraceSyscall(parentHostPID, 0) //nolint:errcheck
+		return
+	}
+	// the message is a child's only if the task is still at the event that made it, which is asked after the message was read, since a task does not go back to an event: one that is woken by a kill goes on to its exit event, whose message is its exit status (9, for a kill), and that is an ID that may be any task's, or none at all
+	if info, err := s.ptraceGetSiginfo(parentHostPID); err != nil || !isForkEvent(int(info.Code)>>8) {
+		slog.Debug("the stop of a fork event is no longer the task's", "pid", parentHostPID, "err", err)
+		s.adoptOrphans(parentHostPID)
 		s.ptraceSyscall(parentHostPID, 0) //nolint:errcheck
 		return
 	}
@@ -197,10 +209,22 @@ func (s *supervisor) handleExit(hostPID int, proc *simulation.Process, thread *s
 func (s *supervisor) killGuest(hostPID int) {
 	// ISOLATION: native SIGKILL from the supervisor.
 	// Checked against: the isolation invariant -- only supervised processes are signalled.
-	// Safe because: hostPID comes from the simulation's own process table.
-	if err := syscall.Kill(hostPID, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+	// Safe because: hostPID comes from the simulation's own process table, and is signalled only if the kernel says that this supervisor traces it.
+	if err := signalTraced(hostPID, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
 		slog.Error("kill guest process", "pid", hostPID, "err", err)
 	}
+}
+
+// signalTraced sends sig to the task hostPID if the kernel says that this supervisor traces it, and is ESRCH for one that it does not.  The IDs that it is given are those of the simulation's own tables, which is what makes a signal safe to send, and a table that holds a wrong one (an ID that the message of an event was once taken for) would otherwise signal a process of the host that is no guest's.
+func signalTraced(hostPID int, sig syscall.Signal) error {
+	if !tracedByUs(hostPID) {
+		slog.Error("a task that this supervisor does not trace is not signalled", "pid", hostPID, "signal", sig)
+		return syscall.ESRCH
+	}
+	// ISOLATION: native signal from the supervisor.
+	// Checked against: the isolation invariant -- only supervised processes are signalled.
+	// Safe because: the kernel has just said that this supervisor traces the task.
+	return syscall.Kill(hostPID, sig)
 }
 
 // umaskMu serializes the changes startWithUmask makes to the process's umask, which other simulations in the same process may be making too.

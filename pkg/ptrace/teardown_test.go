@@ -16,7 +16,11 @@ import (
 
 // What the tracer leaves alive when it stops is killed explicitly, because PTRACE_O_EXITKILL only fires when the tracer's OS thread exits, and Go does not let a locked goroutine take the main thread with it.
 func TestKillRemainingGuestsKillsWhatTheTracerLeaves(t *testing.T) {
+	// a guest is traced from the moment it is made, by the thread that started it, which stays this one
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	cmd := exec.Command("/bin/sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
 	if err := cmd.Start(); err != nil {
 		t.Skip("no /bin/sleep:", err)
 	}

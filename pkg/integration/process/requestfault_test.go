@@ -231,6 +231,21 @@ func dies(pid int) {
 	}
 }
 
+// reachesExit waits for the task that has been sent SIGKILL to be stopped at its exit event, which it goes on from only when it is resumed.  A task that is killed while the supervisor deals with the stop that it is in goes on to this one at once, and a request made of it there is answered, with what the exit event has: the message of an event is the exit status then, and not what the stop that was taken for was to say.
+func reachesExit(pid int) {
+	for range 20000 {
+		stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+		if err != nil {
+			return
+		}
+		switch stat[bytes.LastIndexByte(stat, ')')+2] {
+		case 'Z', 'X', 't': // the stop that it was in when it was killed is gone by the time that kill returns
+			return
+		}
+		time.Sleep(50 * time.Microsecond)
+	}
+}
+
 // A breakage is a way for a request to go wrong, which a sweep makes at each request in turn: counts says which of the requests are numbered, and at is what is done at the one that a run is for, whose answer is the request's.  exits, if there is one, says which statuses a run may end with.
 type breakage struct {
 	name   string
@@ -246,6 +261,12 @@ var breakages = []breakage{
 		if p == fault.Ptrace {
 			dies(pid)
 		}
+		return nil
+	}, func(code int) bool { return code == 0 || code == 128+int(syscall.SIGKILL) }},
+	// the task is killed while it is in the stop that the request is about, and goes on to its exit event, where it waits: every request is answered, but not as the stop that it was made for would have it
+	{"killed and held at its exit", func(fault.Point) bool { return true }, func(p fault.Point, pid int, op uintptr) error {
+		syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck // a task that is gone is what is wanted
+		reachesExit(pid)
 		return nil
 	}, func(code int) bool { return code == 0 || code == 128+int(syscall.SIGKILL) }},
 	// the address is one that the guest has no memory at, as when it unmaps what the supervisor is about to read or put back: what the guest then sees is its own, and the supervisor is to go on

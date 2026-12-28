@@ -2,7 +2,7 @@
 
 Every place where the supervisor uses a resource of the host that guests share, or that a guest's choice could reach, carries an `// ISOLATION:` comment next to it, which says what it uses, which invariant of [DESIGN.md](DESIGN.md)'s "The Isolation Invariant" it was checked against, and why it is safe.  This file is generated from those comments by `go generate` (`gen_isolation.go`): do not edit it, change the comment.  A comment that is missing a part, or cites an invariant that DESIGN.md does not have, makes the generation fail.
 
-63 places.
+64 places.
 
 ## the isolation invariant
 
@@ -58,13 +58,17 @@ Every place where the supervisor uses a resource of the host that guests share, 
   - Checked: only tasks of the simulation are touched.
   - Safe because: the IDs come from the simulation's own tables, the task has been sent SIGKILL, and the call fails for a task this thread does not trace.
 
+- `pkg/ptrace/process_linux.go`, `signalTraced`: native signal from the supervisor.
+  - Checked: only supervised processes are signalled.
+  - Safe because: the kernel has just said that this supervisor traces the task.
+
 - `pkg/ptrace/process_linux.go`, `startWithUmask`: native umask of the supervisor process.
   - Checked: a umask is per-process and reaches nothing outside the process.
   - Safe because: it is put back to 0 before the lock is released, and the value set is the one simulacra itself was started with.
 
 - `pkg/ptrace/process_linux.go`, `supervisor.killGuest`: native SIGKILL from the supervisor.
   - Checked: only supervised processes are signalled.
-  - Safe because: hostPID comes from the simulation's own process table.
+  - Safe because: hostPID comes from the simulation's own process table, and is signalled only if the kernel says that this supervisor traces it.
 
 - `pkg/ptrace/proxy_linux.go`, `supervisor.proxySignal`: native kill from the supervisor.
   - Checked: only supervised processes are signalled.
@@ -84,7 +88,7 @@ Every place where the supervisor uses a resource of the host that guests share, 
 
 - `pkg/ptrace/signals_linux.go`, `supervisor.killMany`: native kill from the supervisor.
   - Checked: only supervised processes are signalled.
-  - Safe because: targets come from the simulation's own process table, never from a host process group.
+  - Safe because: targets come from the simulation's own process table, never from a host process group, and each is signalled only if the kernel says that this supervisor traces it.
 
 - `pkg/ptrace/wait_linux.go`, `forgetIfReaped`: native kill(pid, 0) existence probe.
   - Checked: signal 0 delivers nothing and modifies nothing.
