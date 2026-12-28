@@ -27,7 +27,7 @@ func robustHeadSize(w uintptr) uintptr { return 3 * w }
 // ownedRobustLocks returns the addresses of the lock words on hostTID's robust lists that name owner: the native one the kernel reports, and the one a 32-bit task registered (compatHead, which the supervisor recorded, since the kernel reports it to nobody).
 func (s *supervisor) ownedRobustLocks(hostTID int, owner simulation.VirtualPID, compatHead uintptr) []uintptr {
 	read := func(addr uintptr, buf []byte) error { return s.readMem(hostTID, addr, buf) }
-	locks := robustLocks(read, nativeHead(hostTID), 8, owner)
+	locks := robustLocks(read, nativeHead(hostTID), unsafe.Sizeof(uintptr(0)), owner) // the list of the build's own word, which a 32-bit build's tasks register natively
 	if compatHead != 0 {
 		locks = append(locks, robustLocks(read, compatHead, 4, owner)...)
 	}

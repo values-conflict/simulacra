@@ -107,7 +107,8 @@ int main(int argc, char **argv) {
 	RUNS("/bin/loop", "errno ELOOP", "x");
 	RUNS("/bin/orphan", "errno ENOENT", "x");      /* its interpreter is only on the host */
 	RUNS("/bin/hostloader", "errno ENOENT", "x");  /* and so is this program's loader */
-	RUNS("/bin/scriptloader", "errno ELIBBAD", "x");
+	RUNS("/bin/scriptloader", "errno EIO", "x");   /* a loader shorter than an ELF header is a read that comes up short */
+	RUNS("/bin/longscriptloader", "errno ELIBBAD", "x"); /* and one that is longer and is no ELF file is a bad library */
 	RUNS("/bin/notexec", "errno EACCES", "x");
 	RUNS("/bin/i386", "errno ENOEXEC", "x");
 
@@ -173,6 +174,10 @@ func TestInterpretersInPrivateRoot(t *testing.T) {
 	}
 	compileC(t, build, filepath.Join(root, "bin/hostloader"), execGuest, "-Wl,--dynamic-linker="+native) // exists on the host only
 	compileC(t, build, filepath.Join(root, "bin/scriptloader"), execGuest, "-Wl,--dynamic-linker=/bin/script")
+	if err := os.WriteFile(filepath.Join(root, "bin/longscript"), []byte("#!/bin/prog\n"+strings.Repeat("#", 200)+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	compileC(t, build, filepath.Join(root, "bin/longscriptloader"), execGuest, "-Wl,--dynamic-linker=/bin/longscript")
 
 	// the header of a 32-bit program
 	i386 := make([]byte, 128)

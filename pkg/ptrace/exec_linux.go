@@ -8,9 +8,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"io/fs"
 	"os"
 	"path"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
@@ -70,8 +71,8 @@ func (s *supervisor) materialize(r *vfs.Resolved, plan *execPlan, disk bool) err
 	return nil
 }
 
-// planExec decides how to run target, which the guest named as named.  cwd anchors relative interpreter names.  held is a descriptor of the guest's own with no virtual path, whose permissions are the kernel's business.
-func (s *supervisor) planExec(target *vfs.Resolved, named, cwd string, argv0 execArg, opts vfs.ResolveOpts, held bool) (execPlan, error) {
+// planExec decides how to run target, which the guest named as named.  cwd anchors relative interpreter names.  held is a descriptor of the guest's own with no virtual path, whose permissions are the kernel's business.  gone is that the guest ran target by a name that closes on exec (a descriptor, or a directory that a relative name is of), which a script's interpreter could not open it by, so that the kernel refuses to run a script that way.
+func (s *supervisor) planExec(target *vfs.Resolved, named, cwd string, argv0 execArg, opts vfs.ResolveOpts, held, gone bool) (execPlan, error) {
 	var plan execPlan
 	cur, name := target, named
 	opts.Follow = true
@@ -99,7 +100,7 @@ func (s *supervisor) planExec(target *vfs.Resolved, named, cwd string, argv0 exe
 			}
 		}
 		var err error
-		if img, err = readImage(cur.HostPath); err != nil {
+		if img, err = readImage(cur.HostPath, 0); err != nil {
 			return plan, err
 		}
 		if f := plan.memory[cur.HostPath]; f != nil && img.emu != nil && !img.native {
@@ -113,6 +114,9 @@ func (s *supervisor) planExec(target *vfs.Resolved, named, cwd string, argv0 exe
 		}
 		if !img.script {
 			break
+		}
+		if depth == 0 && gone {
+			return plan, syscall.ENOENT // before the interpreter is looked for, as the kernel does
 		}
 		// the interpreter, its argument, and the script's name take the place of argv[0]
 		head := []execArg{{text: img.interp}}
@@ -199,29 +203,33 @@ func (s *supervisor) handleMmap(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	}
 }
 
-// openProgram opens the host file of a program the guest is about to run.
-func openProgram(host string) (*os.File, error) {
+// openProgram opens the host file of a program the guest is about to run, and says how long it is.
+func openProgram(host string) (*os.File, int64, error) {
 	// ISOLATION: open of a program file.
 	// Checked against: the supervisor file access rule -- host is what the VFS resolved, or one of the calling task's own descriptors.
 	// Safe because: opened read-only, without blocking, and only a regular file is read.
 	f, err := os.OpenFile(host, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
 	if err != nil {
-		return nil, vfs.ErrnoOf(err) // a program the supervisor cannot read cannot be supervised either
+		return nil, 0, vfs.ErrnoOf(err) // a program the supervisor cannot read cannot be supervised either
 	}
-	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
 		f.Close() //nolint:errcheck // read only
-		return nil, syscall.EACCES
+		return nil, 0, syscall.EACCES
 	}
-	return f, nil
+	return f, info.Size(), nil
 }
 
-// readImage reads what the program file at host says about how to run it.
-func readImage(host string) (image, error) {
-	f, err := openProgram(host)
+// readImage reads what the program file at host says about how to run it.  A file shorter than least bytes is an I/O error, as it is to the kernel where it reads a header of that size whole.
+func readImage(host string, least int64) (image, error) {
+	f, size, err := openProgram(host)
 	if err != nil {
 		return image{}, err
 	}
 	defer f.Close() //nolint:errcheck // read only
+	if size < least {
+		return image{}, syscall.EIO
+	}
 	img, errno := parseImage(f)
 	if errno != 0 {
 		return image{}, errno
@@ -234,7 +242,7 @@ func checkLoader(r *vfs.Resolved, creds *vfs.Creds) error {
 	if errno := executeErrno(r, creds); errno != 0 {
 		return errno
 	}
-	img, err := readImage(r.HostPath)
+	img, err := readImage(r.HostPath, elfHeaderLeast)
 	if err != nil {
 		return err
 	}
@@ -246,13 +254,13 @@ func checkLoader(r *vfs.Resolved, creds *vfs.Creds) error {
 
 // takesArgv0 reports whether the loader at host can be told the program's argv[0] (glibc since 2.33, and musl).  Both spell the option's name out in their binaries.
 func takesArgv0(host string) bool {
-	f, err := openProgram(host)
+	f, _, err := openProgram(host)
 	if err != nil {
 		return false
 	}
 	defer f.Close() //nolint:errcheck // read only
 	var content bytes.Buffer
-	if _, err := content.ReadFrom(f); err != nil {
+	if _, err := content.ReadFrom(f); err != nil { // coverage exception: checkLoader has read the same file a moment ago, and a regular file that was opened is read to its end
 		return false
 	}
 	return bytes.Contains(content.Bytes(), []byte("argv0"))
@@ -285,6 +293,10 @@ func (s *supervisor) handleExecve(ctx *simulation.SyscallCtx, regs *ptraceRegs) 
 	dirfd, pathArg, flags := atFDCWD, 0, uintptr(0)
 	if ctx.Nr == unix.SYS_EXECVEAT {
 		dirfd, pathArg, flags = ctx.Args[0], 1, ctx.Args[4]
+		if uint32(flags)&^(unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW) != 0 { // before the kernel looks at the name
+			s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
+			return
+		}
 	}
 	vpath, byFD, ok := s.virtualPath(ctx, regs, dirfd, ctx.Args[pathArg], flags&unix.AT_EMPTY_PATH != 0)
 	if !ok {
@@ -292,12 +304,23 @@ func (s *supervisor) handleExecve(ctx *simulation.SyscallCtx, regs *ptraceRegs) 
 	}
 
 	var target *vfs.Resolved
-	named, held := vpath, false
+	named, held, pathOnly := vpath, false, false
+	// viaFD is that the name is relative to a descriptor, which a script's interpreter would have to find it by
+	viaFD := byFD
 	if byFD { // runs the descriptor the guest already holds
 		fd := int32(dirfd)
 		named = fmt.Sprintf("/dev/fd/%d", fd)
-		if e, found := ctx.Process.GetFD(simulation.VirtualFD(fd)); found && e.VFSPath != "" {
-			if target, ok = s.resolve(ctx, regs, e.VFSPath, false); !ok {
+		e, found := ctx.Process.GetFD(simulation.VirtualFD(fd))
+		byName, name := found && e.VFSPath != "", e.VFSPath
+		if byName && e.Hold == nil { // a file of a tree is held by itself, and the rest are found by the name that they have now
+			var state heldName
+			if name, state = s.heldNameOf(ctx, dirfd, e); state == heldNone {
+				byName = false // it has none (it was removed, or replaced): the kernel runs the file the descriptor holds
+			}
+		}
+		if byName {
+			pathOnly = e.PathOnly
+			if target, ok = s.resolve(ctx, regs, name, false); !ok {
 				return
 			}
 		} else if target, ok = heldProgram(ctx.HostPID, fd, named); ok {
@@ -314,9 +337,11 @@ func (s *supervisor) handleExecve(ctx *simulation.SyscallCtx, regs *ptraceRegs) 
 			return
 		}
 		// a script's interpreter is given the name as the guest wrote it, where that means the same to it
-		if raw, errno := readPath(ctx.ReadMem, ctx.Args[pathArg]); errno == 0 && raw != "" && (atCWD(dirfd) || raw[0] == '/') {
+		raw, errno := readPath(ctx.ReadMem, ctx.Args[pathArg])
+		if errno == 0 && raw != "" && (atCWD(dirfd) || raw[0] == '/') {
 			named = raw
 		}
+		viaFD = errno == 0 && raw != "" && !atCWD(dirfd) && raw[0] != '/'
 	}
 
 	w := ptrSize(abi(ctx.Thread.ABI))
@@ -325,13 +350,14 @@ func (s *supervisor) handleExecve(ctx *simulation.SyscallCtx, regs *ptraceRegs) 
 		s.intercept(ctx.Thread, regs, negErrno(errno))
 		return
 	}
-	plan, err := s.planExec(target, named, ctx.Process.CWD(), argv0, resolveOpts(ctx.Process, true), held)
+	gone := viaFD && closesOnExec(ctx.HostPID, int32(dirfd))
+	plan, err := s.planExec(target, named, ctx.Process.CWD(), argv0, resolveOpts(ctx.Process, true), held, gone)
 	defer plan.release() // what the guest was not given
 	if err != nil {
 		s.intercept(ctx.Thread, regs, negErrno(vfs.ErrnoOf(err)))
 		return
 	}
-	if byFD && plan.argv == nil {
+	if byFD && plan.argv == nil && !(pathOnly && plan.run != nil) { // an O_PATH descriptor of a file of memory is a name that the kernel has no file for
 		plan.exec.Comm = "" // the kernel names it from the descriptor
 		ctx.Thread.Exec = plan.exec
 		return
@@ -352,6 +378,21 @@ func (s *supervisor) handleExecve(ctx *simulation.SyscallCtx, regs *ptraceRegs) 
 	}
 }
 
+// closesOnExec reports whether the descriptor fd of the task hostPID closes when the task runs another program.
+func closesOnExec(hostPID int, fd int32) bool {
+	// ISOLATION: read of the host's /proc for one descriptor of one supervised task.
+	// Checked against: the supervisor file access rule -- the path is built from the ID of a supervised task and one of its descriptors.
+	// Safe because: nothing is modified, and what is read, the open flags, decides only whether a script that is run by that descriptor is refused, as the kernel refuses it.
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/fdinfo/%d", hostPID, fd))
+	if err != nil {
+		return false
+	}
+	_, rest, found := strings.Cut(string(data), "flags:")
+	flags, _, _ := strings.Cut(rest, "\n")
+	n, err := strconv.ParseUint(strings.TrimSpace(flags), 8, 32)
+	return found && err == nil && n&unix.O_CLOEXEC != 0
+}
+
 // heldProgram describes the file open as fd in the task hostPID, which the VFS did not open.
 func heldProgram(hostPID int, fd int32, vpath string) (*vfs.Resolved, bool) {
 	host := fmt.Sprintf("/proc/%d/fd/%d", hostPID, fd)
@@ -363,8 +404,8 @@ func heldProgram(hostPID int, fd int32, vpath string) (*vfs.Resolved, bool) {
 		return nil, false
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || info.Mode()&fs.ModeDir != 0 {
-		return nil, false
+	if !ok || !info.Mode().IsRegular() {
+		return nil, false // what is no regular file (a directory, a pipe, a socket, a device) is the kernel's to refuse, with EACCES
 	}
 	return &vfs.Resolved{VPath: vpath, HostPath: host, Magic: true, Info: info, Mode: st.Mode, UID: st.Uid, GID: st.Gid}, true
 }

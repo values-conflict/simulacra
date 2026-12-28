@@ -117,12 +117,12 @@ func (s *supervisor) restoreRestartArg(hostPID int, thread *simulation.TracedThr
 	saved := thread.RestartArg
 	thread.HasRestartArg = false
 	regs, err := s.ptraceGetRegs(hostPID)
-	if err != nil {
+	if err != nil { // coverage exception: a task that is stopped gives its registers, and one that is gone is the other case
 		return // gone
 	}
 	regs.abi = abi(thread.ABI)
 	*argReg(regs, saved.Index) = saved.Value
-	if err := s.ptraceSetRegs(hostPID, regs); err != nil && !errors.Is(err, syscall.ESRCH) {
+	if err := s.ptraceSetRegs(hostPID, regs); err != nil && !errors.Is(err, syscall.ESRCH) { // coverage exception: a task that is stopped takes its registers back, and one that is gone is the other case
 		slog.Error("PTRACE_SETREGS restoring an argument for a restarted call", "pid", hostPID, "err", err)
 	}
 }

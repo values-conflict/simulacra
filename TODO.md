@@ -67,6 +67,12 @@
 - (Phase 6) a stopped guest child is reported once, and `WSTOPPED` and `WCONTINUED` waits answer as the kernel's do (needs `PTRACE_SEIZE`); `F_SETOWN` and `F_SETOWN_EX` to a process group are `EPERM`
   - see PHASES.md, Phase 6
 
+- (Phase 4) fexecve of an unlinked or renamed file of an in-memory tree is `ENOENT` (the fix needs `backingStore.program` from a handle); exec while a descriptor is open for writing in an in-memory tree is not `ETXTBSY`; a relative name under a working directory of nearly `PATH_MAX` is `ENAMETOOLONG` in every layer (`virtualPath` makes names absolute: resolve from the cwd); a host path over `PATH_MAX` in a directory layer is `ENAMETOOLONG` in `redirectPath`
+  - see PHASES.md, Phase 4
+
+- (Phase 4) with no descriptor or no address space left for the supervisor's scratch memory, every call that needs a substituted path is `ENOMEM` and is never passed through: raise the limit for the injected calls; a task started by fexecve is named from the file by kernel 6.12 and the supervisor assumes the older rule (the descriptor's number)
+  - see PHASES.md, Phase 4
+
 - (Phase 5) `SECCOMP_IOCTL_NOTIF_ADDFD` cannot substitute the path of an `open` under `FLAG_CONTINUE` -- keep a `ptrace` stop on syscalls whose paths are substituted?  (The Phase 3 half of this, how a guest gets a descriptor the supervisor holds, is settled: see PHASES.md, Phase 3.)
   - injection could not serve `chdir`, `statfs`, or the extended attribute calls, whose paths are substituted too
   - see PHASES.md, Phase 5 → "Blocking decisions"

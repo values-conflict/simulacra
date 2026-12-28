@@ -167,7 +167,7 @@ func (s *supervisor) retryExec(hostPID int, thread *simulation.TracedThread, reg
 	regs.rearm()
 	regs.setPC(regs.pc() - regs.syscallLen())
 	s.blockSignals(hostPID, thread)
-	if err := s.ptraceSetRegs(hostPID, regs); err != nil {
+	if err := s.ptraceSetRegs(hostPID, regs); err != nil { // coverage exception: the task was killed while stopped
 		slog.Error("PTRACE_SETREGS to run an emulator", "pid", hostPID, "err", err)
 		s.unblockSignals(hostPID, thread)
 		return false

@@ -2,7 +2,7 @@
 
 Every place where the supervisor uses a resource of the host that guests share, or that a guest's choice could reach, carries an `// ISOLATION:` comment next to it, which says what it uses, which invariant of [DESIGN.md](DESIGN.md)'s "The Isolation Invariant" it was checked against, and why it is safe.  This file is generated from those comments by `go generate` (`gen_isolation.go`): do not edit it, change the comment.  A comment that is missing a part, or cites an invariant that DESIGN.md does not have, makes the generation fail.
 
-65 places.
+66 places.
 
 ## the isolation invariant
 
@@ -159,6 +159,10 @@ Every place where the supervisor uses a resource of the host that guests share, 
 - `pkg/ptrace/changes_linux.go`, `supervisor.recordHandedFiles`: listing of the initial guest process's descriptors through the host's /proc.
   - Checked: the path is built from the PID of the process just started.
   - Safe because: only the descriptors' modes and metadata are read.
+
+- `pkg/ptrace/exec_linux.go`, `closesOnExec`: read of the host's /proc for one descriptor of one supervised task.
+  - Checked: the path is built from the ID of a supervised task and one of its descriptors.
+  - Safe because: nothing is modified, and what is read, the open flags, decides only whether a script that is run by that descriptor is refused, as the kernel refuses it.
 
 - `pkg/ptrace/exec_linux.go`, `heldProgram`: stat of a guest descriptor through the host's /proc.
   - Checked: the path is built from a supervised task ID and a number.

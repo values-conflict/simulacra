@@ -148,7 +148,7 @@ func (s *supervisor) scratchCalls(hostPID int, proc *simulation.Process) []injec
 			}
 			fd = int(result)
 			a, err := newScratchArena(proc.HostTGID(), fd)
-			if err != nil {
+			if err != nil { // coverage exception: the memory file was made a moment ago by a task that is stopped, so that only one that is gone since, or one that is not dumpable (which a program that the supervisor has read to run is not), fails it; every other way that the arena fails is its own function's
 				failed("map", err)
 				return
 			}

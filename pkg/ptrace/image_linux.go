@@ -16,6 +16,7 @@ import (
 
 const (
 	imageHeaderSize = 256     // BINPRM_BUF_SIZE: all the kernel reads to choose a handler
+	elfHeaderLeast  = 52      // the header of a 32-bit ELF file, the least that the kernel reads whole of a program's loader
 	maxPhdrBytes    = 1 << 16 // the kernel's cap on a program header table
 	phdr64Size      = 56
 	phdr32Size      = 32
@@ -155,7 +156,10 @@ func parseNativeELF(r io.ReaderAt, head []byte) (image, syscall.Errno) {
 			return image{}, syscall.ENOEXEC
 		}
 		name := make([]byte, size)
-		if _, err := r.ReadAt(name, int64(offset)); err != nil || name[size-1] != 0 {
+		if _, err := r.ReadAt(name, int64(offset)); err != nil {
+			return image{}, syscall.EIO // a name that the file does not hold is a read that fails
+		}
+		if name[size-1] != 0 {
 			return image{}, syscall.ENOEXEC
 		}
 		name, _, _ = bytes.Cut(name, []byte{0})

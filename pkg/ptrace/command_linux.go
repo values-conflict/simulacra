@@ -21,7 +21,7 @@ func (s *supervisor) planCommand(name, cwd string) (execPlan, error) {
 	if err != nil {
 		return execPlan{}, err
 	}
-	plan, err := s.planExec(found, vpath, cwd, execArg{text: name}, opts, false)
+	plan, err := s.planExec(found, vpath, cwd, execArg{text: name}, opts, false, false)
 	if err != nil {
 		return execPlan{}, fmt.Errorf("%s: %w", name, err)
 	}
