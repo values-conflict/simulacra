@@ -2,7 +2,7 @@
 
 Every place where the supervisor uses a resource of the host that guests share, or that a guest's choice could reach, carries an `// ISOLATION:` comment next to it, which says what it uses, which invariant of [DESIGN.md](DESIGN.md)'s "The Isolation Invariant" it was checked against, and why it is safe.  This file is generated from those comments by `go generate` (`gen_isolation.go`): do not edit it, change the comment.  A comment that is missing a part, or cites an invariant that DESIGN.md does not have, makes the generation fail.
 
-64 places.
+65 places.
 
 ## the isolation invariant
 
@@ -37,6 +37,10 @@ Every place where the supervisor uses a resource of the host that guests share, 
 - `pkg/ptrace/memopen_linux.go`, `supervisor.handOverCalls`: native recvmsg in the guest process.
   - Checked: it receives, on the guest's own socket, the one description the supervisor sent.
   - Safe because: the data is waiting already, so it cannot block, and what arrives is a description of the file the guest asked to open.
+
+- `pkg/ptrace/memopen_linux.go`, `supervisor.handOverCalls`: native dup3 in the guest process.
+  - Checked: it copies one descriptor of the guest's own over another of its own, both made by this hand-over, and the one that it closes is the supervisor's socket.
+  - Safe because: nothing of the host is named, and the descriptor that is closed by it is still the socket that was made for this hand-over, which nothing else of the guest has been given.
 
 - `pkg/ptrace/orphans_linux.go`, `supervisor.adoptStrays`: native SIGKILL from the supervisor.
   - Checked: only supervised processes are signalled.

@@ -115,8 +115,8 @@ func (s *supervisor) blockSignals(hostPID int, thread *simulation.TracedThread) 
 	if err := s.sigmask(unix.PTRACE_GETSIGMASK, hostPID, &own); err != nil {
 		return // gone, or a kernel without the request (3.11): the window is open, as it was
 	}
-	if err := s.sigmask(unix.PTRACE_SETSIGMASK, hostPID, &all); err != nil { // coverage exception: the task was killed while stopped
-		return
+	if err := s.sigmask(unix.PTRACE_SETSIGMASK, hostPID, &all); err != nil {
+		return // gone between the two requests
 	}
 	thread.SavedSigmask, thread.SigmaskSaved = own, true
 }

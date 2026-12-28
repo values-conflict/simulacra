@@ -255,6 +255,114 @@ func TestMemTreePermissions(t *testing.T) {
 	runCGuestIn(t, cfg, memTreePermissionsGuest)
 }
 
+// A directory of a tree that is setgid gives its group to what is made in it, a file, a file with no name, and a directory, which has the bit as well; one that is not gives the group of the user who makes it; and a directory that the user may not write is refused for both kinds of file.
+const memSetgidGuest = `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+#define FAILS(n, call, want) CHECK(n, (call) < 0 && errno == (want))
+
+static int owned(const char *path, unsigned uid, unsigned gid, unsigned mode) {
+	struct stat st;
+	return stat(path, &st) == 0 && st.st_uid == uid && st.st_gid == gid && (st.st_mode & 07777) == mode;
+}
+
+int main(void) {
+	struct stat st;
+	umask(022);
+
+	CHECK(10, mkdir("/mnt/g", 0775) == 0 && chown("/mnt/g", -1, 3000) == 0 && chmod("/mnt/g", 02775) == 0);
+	int fd = open("/mnt/g/f", O_CREAT | O_WRONLY, 0644);
+	CHECK(11, fd >= 0 && close(fd) == 0 && owned("/mnt/g/f", 1000, 3000, 0644));
+	CHECK(12, mkdir("/mnt/g/d", 0755) == 0 && owned("/mnt/g/d", 1000, 3000, 02755));
+	fd = open("/mnt/g", O_TMPFILE | O_RDWR, 0600);
+	CHECK(13, fd >= 0 && fstat(fd, &st) == 0 && st.st_uid == 1000 && st.st_gid == 3000 && close(fd) == 0);
+
+	CHECK(20, mkdir("/mnt/p", 0775) == 0);
+	fd = open("/mnt/p/f", O_CREAT | O_WRONLY, 0644);
+	CHECK(21, fd >= 0 && close(fd) == 0 && owned("/mnt/p/f", 1000, 2000, 0644));
+	fd = open("/mnt/p", O_TMPFILE | O_RDWR, 0600);
+	CHECK(22, fd >= 0 && fstat(fd, &st) == 0 && st.st_gid == 2000 && close(fd) == 0);
+
+	CHECK(30, mkdir("/mnt/ro", 0555) == 0);
+	FAILS(31, open("/mnt/ro", O_TMPFILE | O_RDWR, 0600), EACCES);
+	FAILS(32, open("/mnt/ro/f", O_CREAT | O_WRONLY, 0644), EACCES);
+	return 0;
+}
+`
+
+func TestMemSetgidDirectory(t *testing.T) {
+	requireTree(t)
+	cfg := simulation.Config{
+		VirtualUID: 1000, VirtualGID: 2000, SupplementaryGroups: []uint32{3000},
+		Mounts: []simulation.MountSpec{simulation.TmpfsMount("/mnt").WithMode(0o777)},
+	}
+	runCGuestIn(t, cfg, memSetgidGuest)
+}
+
+// A file of a tree is handed to a guest over a socket that the guest holds a descriptor of for as long as the description takes to arrive, so that a guest with one descriptor left is told that it has none (EMFILE), where the kernel opens the file; with none left it is told so as the kernel does, and with two it is given the file.
+const memOneDescriptorGuest = `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d failed: %s (errno %d: %s)\n", n, #cond, errno, strerror(errno)); return n; } } while (0)
+
+// with that many descriptors free, and the standard three held, what open gives for the file: the number, or the error as a negative one
+static int openWith(int free, const char *path, int flags) {
+	fflush(stdout);
+	int fds[2];
+	if (pipe(fds) < 0) return -1000;
+	pid_t child = fork();
+	if (child == 0) {
+		int result;
+		close(fds[0]);
+		if (fds[1] != 3 && dup2(fds[1], 3) != 3) _exit(4); // the result is written to 3, which is held with the standard three, and nothing else is
+		for (int fd = 4; fd < 64; fd++) close(fd);
+		struct rlimit limit = {4 + free, 4 + free};
+		if (setrlimit(RLIMIT_NOFILE, &limit) < 0) _exit(2);
+		int fd = open(path, flags, 0644);
+		result = fd < 0 ? -errno : fd;
+		if (write(3, &result, sizeof result) != sizeof result) _exit(3);
+		_exit(0);
+	}
+	close(fds[1]);
+	int result = -1000, status = 0;
+	if (read(fds[0], &result, sizeof result) != sizeof result) result = -1001;
+	close(fds[0]);
+	waitpid(child, &status, 0);
+	return result;
+}
+
+int main(void) {
+	CHECK(10, close(open("/mnt/a", O_CREAT | O_WRONLY, 0644)) == 0);
+	CHECK(11, openWith(0, "/mnt/a", O_RDONLY) == -EMFILE);
+	CHECK(12, openWith(1, "/mnt/a", O_RDONLY) == -EMFILE); // the kernel gives the descriptor that is left
+	CHECK(13, openWith(2, "/mnt/a", O_RDONLY) >= 0);
+	CHECK(14, openWith(0, "/mnt/b", O_CREAT | O_WRONLY) == -EMFILE);
+	CHECK(15, openWith(1, "/mnt/b", O_CREAT | O_WRONLY) == -EMFILE);
+	CHECK(16, openWith(2, "/mnt/b", O_CREAT | O_WRONLY) >= 0);
+	return 0;
+}
+`
+
+func TestMemFileWithOneDescriptorLeft(t *testing.T) {
+	requireTree(t)
+	runCGuestIn(t, simulation.Config{Mounts: []simulation.MountSpec{simulation.TmpfsMount("/mnt")}}, memOneDescriptorGuest)
+}
+
 // memGuest32 is a Go program of a 32-bit architecture that makes, reads, renames, links and changes files of a tmpfs, so that the 32-bit forms of every one of those syscalls, with their own layouts of times and lengths, and the descriptor the guest is given, are run: a 64-bit supervisor reading a 32-bit task, or a 32-bit one supervising its own kind.
 const memGuest32 = `package main
 

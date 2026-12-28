@@ -31,6 +31,9 @@ var filesSource string
 //go:embed testdata/fds.c
 var fdsSource string
 
+//go:embed testdata/opens.c
+var opensSource string
+
 //go:embed testdata/layers.c
 var layersSource string
 
@@ -340,6 +343,13 @@ func TestDescriptors(t *testing.T) {
 	dir := t.TempDir()
 	program := build(t, dir, "fds", commonSource+fdsSource)
 	compare(t, "fds", program, simulacraCommand(t, dir), "")
+}
+
+// The opens program says which descriptor a file is given, and what it is told when there is none to give, and what is refused of a file with no name.
+func TestOpens(t *testing.T) {
+	dir := t.TempDir()
+	program := build(t, dir, "opens", commonSource+opensSource)
+	compare(t, "opens", program, simulacraCommand(t, dir), "")
 }
 
 // buildStatic compiles the C program source into dir as a program that has no libraries to find, so that a tree of its own can be its root, and returns its path.

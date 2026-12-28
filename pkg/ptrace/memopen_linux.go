@@ -141,9 +141,6 @@ func (s *supervisor) openMemFile(ctx *simulation.SyscallCtx, regs *ptraceRegs, r
 	case exclusive:
 		fail(syscall.EEXIST)
 		return
-	case flags&unix.O_DIRECTORY != 0:
-		fail(syscall.ENOTDIR)
-		return
 	case writes && !r.Mount.Layers[r.Layer].Writable:
 		fail(syscall.EROFS)
 		return
@@ -198,6 +195,7 @@ func (s *supervisor) handOverCalls(in *injection, memfd uintptr, flags int32, tg
 	var (
 		page     uintptr
 		sock     = int32(-1) // the guest's socket
+		received = int32(-1) // the description, as it is first received
 		failed   bool
 		released bool
 	)
@@ -342,16 +340,46 @@ func (s *supervisor) handOverCalls(in *injection, memfd uintptr, flags int32, tg
 				die(syscall.EIO)
 				return
 			}
-			// the message is a header of the ABI's size, then the descriptor
+			// the message is a header of the ABI's size, then the descriptor; a guest with one descriptor left, which the socket has taken, is given the message with no control part, since the kernel has no number to give the description
 			if w == 8 && binary.LittleEndian.Uint64(control[:]) < 20 || w == 4 && binary.LittleEndian.Uint32(control[:]) < 16 {
+				die(syscall.EMFILE)
+				return
+			}
+			received = int32(binary.LittleEndian.Uint32(control[l.cmsgHeader:]))
+		},
+	}, { // put where the socket is, which closes it: what the guest is given is the lowest descriptor that is free, as the kernel gives for an open, and the socket was the lowest
+		prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) {
+			if failed || received < 0 {
+				return 0, [6]uint64{}, false
+			}
+			var dupFlags uint64
+			if flags&unix.O_CLOEXEC != 0 {
+				dupFlags = unix.O_CLOEXEC
+			}
+			// ISOLATION: native dup3 in the guest process.
+			// Checked against: the isolation invariant -- it copies one descriptor of the guest's own over another of its own, both made by this hand-over, and the one that it closes is the supervisor's socket.
+			// Safe because: nothing of the host is named, and the descriptor that is closed by it is still the socket that was made for this hand-over, which nothing else of the guest has been given.
+			return unix.SYS_DUP3, [6]uint64{uint64(received), uint64(sock), dupFlags}, true
+		},
+		finish: func(result int64) {
+			if failed {
+				return
+			}
+			if result < 0 {
 				die(syscall.EIO)
 				return
 			}
-			deliver(binary.LittleEndian.Uint32(control[l.cmsgHeader:]))
+			deliver(uint32(sock))
+			sock = -1 // the description's number now, which is the guest's to close
 		},
+	}, { // the description as it was received, which is the second number that it had
+		prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) {
+			return unix.SYS_CLOSE, [6]uint64{uint64(received)}, received >= 0
+		},
+		finish: func(int64) {},
 	}, {
 		prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) {
-			return unix.SYS_CLOSE, [6]uint64{uint64(sock)}, sock >= 0
+			return unix.SYS_CLOSE, [6]uint64{uint64(sock)}, sock >= 0 // the socket, where the description did not go
 		},
 		finish: func(int64) {},
 	}, {
@@ -425,8 +453,6 @@ func (s *supervisor) copyUpForWrite(ctx *simulation.SyscallCtx, r *vfs.Resolved,
 	switch {
 	case exclusive:
 		return nil, syscall.EEXIST
-	case flags&unix.O_DIRECTORY != 0:
-		return nil, syscall.ENOTDIR
 	case access != unix.O_RDONLY && !r.HasAccessPerm(opts.Creds, 0o222):
 		return nil, syscall.EACCES
 	case s.textBusy(r): // before a copy is made of what cannot be written
