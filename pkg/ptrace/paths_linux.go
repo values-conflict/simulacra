@@ -42,7 +42,11 @@ func dirfdBase(proc *simulation.Process, dirfd uintptr) (string, syscall.Errno) 
 	e, ok := proc.GetFD(simulation.VirtualFD(int32(dirfd)))
 	switch {
 	case !ok:
-		return "", syscall.EBADF // not a descriptor the VFS knows: where it points on the host is no answer
+		// not a descriptor the VFS knows: where it points on the host is no answer, but a pipe, a socket, a file of memory or the like is open, and is no directory
+		if link := descriptorLink(proc.HostPID(), dirfd); link != "" && (link[0] != '/' || strings.HasPrefix(link, "/memfd:")) {
+			return "", syscall.ENOTDIR
+		}
+		return "", syscall.EBADF
 	case e.VFSPath == "":
 		return "", syscall.ENOTDIR
 	}
@@ -52,7 +56,7 @@ func dirfdBase(proc *simulation.Process, dirfd uintptr) (string, syscall.Errno) 
 // joinVPath anchors a name at a directory's virtual path.  Dot segments are left for resolution, which has to follow symlinks before it can apply "..".
 func joinVPath(base, name string) string {
 	switch {
-	case name == "":
+	case name == "": // a program that is run by an empty name, which is looked for in each directory of the path
 		return base
 	case name[0] == '/':
 		return name
@@ -243,8 +247,6 @@ func (s *supervisor) handleMutation(ctx *simulation.SyscallCtx, regs *ptraceRegs
 		errno = syscall.EACCES
 	case m.creates && err == nil:
 		errno = syscall.EEXIST
-	case !m.creates && err != nil:
-		errno = vfs.ErrnoOf(err)
 	}
 	s.intercept(ctx.Thread, regs, negErrno(errno))
 }

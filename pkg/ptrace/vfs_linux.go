@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"math"
 	"path"
 	"strings"
 	"syscall"
@@ -109,7 +108,7 @@ func (s *supervisor) serveResolvedStat(thread *simulation.TracedThread, regs *pt
 			data = statTBytes(st, abi(thread.ABI))
 		}
 	}
-	if err != nil {
+	if err != nil { // coverage exception: a file that was stat'd by the host has the Stat_t that this is made from, as has a file of a tree, so that nothing can fail it
 		s.intercept(thread, regs, negErrno(syscall.EIO))
 		return
 	}
@@ -239,7 +238,7 @@ func (s *supervisor) serveStatAt(ctx *simulation.SyscallCtx, regs *ptraceRegs, d
 // serveHeldStat answers a stat of a file of an in-memory tree by what the supervisor holds of it, which is the file itself: a name it had when it was opened may be another's now, or none.
 func (s *supervisor) serveHeldStat(ctx *simulation.SyscallCtx, regs *ptraceRegs, hold *simulation.MemHold, guestAddr uintptr, statx bool) {
 	info, err := hold.Handle().Info()
-	if err != nil {
+	if err != nil { // coverage exception: the descriptor of the guest holds the handle open, which only a close of it by another thread of the guest, at this moment, ends
 		return // it is closed: the kernel's to answer
 	}
 	s.serveResolvedStat(ctx.Thread, regs, vfs.HeldResolved(info), guestAddr, statx)
@@ -343,7 +342,7 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 		}
 		if flags&unix.O_NOFOLLOW == 0 { // a name that is a link to nothing is made where the link leads
 			var lerr error
-			if vpath, lerr = ctx.Sim.VFS.CreationPath(vpath, opts); lerr != nil {
+			if vpath, lerr = ctx.Sim.VFS.CreationPath(vpath, opts); lerr != nil { // coverage exception: the resolution above followed the same links to the same missing name, so that only a chain that it refused fails here (more links than are followed, or a link that a RESOLVE_ flag refuses), and it refused those first with their own errors
 				return fail(vfs.ErrnoOf(lerr))
 			}
 		}
@@ -363,7 +362,7 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 			if r, err = ctx.Sim.VFS.Resolve(vpath, opts); err == nil {
 				break
 			}
-			if errno := vfs.ErrnoOf(err); errno != syscall.ENOENT || attempt >= 50 {
+			if errno := vfs.ErrnoOf(err); errno != syscall.ENOENT || attempt >= 50 { // coverage exception: the name was made a moment ago by this open, and is gone, or not itself, only if other tasks remove or replace it again at each of fifty tries
 				return fail(errno)
 			}
 		}
@@ -427,7 +426,7 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 	var cursor uint64
 	if !pathOnly && r.Mode&unix.S_IFMT == unix.S_IFDIR && ctx.Sim.VFS.DirNeedsMerge(r) {
 		entries, derr := ctx.Sim.VFS.ReadDirMerged(r.VPath, opts.Creds)
-		if derr != nil {
+		if derr != nil { // coverage exception: the directory is read by the layer that has it, which is the one that the open found it in a moment ago, and a directory that the host user may not list is not one that needs merging (a name of another layer in it is one that the supervisor could not make there)
 			return fail(vfs.ErrnoOf(derr))
 		}
 		cursor = ctx.Sim.AllocateDirCursor(append(s.dotEntries(ctx.Process, r), entries...))
@@ -453,7 +452,7 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 	return true, flags
 }
 
-// openTarget returns the host path the kernel is to open for r with flags, or why r may not be so opened.  Permission is checked against the VIRTUAL metadata: the kernel's own check would use the host file's owner and mode, which is exactly what fakeroot must override.  A file that this open has just made (made) is open to the one who made it, whatever mode it was given.
+// openTarget returns the host path the kernel is to open for r with flags, or why r may not be so opened.  Permission is checked against the VIRTUAL metadata: the kernel's own check would use the host file's owner and mode, which is exactly what fakeroot must override.  A file that this open has just made (made) is open to the one who made it, whatever mode it was given.  A file that a task runs is refused before this, by copyUpForWrite, which every open of a regular file of the host for writing goes through.
 func (s *supervisor) openTarget(thread *simulation.TracedThread, r *vfs.Resolved, creds *vfs.Creds, flags int32, exclusive, made bool) (string, syscall.Errno) {
 	access := flags & unix.O_ACCMODE
 	writes := access != unix.O_RDONLY || flags&unix.O_TRUNC != 0 || flags&unix.O_TMPFILE == unix.O_TMPFILE
@@ -478,9 +477,6 @@ func (s *supervisor) openTarget(thread *simulation.TracedThread, r *vfs.Resolved
 	if !made && (access != unix.O_WRONLY && !r.HasAccessPerm(creds, 0o444) || access != unix.O_RDONLY && !r.HasAccessPerm(creds, 0o222)) {
 		return "", syscall.EACCES
 	}
-	if writes && s.textBusy(r) {
-		return "", syscall.ETXTBSY
-	}
 	return host, 0
 }
 
@@ -493,7 +489,7 @@ func (s *supervisor) handleGetdents(ctx *simulation.SyscallCtx, regs *ptraceRegs
 		return
 	}
 	cur := ctx.Sim.DirCursorFor(e.DirCursorKey)
-	if cur == nil {
+	if cur == nil { // coverage exception: the cursor of a descriptor that is open is reclaimed only if another thread closes the descriptor at this moment
 		// cursor concurrently reclaimed; passthrough would return EBADF-ish garbage, report cleanly
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EBADF))
 		return
@@ -509,7 +505,7 @@ func (s *supervisor) handleGetdents(ctx *simulation.SyscallCtx, regs *ptraceRegs
 	}
 	n, pending, err := cur.Serve(form, count, func(data []byte) error { return ctx.WriteMem(ctx.Args[1], data) })
 	switch {
-	case errors.Is(err, simulation.ErrDirentOverflow):
+	case errors.Is(err, simulation.ErrDirentOverflow): // coverage exception: an inode number of 2^32 or more is the host filesystem's own, which a 32-bit task's old getdents has no room for, and no filesystem that a test can have numbers its files so
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EOVERFLOW)) // the inode number does not fit the entry
 	case err != nil:
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT)) // the buffer cannot be written, and the listing has not moved
@@ -527,7 +523,7 @@ func (s *supervisor) handleLseek(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		return
 	}
 	cur := ctx.Sim.DirCursorFor(e.DirCursorKey)
-	if cur == nil {
+	if cur == nil { // coverage exception: as for getdents, a descriptor that another thread closes at this moment
 		return
 	}
 	want := int64(ctx.Args[1])
@@ -535,14 +531,11 @@ func (s *supervisor) handleLseek(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		want = int64(int32(ctx.Args[1])) // a signed 32-bit offset
 	}
 	offset, ok := cur.Reposition(want, int(int32(ctx.Args[2])))
-	switch {
-	case !ok:
+	if !ok {
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
-	case isNarrow(ctx) && offset > math.MaxInt32:
-		s.intercept(ctx.Thread, regs, negErrno(syscall.EOVERFLOW))
-	default:
-		s.intercept(ctx.Thread, regs, uint64(offset))
+		return
 	}
+	s.intercept(ctx.Thread, regs, uint64(offset)) // never more than the largest 32-bit offset, which is what the end of a listing is
 }
 
 // handleLlseek serves _llseek(fd, offset_high, offset_low, result, whence), the way the 32-bit ABIs seek by a 64-bit offset: it is two words, and the new position is written through a pointer.  Other descriptors are the kernel's.
@@ -552,7 +545,7 @@ func (s *supervisor) handleLlseek(ctx *simulation.SyscallCtx, regs *ptraceRegs) 
 		return
 	}
 	cur := ctx.Sim.DirCursorFor(e.DirCursorKey)
-	if cur == nil {
+	if cur == nil { // coverage exception: as for getdents, a descriptor that another thread closes at this moment
 		return
 	}
 	want := int64(uint64(uint32(ctx.Args[1]))<<32 | uint64(uint32(ctx.Args[2])))

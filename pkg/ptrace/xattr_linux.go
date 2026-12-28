@@ -6,7 +6,6 @@ package ptrace
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"slices"
 	"strings"
@@ -20,6 +19,7 @@ import (
 const (
 	xattrNameMax  = 255     // XATTR_NAME_MAX
 	xattrListMax  = 1 << 16 // XATTR_LIST_MAX
+	xattrValueMax = 1 << 16 // XATTR_SIZE_MAX
 	xattrArgsSize = 16      // struct xattr_args: value (64 bits), size and flags (32 each)
 	securityNames = "security."
 )
@@ -58,21 +58,12 @@ func (s *supervisor) xattrArguments(ctx *simulation.SyscallCtx, regs *ptraceRegs
 			c.list, c.buf, c.size = true, a[3], uint64(a[4])
 			break
 		}
-		args := make([]byte, xattrArgsSize)
-		switch {
-		case uint64(a[5]) != xattrArgsSize:
-			s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
-			return c, true, false
-		case ctx.ReadMem(a[4], args) != nil:
-			s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT))
+		value, size, _, errno := readXattrArgs(ctx.ReadMem, a[4], uint64(a[5]))
+		if errno != 0 {
+			s.intercept(ctx.Thread, regs, negErrno(errno))
 			return c, true, false
 		}
-		value, fits := guestPointer(binary.LittleEndian.Uint64(args))
-		if !fits { // a 64-bit build has no value that is not an address, so only a 32-bit one gets here
-			s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT))
-			return c, true, false
-		}
-		c.nameAddr, c.buf, c.size = a[3], value, uint64(binary.LittleEndian.Uint32(args[8:]))
+		c.nameAddr, c.buf, c.size = a[3], value, uint64(size)
 	default:
 		return c, false, false
 	}
@@ -100,6 +91,10 @@ func (s *supervisor) handleXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs) b
 	}
 	if byFD {
 		e, found := ctx.Process.GetFD(simulation.VirtualFD(int32(c.dirfd)))
+		if found && e.PathOnly && c.descriptor { // a descriptor that only names a file reads nothing of it, but by an empty name
+			s.intercept(ctx.Thread, regs, negErrno(syscall.EBADF))
+			return true
+		}
 		if found && e.Hold != nil { // the file of an in-memory tree, whatever it is called now
 			h := e.Hold.Handle()
 			if info, err := h.Info(); err == nil {
@@ -145,12 +140,8 @@ func (s *supervisor) handleXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs) b
 
 func (s *supervisor) getXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *vfs.Resolved, c xattrCall, real func()) {
 	fail := func(errno syscall.Errno) { s.intercept(ctx.Thread, regs, negErrno(errno)) }
-	name, errno := readPath(ctx.ReadMem, c.nameAddr)
-	switch {
-	case errno == syscall.ENAMETOOLONG || errno == 0 && (name == "" || len(name) > xattrNameMax):
-		fail(syscall.ERANGE)
-		return
-	case errno != 0:
+	name, errno := xattrName(ctx.ReadMem, c.nameAddr)
+	if errno != 0 {
 		fail(errno)
 		return
 	}
@@ -177,7 +168,7 @@ func (s *supervisor) listXattrs(ctx *simulation.SyscallCtx, regs *ptraceRegs, r 
 	if r.Record != nil {
 		recorded = r.Record.Xattrs
 	}
-	if err != nil && (!errors.Is(err, syscall.ENOTSUP) || len(recorded) == 0) {
+	if err != nil && (!errors.Is(err, syscall.ENOTSUP) || len(recorded) == 0) { // coverage exception: the host lists the attributes of a file that was resolved a moment ago, and fails only on a filesystem that cannot (or for a file that was removed since), which none of a test's is
 		s.intercept(ctx.Thread, regs, negErrno(vfs.ErrnoOf(err)))
 		return
 	}
@@ -210,7 +201,7 @@ func hostXattrNames(r *vfs.Resolved) ([]string, error) {
 	// Checked against: the supervisor file access rule -- the path is what the VFS resolved.
 	// Safe because: only attribute names are read.
 	n, err := list(r.HostPath, buf)
-	if err != nil {
+	if err != nil { // coverage exception: the same, one level down: the path is what the VFS resolved a moment ago, and the filesystems of the tests list attributes of everything
 		return nil, err
 	}
 	var names []string
@@ -235,4 +226,13 @@ func (s *supervisor) answerXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs, c
 			ctx.Thread.StageWrite(c.buf, value)
 		}
 	}
+}
+
+// xattrName reads the name of an extended attribute at addr as the kernel does: one that is empty or longer than the limit (or longer than any name is read) is ERANGE, and one that cannot be read is EFAULT.
+func xattrName(read func(uintptr, []byte) error, addr uintptr) (string, syscall.Errno) {
+	name, errno := readPath(read, addr)
+	if errno == syscall.ENAMETOOLONG || errno == 0 && (name == "" || len(name) > xattrNameMax) {
+		return "", syscall.ERANGE
+	}
+	return name, errno
 }

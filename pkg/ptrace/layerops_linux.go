@@ -115,7 +115,7 @@ func dropSetID(v *vfs.VirtualFS, opts vfs.ResolveOpts, r *vfs.Resolved) {
 	}
 	opts.Follow = true
 	e, err := v.FindEntry(r.VPath, opts)
-	if err != nil || v.CopyUpEntry(e, true) != nil {
+	if err != nil || v.CopyUpEntry(e, true) != nil { // coverage exception: the open found the file a moment ago, and the copy is of its record alone, which only a task that removes the file in between, or the disk, can fail
 		return
 	}
 	e.Store.Chmod(e.Rel, r.Mode&0o7777&^kill) //nolint:errcheck // the open goes on, with what is there
@@ -224,8 +224,8 @@ func changeAttributes(creds *vfs.Creds, r *vfs.Resolved, t attributeTarget, own 
 		if op.invalid {
 			return syscall.EINVAL, true
 		}
-		now := op.times == nil || op.times[0] == nil && op.times[1] == nil && !op.omit[0] && !op.omit[1]
 		explicit := op.times != nil && (op.times[0] != nil || op.times[1] != nil)
+		now := !explicit && !(op.omit[0] && op.omit[1]) // a time that is not given is the time now (UTIME_NOW), and none that is changed is nothing to ask for
 		switch {
 		case explicit && !owner:
 			return syscall.EPERM, true
@@ -346,20 +346,20 @@ func mayChangeXattr(creds *vfs.Creds, r *vfs.Resolved, name string) syscall.Errn
 
 // utimens sets the times of t as op says: now, the times given, or what is not to be changed.
 func utimens(t attributeTarget, op layerOp) error {
-	var atime, mtime *time.Time
-	if op.times == nil {
-		now := time.Now()
-		atime, mtime = &now, &now
-	} else {
-		atime, mtime = op.times[0], op.times[1]
+	var set [2]*time.Time
+	if op.times != nil {
+		set = [2]*time.Time{op.times[0], op.times[1]}
 	}
-	if op.omit[0] {
-		atime = nil
+	now := time.Now()
+	for i := range set {
+		switch {
+		case op.omit[i]:
+			set[i] = nil
+		case set[i] == nil: // a time that is not given is the time now
+			set[i] = &now
+		}
 	}
-	if op.omit[1] {
-		mtime = nil
-	}
-	return t.Utimens(atime, mtime)
+	return t.Utimens(set[0], set[1])
 }
 
 // makeEntry makes a directory, a special file or a symbolic link at op.path, in the directory it names.
@@ -420,7 +420,7 @@ func makeEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, umask uint32, op layerOp)
 	}
 	var host string // the real FIFO that is behind a guest's, for its kernel to open (a tree's: a directory of the host makes its own)
 	if target.Mem != nil && op.mode&unix.S_IFMT == unix.S_IFIFO && op.newFIFO != nil {
-		if host, err = op.newFIFO(); err != nil {
+		if host, err = op.newFIFO(); err != nil { // coverage exception: the store made its own name a moment ago, which only the disk can fail (as for the FIFO that it makes, backingStore.fifo)
 			return true, syscall.EIO
 		}
 	}
@@ -624,7 +624,7 @@ func (s *supervisor) memXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *v
 	}
 	if c.list {
 		names, err := list()
-		if err != nil {
+		if err != nil { // coverage exception: the tree answered for this entry a moment ago, and its attributes are listed with nothing that can fail but its removal in between
 			fail(errnoOf(err))
 			return
 		}
@@ -637,11 +637,8 @@ func (s *supervisor) memXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *v
 		s.answerXattr(ctx, regs, c, out)
 		return
 	}
-	name, errno := readPath(ctx.ReadMem, c.nameAddr)
+	name, errno := xattrName(ctx.ReadMem, c.nameAddr)
 	switch {
-	case errno == syscall.ENAMETOOLONG || errno == 0 && (name == "" || len(name) > xattrNameMax):
-		fail(syscall.ERANGE)
-		return
 	case errno != 0:
 		fail(errno)
 		return

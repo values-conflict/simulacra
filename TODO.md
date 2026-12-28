@@ -49,6 +49,18 @@
 - (Phase 5) a guest that sandboxes itself with a seccomp filter that does not allow `socket`, `connect`, `recvmsg`, `dup3` and the call that maps memory cannot open a file of an in-memory tree, which the kernel could let it; the unotify frontend, where `SECCOMP_NOTIF_ADDFD` needs no call in the guest, is the way out
   - see PHASES.md, Phase 5
 
+- (Phase 4) `setxattrat` and `removexattrat` with `AT_EMPTY_PATH` are not served: they need rows in `emptyPathFlags` (`changes_linux.go`) and cases in `changeDescriptor`
+  - see PHASES.md, Phase 4
+
+- (Phase 5) `linkat` with `AT_EMPTY_PATH` by a caller that is not privileged answers `ENOENT`, which is the rule before kernel 6.6; since then the kernel links when the descriptor was opened with the caller's own credentials.  Decided on 2026-12-28: the rule follows the virtual kernel version once `--kernel-version` exists (6.6 and later link, earlier answers `ENOENT`, and a default version is the host's, so a guest gets the answer of the kernel it runs on), and until then the old rule stays.  What it needs: the credentials that opened a descriptor, kept in its `FDEntry` (one that arrived by `SCM_RIGHTS` has none, which is not the caller's); and the compat test can compare only the side that the host's kernel is, so the other side is a unit test of the handler at each version
+  - see PHASES.md, Phase 4
+
+- (Phase 4) xattr, chmod and truncate by a descriptor's `/proc/self/fd/N` link act on the host's file and not the guest's (`ENODATA`, an empty list, `EROFS` to change); `RESOLVE_NO_XDEV` into `/proc` is allowed since the VFS has no `/proc` mount; `mkdir` and `symlink` of a new name directly under `/proc` are `EACCES` (the kernel says `ENOENT`); `fsetxattr` of a pipe is `EACCES` (the kernel says `EPERM`)
+  - see PHASES.md, Phase 4
+
+- (Phase 4) fchmod, fchown and futimens of a directory that was removed from a directory layer are `EROFS`, and `rmdir` of a lower directory that the host user may not list is `EACCES` (both are pinned by tests, as what is answered now)
+  - see PHASES.md, Phase 4
+
 - (Phase 5) `SECCOMP_IOCTL_NOTIF_ADDFD` cannot substitute the path of an `open` under `FLAG_CONTINUE` -- keep a `ptrace` stop on syscalls whose paths are substituted?  (The Phase 3 half of this, how a guest gets a descriptor the supervisor holds, is settled: see PHASES.md, Phase 3.)
   - injection could not serve `chdir`, `statfs`, or the extended attribute calls, whose paths are substituted too
   - see PHASES.md, Phase 5 → "Blocking decisions"

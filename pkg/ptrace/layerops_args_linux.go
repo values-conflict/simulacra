@@ -23,11 +23,8 @@ func narrowIs(regs *ptraceRegs, name string) bool {
 // mutateLayer serves the change to the filesystem that the syscall asks for, if it is one the tree of an in-memory layer serves, and reports whether it did.  The path the change is made to is vpath, as anchored; a second path, an old name, is read here.  A syscall that this does not read is not handled, and is refused as a read-only tree refuses it.
 func (s *supervisor) mutateLayer(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string) (handled bool) {
 	op, state := s.layerOpOf(ctx, regs, ctx.Nr, vpath)
-	switch state {
-	case argsFailed:
-		return true
-	case argsUnserved:
-		return false
+	if state != argsRead {
+		return state == argsFailed // a call that failed is answered, and one that is not served is left to be refused
 	}
 	opts := resolveOpts(ctx.Process, op.follow)
 	handled, errno := serveLayerOp(ctx.Sim.VFS, opts, guestUmask(ctx.Process.HostTGID()), op)
@@ -123,7 +120,7 @@ func (s *supervisor) layerOpOf(ctx *simulation.SyscallCtx, regs *ptraceRegs, nr 
 	case unix.SYS_FCHMODAT:
 		return layerOp{kind: opChmod, path: vpath, follow: true, mode: uint32(a[2])}, argsRead
 	case sysFchmodat2:
-		if a[3]&^unix.AT_SYMLINK_NOFOLLOW != 0 {
+		if a[3]&^(unix.AT_SYMLINK_NOFOLLOW|unix.AT_EMPTY_PATH) != 0 {
 			return fail(syscall.EINVAL)
 		}
 		return layerOp{kind: opChmod, path: vpath, follow: a[3]&unix.AT_SYMLINK_NOFOLLOW == 0, mode: uint32(a[2])}, argsRead
@@ -154,31 +151,85 @@ func (s *supervisor) layerOpOf(ctx *simulation.SyscallCtx, regs *ptraceRegs, nr 
 		}
 		return layerOp{kind: opTruncate, path: vpath, follow: true, length: length, busy: s.textBusy}, argsRead
 	case unix.SYS_SETXATTR, unix.SYS_LSETXATTR:
-		name, errno := readPath(ctx.ReadMem, a[1])
+		return s.setxattrOp(ctx, regs, vpath, nr == unix.SYS_SETXATTR, a[1], a[2], uint64(a[3]), uint32(a[4]))
+	case sysSetxattrat:
+		value, size, flags, errno := readXattrArgs(ctx.ReadMem, a[4], uint64(a[5]))
 		if errno != 0 {
 			return fail(errno)
 		}
-		if a[3] > 1<<16 {
-			return fail(syscall.E2BIG)
+		if a[2]&^(unix.AT_SYMLINK_NOFOLLOW|unix.AT_EMPTY_PATH) != 0 {
+			return fail(syscall.EINVAL)
 		}
-		value := make([]byte, a[3])
-		if len(value) > 0 {
-			if err := ctx.ReadMem(a[2], value); err != nil {
-				return fail(syscall.EFAULT)
-			}
-		}
-		return layerOp{kind: opSetxattr, path: vpath, follow: nr == unix.SYS_SETXATTR, name: name, value: value, flags: uint32(a[4])}, argsRead
+		return s.setxattrOp(ctx, regs, vpath, a[2]&unix.AT_SYMLINK_NOFOLLOW == 0, a[3], value, uint64(size), flags)
 	case unix.SYS_REMOVEXATTR, unix.SYS_LREMOVEXATTR:
-		name, errno := readPath(ctx.ReadMem, a[1])
+		name, errno := xattrName(ctx.ReadMem, a[1])
 		if errno != 0 {
 			return fail(errno)
 		}
 		return layerOp{kind: opRemovexattr, path: vpath, follow: nr == unix.SYS_REMOVEXATTR, name: name}, argsRead
+	case sysRemovexattrat:
+		if a[2]&^(unix.AT_SYMLINK_NOFOLLOW|unix.AT_EMPTY_PATH) != 0 {
+			return fail(syscall.EINVAL)
+		}
+		name, errno := xattrName(ctx.ReadMem, a[3])
+		if errno != 0 {
+			return fail(errno)
+		}
+		return layerOp{kind: opRemovexattr, path: vpath, follow: a[2]&unix.AT_SYMLINK_NOFOLLOW == 0, name: name}, argsRead
 	}
-	return layerOp{}, argsUnserved
+	return layerOp{}, argsUnserved // coverage exception: every call that is asked about is read above, and linkat asks heldForLink first
 }
 
-// heldForLink reads a linkat that names the file by a descriptor of the guest's: by its link in /proc, with AT_SYMLINK_FOLLOW (the way a file made with O_TMPFILE is given a name), or with an empty path and AT_EMPTY_PATH, which the kernel lets only a caller that can read any file (root, here).  argsUnserved is any other: a name, or a descriptor that holds no file of a tree, which are linked, or refused, as before.
+// setxattrOp reads what an extended attribute is set to, as the kernel does: the name, the flags, the size of the value, and the value, in that order.
+func (s *supervisor) setxattrOp(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath string, follow bool, nameAddr, valueAddr uintptr, size uint64, flags uint32) (layerOp, int) {
+	fail := func(errno syscall.Errno) (layerOp, int) {
+		s.intercept(ctx.Thread, regs, negErrno(errno))
+		return layerOp{}, argsFailed
+	}
+	name, errno := xattrName(ctx.ReadMem, nameAddr)
+	if errno != 0 {
+		return fail(errno)
+	}
+	if flags&^(unix.XATTR_CREATE|unix.XATTR_REPLACE) != 0 {
+		return fail(syscall.EINVAL)
+	}
+	if size > xattrValueMax {
+		return fail(syscall.E2BIG)
+	}
+	value := make([]byte, size)
+	if len(value) > 0 {
+		if err := ctx.ReadMem(valueAddr, value); err != nil {
+			return fail(syscall.EFAULT)
+		}
+	}
+	return layerOp{kind: opSetxattr, path: vpath, follow: follow, name: name, value: value, flags: flags}, argsRead
+}
+
+// readXattrArgs reads the struct xattr_args of size usize at addr, as the kernel does: one that is too small is EINVAL, one of more than a page is E2BIG, and so is a larger one that has anything but zeros in what it adds to what this knows of.  The value is an address of the guest's in a field of 64 bits, which a 32-bit build can hold only if it is one that the guest can have.
+func readXattrArgs(read func(uintptr, []byte) error, addr uintptr, usize uint64) (value uintptr, size, flags uint32, errno syscall.Errno) {
+	switch {
+	case usize < xattrArgsSize:
+		return 0, 0, 0, syscall.EINVAL
+	case usize > pageSize:
+		return 0, 0, 0, syscall.E2BIG
+	}
+	args := make([]byte, usize)
+	if err := read(addr, args); err != nil {
+		return 0, 0, 0, syscall.EFAULT
+	}
+	for _, b := range args[xattrArgsSize:] {
+		if b != 0 {
+			return 0, 0, 0, syscall.E2BIG
+		}
+	}
+	value, fits := guestPointer(binary.LittleEndian.Uint64(args))
+	if !fits { // coverage exception: a 64-bit build holds every address that a field of 64 bits does, so that only a 32-bit build gets here
+		return 0, 0, 0, syscall.EFAULT
+	}
+	return value, binary.LittleEndian.Uint32(args[8:]), binary.LittleEndian.Uint32(args[12:]), 0
+}
+
+// heldForLink reads a linkat that names the file by a descriptor of the guest's: by its link in /proc, with AT_SYMLINK_FOLLOW (the way a file made with O_TMPFILE is given a name), or with an empty path and AT_EMPTY_PATH, which the kernel lets only a caller that can read any file (root, here).  A descriptor of a file that has a name (of a directory layer or of the host's own, a directory among them) is that name linked, where the file still has it, and ENOENT where not.  argsUnserved is any other: a name, or a descriptor that holds no file that has one, which are linked, or refused, as before.
 func (s *supervisor) heldForLink(ctx *simulation.SyscallCtx, regs *ptraceRegs, newpath string) (layerOp, int) {
 	a := ctx.Args
 	flags := a[4]
@@ -214,6 +265,15 @@ func (s *supervisor) heldForLink(ctx *simulation.SyscallCtx, regs *ptraceRegs, n
 	if found && e.Hold == nil && e.PathOnly && e.VFSPath != "" {
 		// a descriptor that only names a file (O_PATH): the file is the one that its name leads to, which the kernel links if it has one still
 		return layerOp{kind: opLink, path: e.VFSPath, path2: newpath}, argsRead
+	}
+	if found && e.Hold == nil && e.VFSPath != "" {
+		// a file that the guest opened by its name, of a directory layer or of the host's own (a directory among them, which the kernel does not link): the file is the one that the descriptor holds, which the kernel links if it has a name still
+		vpath, state := s.heldNameOf(ctx, uintptr(fd), e)
+		if state == heldNone {
+			s.intercept(ctx.Thread, regs, negErrno(syscall.ENOENT))
+			return layerOp{}, argsFailed
+		}
+		return layerOp{kind: opLink, path: vpath, path2: newpath}, argsRead
 	}
 	if !found || e.Hold == nil {
 		return layerOp{}, argsUnserved
@@ -265,13 +325,12 @@ func (s *supervisor) timesOp(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpath
 	op.times = make([]*time.Time, 2)
 	for i := range 2 {
 		sec, frac := field(2*i), field(2*i+1)
-		if ctx.Nr == sysUtime {
-			frac = 0
+		if ctx.Nr == sysUtime { // the two seconds follow each other, with no fractions between
+			sec, frac = field(i), 0
 		}
 		switch {
 		case ctx.Nr == unix.SYS_UTIMENSAT && frac == utimeNow:
-			now := time.Now()
-			op.times[i] = &now
+			// the time now, which is no chosen time: nil, as when no times are given
 		case ctx.Nr == unix.SYS_UTIMENSAT && frac == utimeOmit:
 			op.omit[i] = true
 		default:
@@ -311,11 +370,8 @@ func (s *supervisor) changeNameless(ctx *simulation.SyscallCtx, regs *ptraceRegs
 		return false
 	}
 	op, state := s.layerOpOf(ctx, regs, nr, "")
-	switch state {
-	case argsFailed:
-		return true
-	case argsUnserved:
-		return false
+	if state != argsRead {
+		return state == argsFailed // the calls that get here are all read, so that this is a call that failed, which is answered
 	}
 	errno, handled := changeAttributes(opts.Creds, r, file, func(bool) syscall.Errno { return 0 }, op)
 	if handled {
@@ -363,11 +419,8 @@ func (s *supervisor) mutateLayerByDescriptor(ctx *simulation.SyscallCtx, regs *p
 		return s.limitTruncate(ctx, regs, e.Hold) // the kernel does it, if the file may be that long
 	}
 	op, state := s.layerOpOf(ctx, regs, nr, e.VFSPath)
-	switch state {
-	case argsFailed:
-		return true
-	case argsUnserved:
-		return false
+	if state != argsRead {
+		return state == argsFailed // the calls that get here are all read, so that this is a call that failed, which is answered
 	}
 	op.follow = true
 	opts := resolveOpts(ctx.Process, true)
@@ -378,8 +431,8 @@ func (s *supervisor) mutateLayerByDescriptor(ctx *simulation.SyscallCtx, regs *p
 	if e.Hold != nil {
 		h := e.Hold.Handle()
 		info, err := h.Info()
-		if err != nil {
-			return false // it is closed: not this descriptor's any longer
+		if err != nil { // coverage exception: it is closed, and no longer this descriptor's, which only a close by another thread of the guest, at this moment, does (the descriptor holds it open)
+			return false
 		}
 		errno, handled = changeAttributes(opts.Creds, vfs.HeldResolved(info), h, func(bool) syscall.Errno { return 0 }, op)
 	} else {

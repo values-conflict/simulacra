@@ -35,7 +35,7 @@ type kstatfs struct {
 // ramPages is how many pages of memory the host has, which is what a tmpfs that has no `size=` is half of (and its `nr_inodes=` too, as the kernel's own is).
 func ramPages() uint64 {
 	var si unix.Sysinfo_t
-	if unix.Sysinfo(&si) != nil {
+	if unix.Sysinfo(&si) != nil { // coverage exception: sysinfo(2) fails only for a bad address, which a variable of this function's is not
 		return 0
 	}
 	return uint64(si.Totalram) * uint64(si.Unit) / tmpfsPage

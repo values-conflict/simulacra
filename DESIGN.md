@@ -3354,6 +3354,8 @@ Phases 1-7 share one invariant for ordinary file opens: **the guest's own kernel
 
 **`openat2`** (`pkg/ptrace/openat2_linux.go`): `struct open_how` is in memory another thread can rewrite, and the `RESOLVE_` flags are about the guest's tree.  The supervisor checks the arguments as the kernel does, applies the restrictions during its own resolution (`vfs.Limits`; a scoped lookup treats the directory descriptor's virtual path as the boundary), and has the kernel run the equivalent `openat`.
 
+**Descriptor arguments of the `*at` calls** are the guest's own descriptors: one that is open but is not in the VFS table (a pipe, a socket, a file of memory) is `ENOTDIR` to them, and not `EBADF`.  `linkat` of a descriptor's `/proc/self/fd/N` link links the file that the descriptor holds by the name it has still (`ENOENT` if it has none, `EPERM` for a directory), in a tree, in a directory layer and in the host's own.  `setxattrat` and `removexattrat` are served by name.
+
 **Extended attributes** (`pkg/ptrace/xattr_linux.go`) are read as the Residual rules below describe.
 
 **The task's own `/proc` links:** `/proc/self/cwd`, `root`, and `exe` (and their `thread-self` and numeric spellings for the calling task) lead where the guest's view says, since the kernel's working directory stays where the process started, its root is the host's, and its executable may be a loader.  Other processes' links are the host's until Phase 6.
