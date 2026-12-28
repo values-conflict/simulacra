@@ -37,6 +37,9 @@
 - (Phase 4) `TestAFileThatRunsIsNotWritten` failed once in CI (arm64, check 32: the copy of `/guest` to `/prog2`, made right after the guest waited for the child that it killed, was `ETXTBSY`), and did not in 900 runs under the race detector on amd64 or in 150 on arm64.  The guess is that a guest that has waited for its child goes on before the supervisor has handled the child's exit, so that `textBusy` still finds the child's `Process` in the table, with the inode of a file that its exit freed and that the new file took.  If it shows again, `textBusy` skipping a process whose exit is requested (`handleExit` sets that before it releases anything) is the change to try.
   - see PHASES.md, Phase 4
 
+- (Phase 5) the `--unknown-syscall=enosys` and `enosys+log` policies cannot run a dynamic guest until the census classifies the plain calls (`read` is unclassified, and the loader's own reads are refused), so the flag's help says so; the policies are for when the census is done
+  - see PHASES.md, Phase 5
+
 - (Phase 5) `SECCOMP_IOCTL_NOTIF_ADDFD` cannot substitute the path of an `open` under `FLAG_CONTINUE` -- keep a `ptrace` stop on syscalls whose paths are substituted?  (The Phase 3 half of this, how a guest gets a descriptor the supervisor holds, is settled: see PHASES.md, Phase 3.)
   - injection could not serve `chdir`, `statfs`, or the extended attribute calls, whose paths are substituted too
   - see PHASES.md, Phase 5 → "Blocking decisions"

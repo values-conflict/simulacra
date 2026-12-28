@@ -56,11 +56,8 @@ func doStartup() {
 	var rl unix.Rlimit
 	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &rl); err == nil {
 		const maxNofile = 1048576
-		if rl.Max > maxNofile {
-			rl.Cur = maxNofile
-		} else {
-			rl.Cur = rl.Max
-		}
+		// up to the hard limit, which can be far more than a million
+		rl.Cur = min(rl.Max, maxNofile)
 		unix.Setrlimit(unix.RLIMIT_NOFILE, &rl) //nolint:errcheck
 	}
 }

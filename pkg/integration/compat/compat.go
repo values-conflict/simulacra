@@ -131,7 +131,7 @@ func (s Simulacra) Run(ctx context.Context, program string, args ...string) (Res
 		defer os.RemoveAll(dir) //nolint:errcheck // a scratch directory
 		// the host's /tmp is the guest's, and the other backends run at the same time with it under their layers: a name that the program makes there is one that they find (make's jobserver FIFO is /tmp/GMfifo and a process ID, which is the same in each backend), so the guest has a /tmp of its own
 		tmp := filepath.Join(dir, "tmp")
-		if err := os.Mkdir(tmp, 0o700); err != nil {
+		if err := os.Mkdir(tmp, 0o700); err != nil { // coverage exception: the directory was made a moment ago by this process, and is empty, so a name in it is free
 			return Result{}, err
 		}
 		cmd := exec.CommandContext(ctx, s.Binary, append(append(flags, program, filepath.Join(dir, "work")), args...)...)
@@ -167,58 +167,63 @@ func copyTree(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		rel, _ := filepath.Rel(src, from)
-		to := filepath.Join(dst, rel)
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		st := info.Sys().(*syscall.Stat_t)
-		defer func() {
-			if err == nil && info.Mode()&fs.ModeSymlink == 0 {
-				os.Chtimes(to, info.ModTime(), info.ModTime()) //nolint:errcheck // the times are for the program to see
-			}
-		}()
-		switch {
-		case rel == ".":
-			return nil
-		case d.IsDir():
-			if err = os.Mkdir(to, 0o700); err == nil {
-				defer os.Chmod(to, info.Mode().Perm()) //nolint:errcheck // after what is in it is made
-			}
-			return err
-		case info.Mode()&fs.ModeSymlink != 0:
-			target, err := os.Readlink(from)
-			if err != nil {
-				return err
-			}
-			return os.Symlink(target, to)
-		case info.Mode()&fs.ModeNamedPipe != 0:
-			return syscall.Mkfifo(to, uint32(info.Mode().Perm()))
-		case !info.Mode().IsRegular():
-			return fmt.Errorf("%s is not a file that can be copied", from)
-		}
-		if first, ok := linked[[2]uint64{uint64(st.Dev), st.Ino}]; ok {
-			return os.Link(first, to)
-		}
-		if st.Nlink > 1 {
-			linked[[2]uint64{uint64(st.Dev), st.Ino}] = to
-		}
-		if info.Mode().Perm()&0o400 == 0 { // the source is the test's own
-			if err = os.Chmod(from, info.Mode().Perm()|0o400); err != nil {
-				return err
-			}
-			defer os.Chmod(from, info.Mode().Perm()) //nolint:errcheck // put back
-		}
-		data, err := os.ReadFile(from)
-		if err != nil {
-			return err
-		}
-		if err = os.WriteFile(to, data, 0o600); err != nil {
-			return err
-		}
-		return os.Chmod(to, info.Mode().Perm())
+		return copyEntry(src, dst, from, d, linked)
 	})
+}
+
+// copyEntry copies what the walk of src has found at from, which d is the entry of, to its place in dst.  linked has the first name that it has copied of each file with more than one.
+func copyEntry(src, dst, from string, d fs.DirEntry, linked map[[2]uint64]string) error {
+	rel, _ := filepath.Rel(src, from)
+	to := filepath.Join(dst, rel)
+	info, err := d.Info()
+	if err != nil {
+		return err
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	defer func() {
+		if err == nil && info.Mode()&fs.ModeSymlink == 0 {
+			os.Chtimes(to, info.ModTime(), info.ModTime()) //nolint:errcheck // the times are for the program to see
+		}
+	}()
+	switch {
+	case rel == ".":
+		return nil
+	case d.IsDir():
+		if err = os.Mkdir(to, 0o700); err == nil {
+			defer os.Chmod(to, info.Mode().Perm()) //nolint:errcheck // after what is in it is made
+		}
+		return err
+	case info.Mode()&fs.ModeSymlink != 0:
+		target, err := os.Readlink(from)
+		if err != nil {
+			return err
+		}
+		return os.Symlink(target, to)
+	case info.Mode()&fs.ModeNamedPipe != 0:
+		return syscall.Mkfifo(to, uint32(info.Mode().Perm()))
+	case !info.Mode().IsRegular():
+		return fmt.Errorf("%s is not a file that can be copied", from)
+	}
+	if first, ok := linked[[2]uint64{uint64(st.Dev), st.Ino}]; ok {
+		return os.Link(first, to)
+	}
+	if st.Nlink > 1 {
+		linked[[2]uint64{uint64(st.Dev), st.Ino}] = to
+	}
+	if info.Mode().Perm()&0o400 == 0 { // the source is the test's own
+		if err = os.Chmod(from, info.Mode().Perm()|0o400); err != nil {
+			return err
+		}
+		defer os.Chmod(from, info.Mode().Perm()) //nolint:errcheck // put back
+	}
+	data, err := os.ReadFile(from)
+	if err != nil {
+		return err
+	}
+	if err = os.WriteFile(to, data, 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(to, info.Mode().Perm())
 }
 
 // lastLine is the last line of s that is not empty.

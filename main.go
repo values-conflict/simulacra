@@ -194,7 +194,7 @@ type runFlags struct {
 // register declares the run subcommand's flags, bound to f.
 func (f *runFlags) register(flags *pflag.FlagSet) {
 	flags.StringVar(&f.unknownSyscall, "unknown-syscall", "passthrough+log",
-		"policy for unhandled syscalls: passthrough+log|enosys+log|enosys|passthrough")
+		"policy for unhandled syscalls: passthrough+log|enosys+log|enosys|passthrough (the enosys forms wait for the census of Phase 5: until then even read is unclassified, and a dynamic program does not start under them)")
 
 	flags.Var(envFlag{&f.env, envs.ParseSet}, "env", "set a guest environment variable, or copy it from simulacra's environment (repeatable)")
 	flags.Var(envFlag{&f.env, envs.ParseUnset}, "env-unset", "remove a guest environment variable (repeatable)")
@@ -380,24 +380,12 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 
 	result, err := rt.Run(ctx, binary, guestArgs...)
 	if err != nil {
-		if errors.Is(err, simulation.ErrSupervisorCrashed) {
-			fmt.Fprintln(os.Stderr, "simulacra:", err)
-			exit(1)
+		status, msg := runFailure(err, binary)
+		if status == 0 {
+			return err
 		}
-		if errors.Is(err, simulation.ErrWatchdogStalled) {
-			fmt.Fprintln(os.Stderr, "simulacra:", err)
-			exit(2)
-		}
-		errStr := err.Error()
-		if strings.Contains(errStr, "no such file") || strings.Contains(errStr, "not found") {
-			fmt.Fprintf(os.Stderr, "simulacra: %s: not found\n", binary)
-			exit(127)
-		}
-		if strings.Contains(errStr, "permission denied") {
-			fmt.Fprintf(os.Stderr, "simulacra: %s: permission denied\n", binary)
-			exit(126)
-		}
-		return err
+		fmt.Fprintln(os.Stderr, msg)
+		exit(status)
 	}
 
 	closeLog()
@@ -407,6 +395,22 @@ func runCommand(ctx context.Context, f runFlags, args []string) error {
 	}
 	exit(result.ExitCode)
 	return nil
+}
+
+// runFailure says how a run that could not be carried out ends: the exit status that the command gives, and the line it writes to stderr first.  A crash of the supervisor is 1 and a stall of one of its goroutines is 2, as the help says; a guest that is not there is 127 and one that may not be run is 126, as a shell gives.  Any other error has no status of its own (0 here): it is returned for runCLI to report, with the 125 of a startup error.
+func runFailure(err error, binary string) (status int, msg string) {
+	errStr := err.Error()
+	switch {
+	case errors.Is(err, simulation.ErrSupervisorCrashed):
+		return 1, "simulacra: " + errStr
+	case errors.Is(err, simulation.ErrWatchdogStalled):
+		return 2, "simulacra: " + errStr
+	case strings.Contains(errStr, "no such file"), strings.Contains(errStr, "not found"):
+		return 127, fmt.Sprintf("simulacra: %s: not found", binary)
+	case strings.Contains(errStr, "permission denied"):
+		return 126, fmt.Sprintf("simulacra: %s: permission denied", binary)
+	}
+	return 0, ""
 }
 
 // apply sets the guest environment, resource limits, and PID namespace from the flags.  host is simulacra's own environment.
@@ -521,9 +525,7 @@ func rootMount(flag, value string, upper, readOnly bool) (simulation.MountSpec, 
 	return ms, nil
 }
 
-// shimMain is the pre-exec guest shim entry point.  It exists in the binary from Phase 0 (per §The Shim) but is never reached until Phase 5 switches from pure ptrace to seccomp-unotify and activates the re-exec path.
-//
-// coverage: Tier 3 only -- requires a compiled binary and a real exec chain; intentionally excluded from Tier 1/2 coverage
+// shimMain is the pre-exec guest shim entry point.  It exists in the binary from Phase 0 (per §The Shim) but is never reached until Phase 5 switches from pure ptrace to seccomp-unotify and activates the re-exec path.  Until then, the flag that selects it is an error to give.
 func shimMain() {
 	fmt.Fprintf(os.Stderr, "simulacra: shim path reached unexpectedly\n")
 	os.Exit(125)

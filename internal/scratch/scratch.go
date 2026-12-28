@@ -38,7 +38,7 @@ func Hold(dir string) (release func(), err error) {
 		f.Close() //nolint:errcheck // what could not be locked is not kept
 		return nil, err
 	}
-	if _, err := f.WriteString(held); err != nil { // coverage exception: a write of a few bytes fails only for a full disk
+	if _, err := f.WriteString(held); err != nil {
 		f.Close() //nolint:errcheck // as above
 		return nil, err
 	}
@@ -64,13 +64,7 @@ type host struct {
 
 func osHost() host {
 	return host{
-		mounts: func() ([]string, error) {
-			table, err := os.ReadFile("/proc/self/mountinfo")
-			if err != nil {
-				return nil, err
-			}
-			return mountPoints(table), nil
-		},
+		mounts: func() ([]string, error) { return readMountPoints("/proc/self/mountinfo") },
 		unmount: func(target string) error {
 			// ISOLATION: unmount of a tmpfs that a supervisor which is gone mounted (the mount backend).
 			// Checked against: the isolation invariant -- the mount table is shared, and only the mounts that a supervisor made are taken out of it.
@@ -168,6 +162,15 @@ func under(table []string, dir string) []string {
 	}
 	sort.Slice(out, func(i, j int) bool { return len(out[i]) > len(out[j]) })
 	return out
+}
+
+// readMountPoints reads the mount points that the mountinfo file at path lists.
+func readMountPoints(path string) ([]string, error) {
+	table, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return mountPoints(table), nil
 }
 
 // mountPoints reads the mount points from the text of a mountinfo file: the fifth field of each line, with the characters that it escapes (a space is \040) as they were.

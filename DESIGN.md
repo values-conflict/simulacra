@@ -217,7 +217,7 @@ Guest exit code is propagated directly.  Simulacra-specific errors use 125 (conf
 
 - **2**: watchdog: B_pid goroutine stall detected (dispatchCh backs up because a B_pid goroutine stopped processing events, freezing that guest).  Same mechanism as code 1: the watchdog wraps the stall in `simulation.ErrWatchdogStalled` and returns it from `Run` rather than calling `os.Exit` itself; `main.go` maps it to `os.Exit(2)`.  See §Core Architecture -- Watchdog for the full specification.  **Ambiguity:** same as code 1 -- known limitation.
 
-Exit codes 0 and 3-124 and 128+ come from the guest process propagated directly.  Exit codes 1, 2, 125, 126, 127 are supervisor-controlled.
+Exit codes 0 and 3-124 and 128+ come from the guest process propagated directly.  Exit codes 1, 2, 125, 126, 127 are supervisor-controlled.  `runFailure` in `main.go` maps `ErrSupervisorCrashed` to 1, `ErrWatchdogStalled` to 2, a guest that is not found to 127 and one that may not be run to 126.  A guest killed by a signal ends simulacra with the same signal (with no core dump), or with 128 plus the signal where that signal cannot be raised against simulacra, which has it blocked.
 
 **Ambiguity for 125/126/127:** if a guest successfully starts and then exits with one of these codes, the caller cannot distinguish it from a simulacra startup error -- less likely in practice (these codes are conventionally used by shell-like programs).
 
