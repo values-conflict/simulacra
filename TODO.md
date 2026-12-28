@@ -40,6 +40,9 @@
 - (Phase 5) the `--unknown-syscall=enosys` and `enosys+log` policies cannot run a dynamic guest until the census classifies the plain calls (`read` is unclassified, and the loader's own reads are refused), so the flag's help says so; the policies are for when the census is done
   - see PHASES.md, Phase 5
 
+- (Phase 6) `Process.SigHandler` answers `SigDFL` for every signal, so the `SigIgn` branch of `handleSignalDelivery` carries a coverage exception until `rt_sigaction` is tracked; remove it then, and add a guest that ignores a signal that is sent to it
+  - see PHASES.md, Phase 6
+
 - (Phase 5) `SECCOMP_IOCTL_NOTIF_ADDFD` cannot substitute the path of an `open` under `FLAG_CONTINUE` -- keep a `ptrace` stop on syscalls whose paths are substituted?  (The Phase 3 half of this, how a guest gets a descriptor the supervisor holds, is settled: see PHASES.md, Phase 3.)
   - injection could not serve `chdir`, `statfs`, or the extended attribute calls, whose paths are substituted too
   - see PHASES.md, Phase 5 → "Blocking decisions"

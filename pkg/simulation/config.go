@@ -72,7 +72,7 @@ type Config struct {
 	// Signals, when set, carries signals the embedding process has received, which are proxied to the initial guest process while the simulation runs.  Keyboard and window signals that the controlling terminal has already sent that process itself are not repeated.  The zero value proxies none.
 	Signals <-chan os.Signal
 
-	// Workdir is the guest's initial working directory as a VIRTUAL path (the --workdir flag).  The empty string (default) leaves the host working directory in place.  Resolved through the VFS at exec time; a path that does not resolve is a startup error.
+	// Workdir is the guest's initial working directory as a VIRTUAL path (the --workdir flag).  The empty string (default) leaves the host working directory in place.  Resolved through the VFS at exec time; a path that does not resolve is kept as named, with a warning, and getcwd answers ENOENT as it does for a directory that was removed.
 	Workdir string
 
 	// TODO ExtraOptions -- escape hatch for plugin-contributed construction-time options; no concrete use case yet

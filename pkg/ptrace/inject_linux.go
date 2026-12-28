@@ -128,7 +128,7 @@ func (s *supervisor) unblockSignals(hostPID int, thread *simulation.TracedThread
 	}
 	thread.SigmaskSaved = false
 	mask := thread.SavedSigmask
-	if err := s.sigmask(unix.PTRACE_SETSIGMASK, hostPID, &mask); err != nil && !errors.Is(err, syscall.ESRCH) { // coverage exception: only a task that is gone gives an error
+	if err := s.sigmask(unix.PTRACE_SETSIGMASK, hostPID, &mask); err != nil && !errors.Is(err, syscall.ESRCH) { // ESRCH: gone
 		slog.Error("cannot put a task's signal mask back", "pid", hostPID, "err", err)
 	}
 }
@@ -226,7 +226,7 @@ const commLen = 15
 
 // commCall gives a new image the task name its guest path implies, where the kernel took one from the path the supervisor substituted.
 func (s *supervisor) commCall(hostPID int, proc *simulation.Process, name string) injectedCall {
-	var restore func() error
+	restore := func() error { return nil }
 	failed := func(err error) {
 		slog.Debug("cannot set the task name", "pid", proc.VirtualPID(), "name", name, "err", err)
 	}

@@ -152,6 +152,154 @@ int main(void) {
 	return 0;
 }
 `},
+	{"signals while calls are made for the task", `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t ticks, interrupts;
+static void on_usr1(int sig) { interrupts++; }
+/* the timer stops itself after a number of ticks, which they are counted in and not in time: a supervisor that is slower than the timer (a machine that is busy) would otherwise be given signals for ever, and the guest would not go on */
+static void on_alarm(int sig) {
+	if (++ticks >= 100) {
+		struct itimerval off = {{0, 0}, {0, 0}};
+		setitimer(ITIMER_REAL, &off, 0);
+	}
+}
+
+static int fds[2];
+static pthread_t main_thread;
+
+static void *sender(void *arg) {
+	usleep(5000);
+	pthread_kill(main_thread, SIGUSR1); /* interrupts the read that the main thread is blocked in */
+	usleep(5000);
+	if (write(fds[1], "x", 1) != 1) _exit(3);
+	return 0;
+}
+
+int main(void) {
+	struct sigaction sa = {0};
+	sa.sa_handler = on_alarm;
+	sa.sa_flags = SA_RESTART;
+	sigaction(SIGALRM, &sa, 0);
+	sa.sa_handler = on_usr1;
+	sa.sa_flags = 0; /* no restart: the read comes back with EINTR */
+	sigaction(SIGUSR1, &sa, 0);
+	if (pipe(fds) != 0) _exit(4);
+	main_thread = pthread_self();
+
+	/* signals at a few hundred microseconds, taken while the supervisor makes calls in the task of its own for each open of a file of the tmpfs (the task is rewound onto its syscall instruction, with its signals blocked for as long as that takes) */
+	struct itimerval timer = {{0, 300}, {0, 300}};
+	setitimer(ITIMER_REAL, &timer, 0);
+	for (int i = 0; i < 12; i++) {
+		int fd = open("/mnt/s", O_CREAT | O_RDWR, 0600);
+		if (fd >= 0) {
+			if (write(fd, "y", 1) != 1) _exit(5);
+			close(fd);
+		}
+	}
+
+	/* a read that blocks, is interrupted by a signal that a thread sends, and then waits for the byte that the thread writes */
+	pthread_t thread;
+	if (pthread_create(&thread, 0, sender, 0) != 0) _exit(6);
+	char c;
+	while (read(fds[0], &c, 1) < 0 && errno == EINTR) {}
+
+	/* and one that the kernel restarts after every tick of the timer, until a second thread writes */
+	if (pthread_join(thread, 0) != 0) _exit(7);
+	pthread_t again;
+	if (pthread_create(&again, 0, sender, 0) != 0) _exit(8);
+	while (read(fds[0], &c, 1) < 0 && errno == EINTR) {}
+	pthread_join(again, 0);
+
+	struct itimerval off = {{0, 0}, {0, 0}};
+	setitimer(ITIMER_REAL, &off, 0);
+	return 0;
+}
+`},
+	{"vfork, exec from a thread, exit_group from a thread, and wait4", `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int fds[2];
+
+static void *execer(void *arg) {
+	execl("/bin/true", "true", (char *)0);
+	_exit(127);
+}
+
+static void *blocked(void *arg) {
+	char c;
+	while (read(fds[0], &c, 1) < 0 && errno == EINTR) {}
+	return 0;
+}
+
+static void *group_exit(void *arg) {
+	usleep(3000);
+	syscall(SYS_exit_group, 0);
+	return 0;
+}
+
+int main(void) {
+	/* a process that shares its parent's memory until it execs, and a parent that is held until it does */
+	pid_t child = vfork();
+	if (child == 0) {
+		execl("/bin/true", "true", (char *)0);
+		_exit(127);
+	}
+	int status;
+	if (child > 0) waitpid(child, &status, 0);
+
+	/* a thread that is not the leader execs: the leader is gone and the thread has its ID */
+	child = fork();
+	if (child == 0) {
+		pthread_t thread;
+		if (pthread_create(&thread, 0, execer, 0) != 0) _exit(3);
+		for (;;) pause();
+	}
+	if (child > 0) waitpid(child, &status, 0);
+
+	/* a group that is ended by one of its threads while the others are blocked in a call */
+	if (pipe(fds) != 0) _exit(4);
+	child = fork();
+	if (child == 0) {
+		pthread_t a, b, c;
+		pthread_create(&a, 0, blocked, 0);
+		pthread_create(&b, 0, blocked, 0);
+		pthread_create(&c, 0, group_exit, 0);
+		blocked(0);
+		_exit(5); /* not reached: the group ends first */
+	}
+	if (child > 0) waitpid(child, &status, 0);
+
+	/* children that are waited for in every way: any, by ID, without waiting, with the usage, and one that is killed */
+	pid_t first = fork();
+	if (first == 0) _exit(7);
+	pid_t second = fork();
+	if (second == 0) {
+		for (;;) pause();
+	}
+	struct rusage usage;
+	wait4(first, &status, 0, &usage);
+	waitpid(second, &status, WNOHANG);
+	kill(second, SIGKILL);
+	siginfo_t info;
+	waitid(P_PID, second, &info, WEXITED);
+	wait4(-1, &status, WNOHANG, 0);
+	return 0; /* what each call answered is no matter: a child that the sweep killed is not the one that was waited for */
+}
+`},
 }
 
 // sweepBudget is how long the runs of one guest may take, which is all of them where the machine is fast: `-sweep.budget=10m` is for finding what a few seconds do not.
@@ -296,7 +444,9 @@ func TestAnyRequestThatFailsTheRunEnds(t *testing.T) {
 				run := func(at int64) (*simulation.RunResult, time.Duration, error) {
 					asked.Store(0)
 					target.Store(at)
-					rt := supervisor.New(tmpfsConfig())
+					cfg := tmpfsConfig()
+					cfg.Ulimits = []simulation.UlimitEntry{{Resource: simulation.RLIMIT_CORE}} // a guest that is run with its memory refused may crash, and leave a file of it in the directory of the test
+					rt := supervisor.New(cfg)
 					defer rt.Close()
 					type ended struct {
 						result *simulation.RunResult

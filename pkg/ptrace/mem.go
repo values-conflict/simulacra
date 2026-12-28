@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -26,7 +27,7 @@ import (
 // readMem/writeMem.
 var (
 	crossMemAttachOnce      sync.Once
-	crossMemAttachAvailable bool
+	crossMemAttachAvailable atomic.Bool
 )
 
 // probeCrossMemAttach reports whether process_vm_readv works on this host,
@@ -34,17 +35,22 @@ var (
 // treated as unavailable -- the goal is robustness, not precise diagnosis.
 func probeCrossMemAttach() bool {
 	crossMemAttachOnce.Do(func() {
-		buf := make([]byte, 1)
-		local := []unix.Iovec{{Base: &buf[0]}}
-		local[0].SetLen(1)
-		remote := []unix.RemoteIovec{{Base: uintptr(unsafe.Pointer(&buf[0])), Len: 1}}
-		_, err := unix.ProcessVMReadv(os.Getpid(), local, remote, 0)
-		crossMemAttachAvailable = err == nil
-		if !crossMemAttachAvailable {
-			slog.Info("process_vm_readv/writev unavailable; falling back to /proc/PID/mem for guest memory access", "err", err)
-		}
+		crossMemAttachAvailable.Store(crossMemAttachWorks(os.Getpid()))
 	})
-	return crossMemAttachAvailable
+	return crossMemAttachAvailable.Load()
+}
+
+// crossMemAttachWorks reports whether process_vm_readv can read a byte of this process's own memory through the process pid (the probe's pid is this process's), and says in the log that the fallback is in use if it cannot.
+func crossMemAttachWorks(pid int) bool {
+	buf := make([]byte, 1)
+	local := []unix.Iovec{{Base: &buf[0]}}
+	local[0].SetLen(1)
+	remote := []unix.RemoteIovec{{Base: uintptr(unsafe.Pointer(&buf[0])), Len: 1}}
+	_, err := unix.ProcessVMReadv(pid, local, remote, 0)
+	if err != nil {
+		slog.Info("process_vm_readv/writev unavailable; falling back to /proc/PID/mem for guest memory access", "err", err)
+	}
+	return err == nil
 }
 
 // readMem reads len(buf) bytes from pid's memory at addr, using
@@ -136,14 +142,8 @@ func readMemProcfs(pid int, addr uintptr, buf []byte) error {
 		return err
 	}
 	defer f.Close()
-	n, err := f.ReadAt(buf, int64(addr))
-	if err != nil {
-		return err
-	}
-	if n != len(buf) {
-		return syscall.EIO
-	}
-	return nil
+	_, err = f.ReadAt(buf, int64(addr)) // a read that comes up short is an error, as for any io.ReaderAt
+	return err
 }
 
 func writeMemProcfs(pid int, addr uintptr, buf []byte) error {
@@ -155,14 +155,8 @@ func writeMemProcfs(pid int, addr uintptr, buf []byte) error {
 		return err
 	}
 	defer f.Close()
-	n, err := f.WriteAt(buf, int64(addr))
-	if err != nil {
-		return err
-	}
-	if n != len(buf) {
-		return syscall.EIO
-	}
-	return nil
+	_, err = f.WriteAt(buf, int64(addr)) // a write that comes up short is an error, as for any io.WriterAt
+	return err
 }
 
 // zeroAuxvSysinfoEhdr walks the stack of a new image to zero AT_SYSINFO_EHDR (33), disabling the vDSO so glibc/musl fall back to the syscall path for clock_gettime -- which the supervisor can then intercept for time virtualization.  The stack is laid out in words of the image's own width: 8 bytes for a 64-bit program, 4 for a 32-bit one.

@@ -51,7 +51,7 @@ func (s *supervisor) adoptStrays() {
 		// ISOLATION: native SIGKILL from the supervisor.
 		// Checked against: the isolation invariant -- only supervised processes are signalled.
 		// Safe because: the task is one that this supervisor traces, which the kernel says by its tracer, and that no handler of the simulation was told of.
-		if err := unix.Tgkill(tgid, tid, unix.SIGKILL); err != nil && err != unix.ESRCH {
+		if err := unix.Tgkill(tgid, tid, unix.SIGKILL); err != nil && err != unix.ESRCH { // coverage exception: the task is one that this supervisor traces, which it may signal (see killGuest), and one that is gone is ESRCH
 			slog.Error("kill a task that no clone event told of", "pid", tid, "err", err)
 		}
 	}
@@ -75,7 +75,7 @@ func (s *supervisor) adoptOrphans(parentTID int) {
 	// Checked against: the supervisor file access rule -- the path is built from a task ID that a ptrace event gave.
 	// Safe because: nothing is modified, and the names listed are only looked at as task IDs, each of them checked to be a task of ours.
 	entries, err := os.ReadDir("/proc/" + strconv.Itoa(tgid) + "/task")
-	if err != nil {
+	if err != nil { // coverage exception: the status of the process was read a moment ago, so its tasks are gone only if it was reaped in between
 		return
 	}
 	for _, entry := range entries {

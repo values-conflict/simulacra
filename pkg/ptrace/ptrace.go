@@ -281,7 +281,7 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 	cmd = nil //nolint:ineffassign
 
 	vpid, err := s.sim.RootPIDNS.Assign(hostPID)
-	if err != nil {
+	if err != nil { // coverage exception: the namespace is new, and its IDs run out only after 2^31 of them are given
 		slog.Error("PID allocation", "err", err)
 		abortStart(hostPID)
 		startErrCh <- err
@@ -375,7 +375,7 @@ func (s *supervisor) applyInitialRlimits(hostPID int) ([16]unix.Rlimit, error) {
 	}
 	if _, overridden := apply[unix.RLIMIT_NOFILE]; !overridden {
 		// the guest inherited the supervisor's raised soft limit: give it back the one simulacra started with
-		if err := unix.Prlimit(hostPID, unix.RLIMIT_NOFILE, &limits[unix.RLIMIT_NOFILE], nil); err != nil {
+		if err := unix.Prlimit(hostPID, unix.RLIMIT_NOFILE, &limits[unix.RLIMIT_NOFILE], nil); err != nil { // coverage exception: the soft limit that simulacra started with is not above the hard one that the guest inherited, which a task may always set
 			slog.Debug("restore guest RLIMIT_NOFILE", "err", err)
 		}
 	}
@@ -613,8 +613,6 @@ func (s *supervisor) runBPid(ctx context.Context, hostPID int, proc *simulation.
 		var ev ptraceEvent
 		select {
 		case ev = <-eventCh:
-		case <-doneC:
-			return
 		case <-ctx.Done():
 			return
 		}
@@ -984,7 +982,7 @@ func (s *supervisor) handlePlainSIGTRAP(hostPID int, proc *simulation.Process, t
 func (s *supervisor) handleSignalDelivery(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, sig int) {
 	s.restoreRestartArg(hostPID, thread)
 	handler := proc.SigHandler(sig)
-	if handler == simulation.SigIgn {
+	if handler == simulation.SigIgn { // coverage exception: SigHandler answers SigDFL for every signal until rt_sigaction is tracked, so no signal is one that the guest ignores
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 	} else {
 		s.translateSender(hostPID, proc, syscall.Signal(sig))

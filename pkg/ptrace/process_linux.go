@@ -38,7 +38,12 @@ func tracedByUs(hostTID int) bool {
 	if err != nil {
 		return true
 	}
-	for line := range strings.Lines(string(data)) {
+	return tracerIsOurs(string(data))
+}
+
+// tracerIsOurs reports whether the status of a task, as /proc gives it, names a thread of this process as the task's tracer.  It is true where the status does not say who the tracer is, as it is for a task that cannot be told about, and false for one that has no tracer.
+func tracerIsOurs(status string) bool {
+	for line := range strings.Lines(status) {
 		if rest, ok := strings.CutPrefix(line, "TracerPid:"); ok {
 			tracer := strings.TrimSpace(rest)
 			if _, err := strconv.Atoi(tracer); err != nil {
@@ -111,7 +116,7 @@ func (s *supervisor) handleForkClone(ctx context.Context, parentHostPID int, pro
 
 	ns := s.sim.RootPIDNS
 	vid, err := ns.Assign(childHostPID)
-	if err != nil {
+	if err != nil { // coverage exception: the IDs of a namespace run out only after 2^31 of them are given, which no test of a run that ends could make
 		slog.Error("PID exhausted at fork", "err", err)
 		s.ptraceSyscall(parentHostPID, 0) //nolint:errcheck
 		return
@@ -210,7 +215,7 @@ func (s *supervisor) killGuest(hostPID int) {
 	// ISOLATION: native SIGKILL from the supervisor.
 	// Checked against: the isolation invariant -- only supervised processes are signalled.
 	// Safe because: hostPID comes from the simulation's own process table, and is signalled only if the kernel says that this supervisor traces it.
-	if err := signalTraced(hostPID, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+	if err := signalTraced(hostPID, syscall.SIGKILL); err != nil && err != syscall.ESRCH { // coverage exception: a task that this supervisor traces is one that it may signal (a tracer without privilege does not give a traced program the set-user-ID bit, so the task has not changed user), and a task that is gone is ESRCH
 		slog.Error("kill guest process", "pid", hostPID, "err", err)
 	}
 }
