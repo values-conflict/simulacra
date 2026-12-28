@@ -181,7 +181,7 @@ func (s *dirStore) make(rel string, mode, uid, gid uint32, rdev uint64, create f
 			return err
 		}
 		st, err := s.stat(rel)
-		if err != nil { // coverage exception: it was made a moment ago
+		if err != nil {
 			return err
 		}
 		st = s.giveTo(rel, st, uid, gid)
@@ -531,7 +531,7 @@ func (s *dirStore) change(rel string, set func(m *meta), real func(m meta) error
 			})
 		}
 		before, err := s.stat(rel)
-		if err != nil { // coverage exception: the entry was found a moment ago
+		if err != nil {
 			return err
 		}
 		// a file that is not the supervisor's user's is not the host's to give a mode (the kernel would refuse): what the guest sees of it is the record's
@@ -547,7 +547,7 @@ func (s *dirStore) change(rel string, set func(m *meta), real func(m meta) error
 			}
 		}
 		st, err := s.stat(rel)
-		if err != nil { // coverage exception: it was there a moment ago
+		if err != nil {
 			return err
 		}
 		key := s.recordPath(rel, hit)

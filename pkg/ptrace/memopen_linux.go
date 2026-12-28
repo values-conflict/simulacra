@@ -231,11 +231,9 @@ func (s *supervisor) handOverCalls(in *injection, memfd uintptr, flags int32, tg
 	}
 	if err != nil {
 		slog.Error("cannot listen for the descriptors of in-memory files", "err", err)
+		// calls of which none is to run are not started, and the guest's syscall, which has been answered with 0 already, would then be the descriptor 0 that nothing was given (its standard input, to close); one harmless call runs, so that the syscall is failed in its finish as the failure of any other call fails it
 		return []injectedCall{{
-			prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) { return 0, [6]uint64{}, false },
-			finish:  func(int64) {},
-		}, {
-			prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) { return 0, [6]uint64{}, false },
+			prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) { return unix.SYS_GETPID, [6]uint64{}, true },
 			finish:  func(int64) { die(syscall.EIO) },
 		}}
 	}
@@ -282,9 +280,6 @@ func (s *supervisor) handOverCalls(in *injection, memfd uintptr, flags int32, tg
 			return unix.SYS_SOCKET, [6]uint64{unix.AF_UNIX, unix.SOCK_STREAM | unix.SOCK_CLOEXEC, 0}, true
 		},
 		finish: func(result int64) {
-			if failed {
-				return
-			}
 			if result < 0 {
 				die(syscall.Errno(-result))
 				return
@@ -302,9 +297,6 @@ func (s *supervisor) handOverCalls(in *injection, memfd uintptr, flags int32, tg
 			return unix.SYS_CONNECT, [6]uint64{uint64(sock), uint64(page + memAddrOffset), uint64(addrLen)}, true
 		},
 		finish: func(result int64) {
-			if failed {
-				return
-			}
 			if result < 0 {
 				die(syscall.Errno(-result))
 				return
@@ -332,9 +324,6 @@ func (s *supervisor) handOverCalls(in *injection, memfd uintptr, flags int32, tg
 			return unix.SYS_RECVMSG, [6]uint64{uint64(sock), uint64(page + memHeaderOffset), recvFlags}, true
 		},
 		finish: func(result int64) {
-			if failed {
-				return
-			}
 			var control [memControlSize]byte
 			if result < 0 || s.readMem(tid, page+memControlOffset, control[:]) != nil {
 				die(syscall.EIO)
@@ -362,9 +351,6 @@ func (s *supervisor) handOverCalls(in *injection, memfd uintptr, flags int32, tg
 			return unix.SYS_DUP3, [6]uint64{uint64(received), uint64(sock), dupFlags}, true
 		},
 		finish: func(result int64) {
-			if failed {
-				return
-			}
 			if result < 0 {
 				die(syscall.EIO)
 				return
@@ -466,7 +452,7 @@ func (s *supervisor) copyUpForWrite(ctx *simulation.SyscallCtx, r *vfs.Resolved,
 		return nil, vfs.ErrnoOf(err)
 	}
 	copied, err := ctx.Sim.VFS.Resolve(vpath, opts)
-	if err != nil {
+	if err != nil { // coverage exception: the name was found and copied up a moment ago, and another task removing it in between is a race with a window of microseconds that no test can arrange
 		return nil, vfs.ErrnoOf(err)
 	}
 	return copied, 0

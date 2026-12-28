@@ -118,7 +118,7 @@ func (b *backingStore) fifo() (string, error) {
 	// ISOLATION: mkfifo of a name the supervisor chose, in its own directory.
 	// Checked against: the supervisor file access rule -- the name is the store's own counter, not the guest's.
 	// Safe because: a FIFO holds no data, and it is only opened by a guest that the tree's permissions let open it.
-	if err := unix.Mkfifo(p, 0o600); err != nil { // coverage exception: a name the store just made is free, so only the disk can fail it
+	if err := unix.Mkfifo(p, 0o600); err != nil {
 		return "", err
 	}
 	return p, nil
@@ -167,10 +167,10 @@ func (b *backingStore) memoryProgram(tree *mem.Backend, rel string, info mem.Inf
 		switch {
 		case errors.Is(err, unix.EACCES), errors.Is(err, unix.EPERM), errors.Is(err, unix.ENOSYS), errors.Is(err, unix.EINVAL):
 			return "", nil, errNoMemoryPrograms
-		case err != nil: // coverage exception: the kernel is out of memory or of descriptors
+		case err != nil:
 			return "", nil, err
 		}
-		if err := copyFile(fdWriter(fd), h); err != nil { // coverage exception: as for a copy on disk
+		if err := copyFile(fdWriter(fd), h); err != nil {
 			unix.Close(fd) //nolint:errcheck // it was not made
 			return "", nil, err
 		}
@@ -197,7 +197,7 @@ func (b *backingStore) memoryProgram(tree *mem.Backend, rel string, info mem.Inf
 	switch {
 	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.EACCES), errors.Is(err, unix.EPERM):
 		return "", nil, errNoMemoryPrograms // no /proc to open it by
-	case err != nil: // coverage exception: out of descriptors
+	case err != nil:
 		return "", nil, err
 	}
 	return "/proc/self/fd/" + strconv.Itoa(fd), os.NewFile(uintptr(fd), "program"), nil
@@ -213,14 +213,14 @@ func copyFile(w io.Writer, h *mem.Handle) error {
 	buf := make([]byte, 128<<10)
 	for off := int64(0); ; {
 		n, rerr := h.ReadAt(buf, off)
-		if _, werr := w.Write(buf[:n]); werr != nil { // coverage exception: a full disk, which no test is to fill
+		if _, werr := w.Write(buf[:n]); werr != nil {
 			return werr
 		}
 		off += int64(n)
 		if errors.Is(rerr, io.EOF) {
 			return nil
 		}
-		if rerr != nil { // coverage exception: the anonymous file of a tree does not fail to be read
+		if rerr != nil {
 			return rerr
 		}
 	}
@@ -246,15 +246,15 @@ func (b *backingStore) diskProgram(tree *mem.Backend, rel string, info mem.Info)
 	// Checked against: the supervisor file access rule -- the name is the store's own counter, and what is copied into it is a file of the tree that the guest was allowed to run.
 	// Safe because: it is made with mode 0700 in a directory of mode 0700 that holds only what the supervisor made, and it goes with the supervisor, which removes the directory.
 	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o700)
-	if err != nil { // coverage exception: as for the FIFO's
+	if err != nil {
 		return "", err
 	}
-	if err := copyFile(f, h); err != nil { // coverage exception: as above
+	if err := copyFile(f, h); err != nil {
 		f.Close()    //nolint:errcheck // the copy failed
 		os.Remove(p) //nolint:errcheck // and is not left
 		return "", err
 	}
-	if err := f.Close(); err != nil { // coverage exception: a close of a file written with no error
+	if err := f.Close(); err != nil {
 		os.Remove(p) //nolint:errcheck
 		return "", err
 	}

@@ -299,7 +299,7 @@ func (v *VirtualFS) Close() error {
 	var first error
 	for _, m := range v.mounts {
 		for _, l := range m.Layers {
-			if err := l.close(); err != nil && first == nil { // coverage exception: closing an os.Root never fails today
+			if err := l.close(); err != nil && first == nil {
 				first = err
 			}
 		}

@@ -137,7 +137,7 @@ func (v *VirtualFS) FindEntry(vpath string, opts ResolveOpts) (*WriteEntry, erro
 	if entry.Synthetic && m != nil && m.DevFS != nil && !entry.Magic {
 		return v.findDevEntry(entry, vpath, opts)
 	}
-	if entry.Synthetic || entry.Magic || m == nil { // coverage exception: as in CreateTarget, a guard for an entry of a kind that is not made yet
+	if entry.Synthetic || entry.Magic || m == nil { // a /proc link that the kernel follows is no entry of a layer, and nor is a synthetic one of another kind than /dev's, or one with no mount, which are not made
 		return nil, syscall.EROFS
 	}
 	w, err := writableLayer(m, entry.Layer)
@@ -201,7 +201,7 @@ func (v *VirtualFS) CopyUpEntry(e *WriteEntry, metadataOnly bool) error {
 	if cu, ok := e.Store.(interface {
 		CopyUp(rel string, r *Resolved) error
 	}); ok { // a store that has its own way to make an entry its own
-		if err := cu.CopyUp(e.Rel, r); err != nil { // coverage exception: the store's own copy failed, which only a failing host (EIO, ENOSPC) shows
+		if err := cu.CopyUp(e.Rel, r); err != nil {
 			return err
 		}
 		e.InTree = true
@@ -222,7 +222,7 @@ func (v *VirtualFS) CopyUpEntry(e *WriteEntry, metadataOnly bool) error {
 	if err != nil {
 		return err
 	}
-	if err := e.Store.Adopt(e.Rel, r.Record); err != nil { // coverage exception: the Residual was written a moment ago
+	if err := e.Store.Adopt(e.Rel, r.Record); err != nil {
 		return err
 	}
 	if st, serr := r.StatT(); serr == nil {
@@ -284,7 +284,7 @@ func copyFileUp(tree *mem.Backend, rel string, r *Resolved) (err error) {
 func (v *VirtualFS) RemoveEntry(e *WriteEntry) error {
 	if e.Below {
 		if e.Mem != nil { // a tree's whiteout is a node of its own, which has to have a directory to be in
-			if err := v.copyUpDirs(e.Mount, e.Store, e.Layer, path.Dir(e.Rel)); err != nil { // coverage exception: the directory the entry is in was found a moment ago
+			if err := v.copyUpDirs(e.Mount, e.Store, e.Layer, path.Dir(e.Rel)); err != nil {
 				return err
 			}
 		}

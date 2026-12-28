@@ -43,6 +43,12 @@
 - (Phase 6) `Process.SigHandler` answers `SigDFL` for every signal, so the `SigIgn` branch of `handleSignalDelivery` carries a coverage exception until `rt_sigaction` is tracked; remove it then, and add a guest that ignores a signal that is sent to it
   - see PHASES.md, Phase 6
 
+- (Phase 4) serve the extended attributes of a held file with no name from the host file through the pin (`changeNameless`, `xattr_linux.go`) and empty the `stores_held` ledger of the compat test; `devStore.CopyUp` never fails, so it needs no error return
+  - see PHASES.md, Phase 4
+
+- (Phase 5) a guest that sandboxes itself with a seccomp filter that does not allow `socket`, `connect`, `recvmsg`, `dup3` and the call that maps memory cannot open a file of an in-memory tree, which the kernel could let it; the unotify frontend, where `SECCOMP_NOTIF_ADDFD` needs no call in the guest, is the way out
+  - see PHASES.md, Phase 5
+
 - (Phase 5) `SECCOMP_IOCTL_NOTIF_ADDFD` cannot substitute the path of an `open` under `FLAG_CONTINUE` -- keep a `ptrace` stop on syscalls whose paths are substituted?  (The Phase 3 half of this, how a guest gets a descriptor the supervisor holds, is settled: see PHASES.md, Phase 3.)
   - injection could not serve `chdir`, `statfs`, or the extended attribute calls, whose paths are substituted too
   - see PHASES.md, Phase 5 → "Blocking decisions"
