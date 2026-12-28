@@ -128,7 +128,7 @@ func (s *supervisor) isGuestZombie(hostPID int) bool {
 		return false
 	}
 	ppid, err := strconv.Atoi(fields[1])
-	if err != nil {
+	if err != nil { // coverage exception: the kernel writes the parent's ID there as a number
 		return false
 	}
 	_, supervised := s.sim.LoadProcess(ppid)

@@ -38,7 +38,7 @@ func (s *supervisor) handleWait(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		switch pid := int32(ctx.Args[0]); {
 		case pid > 0:
 			setArg(ctx.Thread, regs, 0, waitTarget(ns, simulation.VirtualPID(pid)))
-		case pid < -1:
+		case pid < -1 && pid != math.MinInt32: // the kernel answers ESRCH for INT_MIN, which is no group
 			setArg(ctx.Thread, regs, 0, uint64(uint32(-int32(groupTarget(ns, simulation.VirtualPID(-pid))))))
 		}
 	case unix.SYS_WAITID:

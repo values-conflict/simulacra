@@ -320,7 +320,7 @@ func NewSimulation(cfg Config) (*Simulation, error) {
 // Close releases the Simulation's VFS (all layer backends).
 func (s *Simulation) Close() {
 	if s.VFS != nil {
-		if err := s.VFS.Close(); err != nil {
+		if err := s.VFS.Close(); err != nil { // coverage exception: closing a layer never fails today, as pkg/vfs says where it closes them
 			slog.Warn("closing the layers failed", "err", err)
 		}
 	}

@@ -29,12 +29,17 @@ const (
 
 // flockPIDOffset is where l_pid is in the structure that the lock query cmd of an ABI takes.  A 32-bit ABI's F_GETLK has struct flock of 32-bit offsets, whose l_pid is at 12; the others have 64-bit ones, which i386 packs (l_pid at 20) and the ARM EABI aligns to 8 (24).
 func flockPIDOffset(narrow bool, cmd uint32) uintptr {
+	return flockPIDOffsetFor(narrow, narrowPadsWideArgs, cmd)
+}
+
+// flockPIDOffsetFor is [flockPIDOffset] for a build whose 32-bit ABI aligns its wide arguments as pads says, which is what the one build has of its own.
+func flockPIDOffsetFor(narrow, pads bool, cmd uint32) uintptr {
 	switch {
 	case !narrow:
 		return flockPID
 	case cmd == fGetlk:
 		return 12
-	case narrowPadsWideArgs:
+	case pads:
 		return 24
 	default:
 		return 20
@@ -59,6 +64,9 @@ func (s *supervisor) substituteField(ctx *simulation.SyscallCtx, regs *ptraceReg
 		return
 	}
 	hostID, ok := s.targetTask(simulation.VirtualPID(id))
+	if !ok && ctx.Nr == unix.SYS_CAPSET {
+		hostID, ok = noSuchPID, true // capset refuses a task that is not the caller (EPERM) before it looks for one, so that a number that is none is refused as one that is
+	}
 	if !ok {
 		s.intercept(ctx.Thread, regs, negErrno(syscall.ESRCH))
 		return

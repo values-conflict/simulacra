@@ -98,6 +98,10 @@ func init() {
 		}
 	}, unix.SYS_RECVMSG, unix.SYS_RECVMMSG)
 
+	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+		s.handlePeerCred(ctx)
+	}, unix.SYS_GETSOCKOPT)
+
 	// the address of a unix socket the guest bound in a tree is the name it gave, and not the real one's
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		s.translateName(ctx, 1, 2)

@@ -61,15 +61,11 @@ func applyRlimit(caller, target *simulation.Process, resource int, rl unix.Rlimi
 	if rl.Cur > rl.Max {
 		return syscall.EINVAL
 	}
-	if rl.Max > target.GetRlimit(resource).Max && !caller.Creds().Snapshot().Privileged() && !simulation.UlimitResource(resource).VirtualOnly() {
+	if rl.Max > target.GetRlimit(resource).Max && !caller.Creds().Snapshot().Privileged() {
 		// raising a hard limit takes CAP_SYS_RESOURCE, which the guest has only as virtual root; the native prlimit below would check the supervisor's own capabilities instead, so where the supervisor has it any guest could raise the limit for itself
 		return syscall.EPERM
 	}
-	if simulation.UlimitResource(resource).VirtualOnly() {
-		if rl.Max > target.GetRlimit(resource).Max {
-			return syscall.EPERM // raising a hard limit needs privilege
-		}
-	} else {
+	if !simulation.UlimitResource(resource).VirtualOnly() {
 		// ISOLATION: native prlimit on a guest process.
 		// Checked against: the isolation invariant -- per-process limits reach nothing outside that process (per-user ones are virtual only).
 		// Safe because: target is a supervised process.
@@ -77,7 +73,7 @@ func applyRlimit(caller, target *simulation.Process, resource int, rl unix.Rlimi
 			if errno, ok := err.(syscall.Errno); ok {
 				return errno
 			}
-			return syscall.EPERM
+			return syscall.EPERM // coverage exception: unix.Prlimit fails with an Errno, always
 		}
 	}
 	target.SetRlimit(resource, rl)

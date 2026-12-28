@@ -248,9 +248,9 @@ Every place where the supervisor uses a resource of the host that guests share, 
   - Checked: the path is built from a supervised PID and the descriptor an injected memfd_create just returned, not from guest input.
   - Safe because: the file is the anonymous memfd the supervisor itself created.
 
-- `pkg/ptrace/sockets_linux.go`, `supervisor.hostAddress`: O_PATH open of a resolved socket.
-  - Checked: the path is what the VFS resolved.
-  - Safe because: O_PATH gives no access to the file, and the guest is only pointed at this descriptor for one syscall.
+- `pkg/ptrace/sockets_linux.go`, `supervisor.hostAddress`: a symbolic link to a resolved socket, in the supervisor's own directory.
+  - Checked: the target is what the VFS resolved.
+  - Safe because: the directory is the supervisor's alone (mode 0700) and the link is removed when the syscall is over; the guest's kernel follows it to the socket that was resolved, and asks for the guest's own access to that socket as it does.
 
 - `pkg/ptrace/xattr_linux.go`, `hostXattrNames`: listing the attributes of a resolved file.
   - Checked: the path is what the VFS resolved.

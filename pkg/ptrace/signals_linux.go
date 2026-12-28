@@ -38,9 +38,6 @@ func (s *supervisor) handleKill(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 
 // killMany implements kill(2) for pid 0 (the caller's process group), -1 (everything but the caller and the initial process), and -pgrp, over supervised processes only.  A process group is named by its leader's virtual PID, which becomes the host group ID the kernel keeps for it; the group's members are the supervised processes in it.
 func (s *supervisor) killMany(ctx *simulation.SyscallCtx, pid, sig int) uint64 {
-	if sig < 0 || sig > signalMax {
-		return negErrno(syscall.EINVAL)
-	}
 	caller := ctx.Process.Leader()
 	pgrp := -pid
 	if pid < -1 {
@@ -67,6 +64,9 @@ func (s *supervisor) killMany(ctx *simulation.SyscallCtx, pid, sig int) uint64 {
 		} else if g, err := syscall.Getpgid(target.HostTGID()); err != nil || g != pgrp {
 			continue
 		}
+		if sig < 0 || sig > signalMax { // the kernel looks at the signal as it comes to a process, so that a group with no one in it is ESRCH whatever the signal is
+			return negErrno(syscall.EINVAL)
+		}
 		if sig != 0 {
 			target.QueueSender(sig, caller.VirtualPID())
 		}
@@ -79,8 +79,8 @@ func (s *supervisor) killMany(ctx *simulation.SyscallCtx, pid, sig int) uint64 {
 			result = negErrno(errno)
 		}
 	}
-	if delivered {
-		return 0
+	if delivered || (pid < -1 && s.isGuestZombie(pgrp)) {
+		return 0 // a group whose leader has ended and is not waited for yet is one that a signal is sent to, which has no effect on it
 	}
 	return result
 }

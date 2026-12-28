@@ -7,7 +7,6 @@ package ptrace
 import (
 	"bytes"
 	"encoding/binary"
-	"fmt"
 	"log/slog"
 	"os"
 	"path"
@@ -68,23 +67,24 @@ func (s *supervisor) hostAddress(ctx *simulation.SyscallCtx, regs *ptraceRegs, a
 		return fail(vfs.ErrnoOf(err))
 	case !r.HasAccessPerm(opts.Creds, 0o222):
 		return fail(syscall.EACCES)
-	case r.HostPath == "" && r.Mem != nil:
-		return fail(syscall.ECONNREFUSED) // a file of a tree that is no socket, or a socket that nothing is bound to
-	case r.HostPath == "":
-		return fail(syscall.ENOENT)
+	case r.HostPath == "" || r.HostPath == vfs.MemHostPath:
+		return fail(syscall.ECONNREFUSED) // what is no socket (a file or directory of a tree, a node of the synthetic /dev), or a socket that nothing is bound to
 	case len(r.HostPath) <= sunPathMax:
 		return unixAddress(r.HostPath), true
 	}
-	// too long for an address: name it through a descriptor of the supervisor's, held until the syscall is over
-	// ISOLATION: O_PATH open of a resolved socket.
-	// Checked against: the supervisor file access rule -- the path is what the VFS resolved.
-	// Safe because: O_PATH gives no access to the file, and the guest is only pointed at this descriptor for one syscall.
-	f, err := os.OpenFile(r.HostPath, unix.O_PATH, 0)
-	if err != nil {
+	// too long for an address: name it through a link in the store's directory, which the kernel follows as it does any name (a link's target is not held to what an address holds), kept until the syscall is over.  A path of /proc to a descriptor of the supervisor's is not one that a guest may follow: the supervisor is not dumpable, so that its guests cannot reach into it.
+	link, err := s.backings.path()
+	if err != nil || len(link) > sunPathMax-1 {
+		return fail(syscall.ENAMETOOLONG)
+	}
+	// ISOLATION: a symbolic link to a resolved socket, in the supervisor's own directory.
+	// Checked against: the supervisor file access rule -- the target is what the VFS resolved.
+	// Safe because: the directory is the supervisor's alone (mode 0700) and the link is removed when the syscall is over; the guest's kernel follows it to the socket that was resolved, and asks for the guest's own access to that socket as it does.
+	if err := os.Symlink(r.HostPath, link); err != nil { // coverage exception: the name is new, in a directory that is the supervisor's alone
 		return fail(vfs.ErrnoOf(err))
 	}
-	keepScratch(ctx.Thread, func() { f.Close() }) //nolint:errcheck // nothing was written
-	return unixAddress(fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), f.Fd())), true
+	keepScratch(ctx.Thread, func() { os.Remove(link) }) //nolint:errcheck // a link that is gone is as good
+	return unixAddress(link), true
 }
 
 // bindInTree makes the socket that a bind to a name in a tree is to make, and returns the address the kernel is to bind: the node of the tree is made now, with the host path of a real socket behind it (see backing_linux.go), which the kernel makes of the bind; and if the bind does not succeed the node is taken back.  A name where no tree can make one is refused as a read-only tree is.

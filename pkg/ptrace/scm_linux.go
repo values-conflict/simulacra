@@ -179,3 +179,47 @@ func (s *supervisor) finishRecv(hostPID int, receiver *simulation.Process, addrs
 		}
 	}
 }
+
+// handlePeerCred arms the translation of what getsockopt(SO_PEERCRED) reports of the process at the other end of a socket: the kernel gives its ID and its effective IDs as the host has them, which are none of the guest's.
+func (s *supervisor) handlePeerCred(ctx *simulation.SyscallCtx) {
+	if int32(ctx.Args[1]) != unix.SOL_SOCKET || int32(ctx.Args[2]) != unix.SO_PEERCRED || ctx.Args[3] == 0 || ctx.Args[4] == 0 || ctx.Sim.RootPIDNS.Identity() {
+		return
+	}
+	hostPID, receiver, value, length := ctx.HostPID, ctx.Process, ctx.Args[3], ctx.Args[4]
+	ctx.Thread.OnExit = func(result int64) {
+		if result == 0 {
+			s.finishPeerCred(hostPID, receiver, value, length)
+		}
+	}
+}
+
+// finishPeerCred makes the credentials that the kernel wrote at value virtual: the peer's ID, which reads as zero for a process that is none of the simulation's, and its effective IDs where they are the supervisor's own, which are the peer's (or the caller's own, for a peer outside the simulation).  The kernel writes as much as the length at length takes, which is no more than the three words, and a part of one is left as it is.
+func (s *supervisor) finishPeerCred(hostPID int, receiver *simulation.Process, value, length uintptr) {
+	var told [socklenSize]byte
+	if s.readMem(hostPID, length, told[:]) != nil {
+		return
+	}
+	n := min(int(binary.LittleEndian.Uint32(told[:])), ucredSize)
+	n -= n % 4 // whole words
+	if n < 4 {
+		return
+	}
+	cred := make([]byte, n)
+	if s.readMem(hostPID, value, cred) != nil {
+		return
+	}
+	ns := s.sim.RootPIDNS
+	vpid, _ := ns.VirtualID(int(int32(binary.LittleEndian.Uint32(cred))))
+	c := receiver.Creds().Snapshot()
+	if peer, ok := ns.Lookup(vpid); ok {
+		c = peer.Creds().Snapshot()
+	}
+	binary.LittleEndian.PutUint32(cred, uint32(vpid))
+	if n >= 8 && binary.LittleEndian.Uint32(cred[4:]) == uint32(os.Geteuid()) {
+		binary.LittleEndian.PutUint32(cred[4:], c.EUID)
+	}
+	if n >= 12 && binary.LittleEndian.Uint32(cred[8:]) == uint32(os.Getegid()) {
+		binary.LittleEndian.PutUint32(cred[8:], c.EGID)
+	}
+	s.writeMem(hostPID, value, cred) //nolint:errcheck // a guest that can no longer be written to is gone
+}
