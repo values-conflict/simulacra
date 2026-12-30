@@ -72,6 +72,11 @@ var knownDifferences = map[string]map[string]map[string]string{
 		"in-memory":       inBoth(),
 		"directory-layer": without(inBoth(), "fstat-dir-removed"), // a directory of a directory layer has a host directory to ask
 	},
+	// an unnamed file of a directory that is not written: a user is refused by the directory's mode, as the kernel does, and a root is not, so that what is left is the answer of a directory (EOPNOTSUPP) where the kernel makes the file
+	"opens": {
+		"directory-layer": tmpfileOfRoot(),
+		"bare":            tmpfileOfRoot(),
+	},
 	// what the supervisor answers of an address whatever it is
 	"badptr": {
 		"in-memory":       badAddressDifferences(true),
@@ -111,6 +116,13 @@ func onlyRoot(m map[string]string) map[string]string {
 		return nil
 	}
 	return m
+}
+
+// tmpfileOfRoot is the difference that only a root has in an open of an unnamed file: the directory that is not written is one that a root may write to, where a layer of directories answers EOPNOTSUPP to every such open.
+func tmpfileOfRoot() map[string]string {
+	return onlyRoot(map[string]string{
+		"tmpfile-in-a-directory-that-is-not-written": "a directory that is not written is written by a root, and a directory layer, which is the host's own directory in a bare run, is answered EOPNOTSUPP for an unnamed file whoever asks; a user is refused by the directory's mode before that",
+	})
 }
 
 // deviceNodes is why a bare run does not make a device node, which the host does for a root: a device is an identity that only a record can keep for a file, and a bare run keeps none.

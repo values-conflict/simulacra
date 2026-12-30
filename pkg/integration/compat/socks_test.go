@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -90,8 +91,29 @@ func init() {
 		})
 	}
 	knownDifferences["socks_sock"] = sockets
-	knownDifferences["socks_proc"] = everywhere(map[string]string{
+	knownDifferences["socks_proc"] = everywhere(merge(map[string]string{
 		"setown-ex-the-group": groupOwner,
 		"setown-the-group":    groupOwner,
-	})
+	}, rootWithoutResourceLimits()))
+}
+
+// rootWithoutResourceLimits is the difference that a root without CAP_SYS_RESOURCE has, which is what a container's root is: the host refuses it a raise of a hard limit (EPERM), where a virtual root raises the limit that is the guest's own, which no process outside the simulation can see.
+func rootWithoutResourceLimits() map[string]string {
+	if os.Getuid() != 0 {
+		return nil
+	}
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return nil
+	}
+	for _, line := range strings.Split(string(status), "\n") {
+		if caps, ok := strings.CutPrefix(line, "CapEff:"); ok {
+			effective, err := strconv.ParseUint(strings.TrimSpace(caps), 16, 64)
+			if err != nil || effective&(1<<24) != 0 { // CAP_SYS_RESOURCE
+				return nil
+			}
+			return map[string]string{"setrlimit-nproc-raise-the-hard-limit": "a virtual root raises a hard limit that the host refuses to a root without CAP_SYS_RESOURCE (EPERM): the limit is the guest's own, which is raised without touching the supervisor's"}
+		}
+	}
+	return nil
 }

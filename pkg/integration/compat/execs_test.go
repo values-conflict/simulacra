@@ -31,13 +31,14 @@ func init() {
 			"deep-relative-stat":        execsDeepName,
 			"deep-relative-near-create": "the host's path to a file of a directory layer is the layer's directory and the guest's path, which is longer than PATH_MAX for a name that is not (ENAMETOOLONG)",
 		}),
-		"bare": merge(execsInAllLayers(), map[string]string{
+		"bare": merge(merge(execsInAllLayers(), unlessRoot(map[string]string{ // a root reads a program that has only the execute bit, as the supervisor does when it is root
 			"elf-exec-only":                execsUnreadable,
 			"script-exec-only":             execsUnreadable,
 			"script-interpreter-exec-only": execsUnreadable,
 			"loader-exec-only":             execsUnreadable,
-			"deep-relative-create":         execsDeepName,
-			"deep-relative-stat":           execsDeepName,
+		})), map[string]string{
+			"deep-relative-create": execsDeepName,
+			"deep-relative-stat":   execsDeepName,
 		}),
 	}
 }

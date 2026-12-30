@@ -40,7 +40,11 @@ int main(int argc, char **argv) {
 	T("linkat-follow-dangling", linkat(AT_FDCWD, "dang", AT_FDCWD, "f3b", AT_SYMLINK_FOLLOW));
 	T("linkat-follow-bad-name-address", syscall(SYS_linkat, AT_FDCWD, (void *)1, AT_FDCWD, "f3c", AT_SYMLINK_FOLLOW));
 	T("linkat-follow-the-working-directory", linkat(AT_FDCWD, "/proc/self/cwd", AT_FDCWD, "f4", AT_SYMLINK_FOLLOW));
-	T("linkat-follow-the-root-of-the-process", linkat(AT_FDCWD, "/proc/self/root", AT_FDCWD, "f4b", AT_SYMLINK_FOLLOW));
+	/* the root is a directory, which is refused: with EXDEV where the name is on another mount than the root (a runner that keeps its scratch directory on one of its own), where the kernel looks at the mounts first, and with EPERM where it is not */
+	errno = 0;
+	long root_link = linkat(AT_FDCWD, "/proc/self/root", AT_FDCWD, "f4b", AT_SYMLINK_FOLLOW);
+	if (root_link < 0 && (errno == EPERM || errno == EXDEV)) printf("linkat-follow-the-root-of-the-process: refused\n");
+	else printf("linkat-follow-the-root-of-the-process: %s\n", root_link < 0 ? errname(errno) : "ok");
 	T("linkat-follow-a-namespace", linkat(AT_FDCWD, "/proc/self/ns/mnt", AT_FDCWD, "f4c", AT_SYMLINK_FOLLOW));
 
 	/* the link of a descriptor, to a name that may not be made */

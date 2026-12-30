@@ -9,7 +9,9 @@ static void attr(const char *label, int fd, const char *name) {
 	else printf("%s: %zd \"%s\"\n", label, n, buf);
 }
 
-/* the user.* names that the file has, in the order the list gives them, which both kernels give by when they were made */
+static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+/* the user.* names that the file has, in name order: the order of the list is the file system's own (a tmpfs gives the newest first, others the order they were made in) */
 static void names(const char *label, int fd) {
 	char buf[1024];
 	ssize_t n = flistxattr(fd, buf, sizeof buf);
@@ -17,9 +19,13 @@ static void names(const char *label, int fd) {
 		printf("%s: %s\n", label, errname(errno));
 		return;
 	}
+	char *list[64];
+	int count = 0;
+	for (char *p = buf; p < buf + n && count < 64; p += strlen(p) + 1)
+		if (!strncmp(p, "user.", 5)) list[count++] = p;
+	qsort(list, count, sizeof list[0], by_name);
 	printf("%s: [", label);
-	for (char *p = buf; p < buf + n; p += strlen(p) + 1)
-		if (!strncmp(p, "user.", 5)) printf(" %s", p);
+	for (int i = 0; i < count; i++) printf(" %s", list[i]);
 	printf(" ]\n");
 }
 

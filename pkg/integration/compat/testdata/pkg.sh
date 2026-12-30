@@ -6,10 +6,10 @@ export LC_ALL=C
 e() {
 	label=$1
 	shift
-	# what a command prints and what it says of itself are kept apart: dpkg runs the hooks that its host has (needrestart's, on a runner), whose messages and dpkg's own are written to one pipe by different processes, and where each piece falls in it is the order they were scheduled in
+	# what a command prints and what it says of itself are kept apart: dpkg runs the hooks that its host has (needrestart's, on a runner), whose messages and dpkg's own are written to one pipe by different processes, and where each piece falls in it is the order they were scheduled in, which is why what it says of itself is sorted by line, and what needrestart's hook says of its own directory under /run, which a user may not make and which is the host's and no part of what the package tools do, is left out
 	"$@" > .out 2> .err
 	rc=$?
-	printf '%s: rc=%s out=%s err=%s\n' "$label" "$rc" "$(tr '\n' '|' < .out | sed "s|$root|ROOT|g")" "$(tr '\n' '|' < .err | sed "s|$root|ROOT|g")"
+	printf '%s: rc=%s out=%s err=%s\n' "$label" "$rc" "$(tr '\n' '|' < .out | sed "s|$root|ROOT|g")" "$(sort < .err | grep -v -e "^mkdir: Permission denied\$" -e "^touch: cannot touch .*/run/needrestart/" | tr '\n' '|' | sed "s|$root|ROOT|g")"
 	rm -f .out .err
 }
 

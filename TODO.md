@@ -55,6 +55,8 @@
 - (Phase 5) `linkat` with `AT_EMPTY_PATH` by a caller that is not privileged answers `ENOENT`, which is the rule before kernel 6.6; since then the kernel links when the descriptor was opened with the caller's own credentials.  Decided on 2026-12-28: the rule follows the virtual kernel version once `--kernel-version` exists (6.6 and later link, earlier answers `ENOENT`, and a default version is the host's, so a guest gets the answer of the kernel it runs on), and until then the old rule stays.  What it needs: the credentials that opened a descriptor, kept in its `FDEntry` (one that arrived by `SCM_RIGHTS` has none, which is not the caller's); and the compat test can compare only the side that the host's kernel is, so the other side is a unit test of the handler at each version
   - see PHASES.md, Phase 4
 
+- (Phase 4) `linkat` of a directory by `/proc/self/root` (or any link that leads to one) to a name on another mount answers `EPERM`, where the kernel compares the mounts first and answers `EXDEV`; the compat program accepts either, since a runner that keeps its scratch directory on a mount of its own shows the kernel's order.  Recommended: where both names are the host's own, compare their devices before refusing a directory
+
 - (Phase 4) xattr, chmod and truncate by a descriptor's `/proc/self/fd/N` link act on the host's file and not the guest's (`ENODATA`, an empty list, `EROFS` to change); `RESOLVE_NO_XDEV` into `/proc` is allowed since the VFS has no `/proc` mount; `mkdir` and `symlink` of a new name directly under `/proc` are `EACCES` (the kernel says `ENOENT`); `fsetxattr` of a pipe is `EACCES` (the kernel says `EPERM`)
   - see PHASES.md, Phase 4
 
