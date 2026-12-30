@@ -452,5 +452,31 @@ int main(int argc, char **argv) {
 		if (fchdir(here) < 0) return 2;
 		close(here);
 	}
+	{
+		/* a socket that is made in a directory that is deeper than an address holds, by a name that is short: the kernel makes it by the name that is relative to the directory */
+		int here = open(".", O_RDONLY);
+		char deep[64];
+		memset(deep, 'd', 40);
+		deep[40] = 0;
+		int made = 1;
+		for (int i = 0; i < 4 && made; i++) made = (mkdir(deep, 0755) == 0 || errno == EEXIST) && chdir(deep) == 0;
+		yes("deep-directory", made);
+		if (made) {
+			int dl = listener("deep", SOCK_STREAM);
+			st("deep", "deep");
+			who("deep-listener-name", dl, 0, "deep");
+			int dc = dial("deep", SOCK_STREAM);
+			yes("deep-connect", dc >= 0);
+			int da = accept(dl, 0, 0);
+			yes("deep-accept", da >= 0);
+			who("deep-client-peer", dc, 1, "deep");
+			who("deep-accepted-name", da, 0, "deep");
+			close(da);
+			close(dc);
+			close(dl);
+		}
+		if (fchdir(here) < 0) return 2;
+		close(here);
+	}
 	return 0;
 }

@@ -133,17 +133,13 @@ func (s *supervisor) bindInTree(ctx *simulation.SyscallCtx, regs *ptraceRegs, vp
 	return unixAddress(host), true
 }
 
-// bindOnHost has the kernel make the socket that a bind to a name in a directory layer of the host makes, as a real socket at the real path, and returns that path as the address to bind.  Whose it is, as the guest sees it, is recorded when the bind has succeeded.  The kernel gives it the mode the guest's umask leaves, which may leave the supervisor's user nothing to connect with, so it is given the owner's access.
+// bindOnHost has the kernel make the socket that a bind to a name in a directory layer of the host makes, as a real socket at the real path, and returns the address to bind it by (the path, or a name through a link to its directory, see bindAddress).  Whose it is, as the guest sees it, is recorded when the bind has succeeded.  The kernel gives it the mode the guest's umask leaves, which may leave the supervisor's user nothing to connect with, so it is given the owner's access.
 func (s *supervisor) bindOnHost(ctx *simulation.SyscallCtx, regs *ptraceRegs, target *vfs.WriteTarget, name string, opts vfs.ResolveOpts) ([]byte, bool) {
 	if target.Layer < 0 { // the synthetic /dev has no directory of the host to bind in
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EROFS))
 		return nil, false
 	}
 	host := path.Join(target.Mount.Layers[target.Layer].Backend.Dir(), target.Rel)
-	if len(host) > sunPathMax-1 {
-		s.intercept(ctx.Thread, regs, negErrno(syscall.ENAMETOOLONG))
-		return nil, false
-	}
 	gid := opts.Creds.EGID
 	if target.Parent.Mode&unix.S_ISGID != 0 {
 		gid = target.Parent.GID
@@ -157,7 +153,12 @@ func (s *supervisor) bindOnHost(ctx *simulation.SyscallCtx, regs *ptraceRegs, ta
 	}
 	mode := 0o777 &^ guestUmask(ctx.Process.HostTGID())
 	uid, rel := opts.Creds.EUID, target.Rel
-	s.backings.name(host, name) // which is what getsockname is to say
+	address, errno := s.bindAddress(ctx, host)
+	if errno != 0 {
+		s.intercept(ctx.Thread, regs, negErrno(errno))
+		return nil, false
+	}
+	s.backings.name(address, name) // which is what getsockname is to say
 	ctx.Thread.OnExit = func(result int64) {
 		if result == 0 {
 			if err := claimer.Claim(rel, unix.S_IFSOCK|mode, uid, gid); err != nil {
@@ -165,7 +166,27 @@ func (s *supervisor) bindOnHost(ctx *simulation.SyscallCtx, regs *ptraceRegs, ta
 			}
 		}
 	}
-	return unixAddress(host), true
+	return unixAddress(address), true
+}
+
+// bindAddress is the address that the kernel is to be given to make the socket at the real path host by: the path, where an address holds it; and else the name of the socket in a link to the directory it is in, which the kernel follows as it does any link (and the length of what a link leads to is not held to an address's), as the kernel binds a name that is relative to a directory that is deeper than an address holds.  The link is in the supervisor's own directory, and is taken away when the syscall is over.  There is no address where the link and the name together are more than an address holds (a name of seventy bytes or so, or a temporary directory whose own path is long).
+func (s *supervisor) bindAddress(ctx *simulation.SyscallCtx, host string) (string, syscall.Errno) {
+	if len(host) <= sunPathMax-1 {
+		return host, 0
+	}
+	link, err := s.backings.path()
+	address := link + "/" + path.Base(host)
+	if err != nil || len(address) > sunPathMax-1 {
+		return "", syscall.ENAMETOOLONG
+	}
+	// ISOLATION: a symbolic link to the directory that a socket is made in, in the supervisor's own directory.
+	// Checked against: the supervisor file access rule -- the target is the real path of a directory that the VFS resolved for the bind, which the kernel would have been given as part of the address.
+	// Safe because: the directory that holds the link is the supervisor's alone (mode 0700) and is not in any guest's view of the host (scratch.Own), so that nothing but this supervisor makes or changes the link; it is removed when the syscall is over, and the kernel is as free to make the socket in what it leads to as it would be at the path itself.
+	if err := os.Symlink(path.Dir(host), link); err != nil { // coverage exception: the name is new, in a directory that is the supervisor's alone
+		return "", vfs.ErrnoOf(err)
+	}
+	keepScratch(ctx.Thread, func() { os.Remove(link) }) //nolint:errcheck // a link that is gone is as good
+	return address, 0
 }
 
 // socklen_t, the type of the length of an address, is 4 bytes in every ABI.

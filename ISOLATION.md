@@ -2,7 +2,7 @@
 
 Every place where the supervisor uses a resource of the host that guests share, or that a guest's choice could reach, carries an `// ISOLATION:` comment next to it, which says what it uses, which invariant of [DESIGN.md](DESIGN.md)'s "The Isolation Invariant" it was checked against, and why it is safe.  This file is generated from those comments by `go generate` (`gen_isolation.go`): do not edit it, change the comment.  A comment that is missing a part, or cites an invariant that DESIGN.md does not have, makes the generation fail.
 
-66 places.
+67 places.
 
 ## the isolation invariant
 
@@ -251,6 +251,10 @@ Every place where the supervisor uses a resource of the host that guests share, 
 - `pkg/ptrace/scratch_linux.go`, `newScratchArena`: open of a guest descriptor through the host's /proc.
   - Checked: the path is built from a supervised PID and the descriptor an injected memfd_create just returned, not from guest input.
   - Safe because: the file is the anonymous memfd the supervisor itself created.
+
+- `pkg/ptrace/sockets_linux.go`, `supervisor.bindAddress`: a symbolic link to the directory that a socket is made in, in the supervisor's own directory.
+  - Checked: the target is the real path of a directory that the VFS resolved for the bind, which the kernel would have been given as part of the address.
+  - Safe because: the directory that holds the link is the supervisor's alone (mode 0700) and is not in any guest's view of the host (scratch.Own), so that nothing but this supervisor makes or changes the link; it is removed when the syscall is over, and the kernel is as free to make the socket in what it leads to as it would be at the path itself.
 
 - `pkg/ptrace/sockets_linux.go`, `supervisor.hostAddress`: a symbolic link to a resolved socket, in the supervisor's own directory.
   - Checked: the target is what the VFS resolved.

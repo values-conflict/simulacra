@@ -63,7 +63,10 @@
 - (Phase 4) fchmod, fchown and futimens of a directory that was removed from a directory layer are `EROFS`, and `rmdir` of a lower directory that the host user may not list is `EACCES` (both are pinned by tests, as what is answered now)
   - see PHASES.md, Phase 4
 
-- (Phase 4) `bindOnHost` binds through a link to the directory, as `connect` goes through a link to the socket, so that a deep directory of a directory layer binds as the kernel binds it; the compat program `socks_sock` lists it as a known difference
+- (Phase 4) another running supervisor's `simulacra-<id>` directory is in a guest's view of the host (`scratch.Own` is the directories that this process holds); hiding it takes a probe of the lock for each lookup of a name that begins `simulacra-`, and a supervisor that a guest runs in its own directory layer would then be hidden from itself
+  - see PHASES.md, Phase 4
+
+- (Phase 4) a socket that is bound by a name of some seventy bytes or more, in a directory that is deeper than an address holds, is `ENAMETOOLONG` where the kernel binds it by the relative name (the link's path and the name are one address, and the supervisor's directory is `simulacra-` and an ID in the temporary directory); `bind-to-a-name-with-no-end` in the compat program's ledger is the name that fills an address
   - see PHASES.md, Phase 4
 
 - (Phase 6) a stopped guest child is reported once, and `WSTOPPED` and `WCONTINUED` waits answer as the kernel's do (needs `PTRACE_SEIZE`); `F_SETOWN` and `F_SETOWN_EX` to a process group are `EPERM`

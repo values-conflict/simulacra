@@ -77,7 +77,7 @@ func init() {
 	}
 	const littleRoom = "the kernel is given no more room for a name than the guest gave, and what it writes of the real path of the socket (the supervisor made it, in a directory of its own) is a beginning that cannot be told from another's: the length is the real path's, and what is written is blanked, where the kernel says the length of the name that was bound"
 	const sendmmsg = "sendmmsg sends the first of its messages, and says that it sent one (see handleSendHeader): a caller is to expect fewer sent than asked, which it asks again for"
-	const longHostPath = "a bind in a directory layer is made at the real path of the host, which an address holds 107 bytes of: a name in a directory that is deeper than that is ENAMETOOLONG, where the kernel binds it by the relative name"
+	const longHostPath = "a bind in a directory layer is made at the real path of the host, or through a link to its directory where that is more than an address holds (107 bytes), and a name that fills an address has no room for the link: it is ENAMETOOLONG, where the kernel binds it by the relative name"
 	const groupOwner = "a descriptor's owner that is a group of processes is refused (EPERM) until process groups are virtual (phase 6), since the host's group reaches the processes outside the simulation"
 	sockets := everywhere(merge(map[string]string{
 		"little-room-length-is-the-name's": littleRoom,

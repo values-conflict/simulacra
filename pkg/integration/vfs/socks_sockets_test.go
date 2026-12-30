@@ -33,6 +33,26 @@ static int bind_to(const char *path) {
 	return r;
 }
 
+/* a socket that is bound and listened on by a name, which says that name as its own, and is connected to by it */
+static int serve_and_dial(const char *path) {
+	struct sockaddr_un a = {.sun_family = AF_UNIX};
+	strcpy(a.sun_path, path);
+	socklen_t n = offsetof(struct sockaddr_un, sun_path) + strlen(path) + 1;
+	int l = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (bind(l, (void *)&a, n) || listen(l, 1)) return -1;
+	struct sockaddr_un told = {0};
+	socklen_t told_n = sizeof told;
+	if (getsockname(l, (void *)&told, &told_n) || told_n != n || strcmp(told.sun_path, path)) return -2;
+	int c = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (connect(c, (void *)&a, n)) return -3;
+	int s = accept(l, 0, 0);
+	if (s < 0) return -4;
+	close(s);
+	close(c);
+	close(l);
+	return 0;
+}
+
 /* a directory that is deeper than an address of a socket holds, and the guest is in it */
 static int go_deep(void) {
 	char name[64];
@@ -67,9 +87,10 @@ int main(void) {
 	/* the file that the supervisor keeps at the top of a layer is not the guest's to make */
 	FAILS(1, bind_to("/`+inode.ResidualFileName+`"), EACCES);
 `+socksSetgidGuest+`
-	/* a name that is relative, in a directory that is deeper than an address holds: the host's path to the socket is as long as the directories are */
+	/* a name that is relative, in a directory that is deeper than an address holds: the host's path to the socket is as long as the directories are, and the kernel makes it by the relative name */
 	CHECK(20, go_deep() == 0);
-	FAILS(21, bind_to("s"), ENAMETOOLONG);
+	CHECK(21, bind_to("s") == 0 && stat("s", &st) == 0 && S_ISSOCK(st.st_mode));
+	CHECK(22, serve_and_dial("t") == 0);
 	return 0;
 }
 `, "-static", "-no-pie")
@@ -85,6 +106,7 @@ int main(void) {
 `+socksSetgidGuest+`
 	CHECK(20, mkdir("/tmp/deep", 0755) == 0 && chdir("/tmp/deep") == 0 && go_deep() == 0);
 	CHECK(21, bind_to("s") == 0 && stat("s", &st) == 0 && S_ISSOCK(st.st_mode));
+	CHECK(22, serve_and_dial("t") == 0);
 	return 0;
 }
 `)
@@ -148,6 +170,23 @@ int main(void) {
 	}
 	t.Setenv("TMPDIR", deep)
 	runGuestProgram(t, simulation.Config{InMemory: true}, binary)
+}
+
+// The link that a socket in a directory that is too deep for an address is made through is in the temporary directory, which has to be short enough for the link and the name to be an address: where it is not, the name is too long, as it is where the temporary directory is the store of a tree.
+func TestSocksSocketsInADeepDirectoryWhereTheTemporaryDirectoryIsDeep(t *testing.T) {
+	lower, upper := writesLower(t), reachable(t, t.TempDir())
+	compileC(t, t.TempDir(), filepath.Join(lower, "guest"), socksHelpers+`
+int main(void) {
+	CHECK(1, go_deep() == 0);
+	FAILS(2, bind_to("s"), ENAMETOOLONG);
+	return 0;
+}
+`, "-static", "-no-pie")
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), strings.Repeat("t", 50), strings.Repeat("t", 50)))
+	if err := os.MkdirAll(os.Getenv("TMPDIR"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGuestProgram(t, writesRoot(lower, upper), "/guest")
 }
 
 // A socket that was bound is the guest's whether or not the layer could record whose it is: where it cannot be written, the guest still has its socket.
