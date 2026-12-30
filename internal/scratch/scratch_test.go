@@ -335,3 +335,76 @@ func TestMountPoints(t *testing.T) {
 		}
 	}
 }
+
+// What a supervisor holds is its own, by what the kernel calls it: a link to it, or a name that goes through one, is the same directory, and the directory is its own no longer once it lets go.
+func TestOwnIsTheDirectoriesThatAreHeld(t *testing.T) {
+	parent := t.TempDir()
+	dir, release := supervisorDir(t, parent)
+	other := filepath.Join(parent, "other")
+	if err := os.Mkdir(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(parent, "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	own := func(path string) bool {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Own(info)
+	}
+	if !own(dir) || !own(link) {
+		t.Error("a directory that is held is not its own, or is not by another name")
+	}
+	if own(other) || own(parent) {
+		t.Error("a directory that is not held is its own")
+	}
+	if info, err := os.Stat(filepath.Join(dir, lockName)); err != nil || Own(info) {
+		t.Errorf("a file in it is its own: %v", err)
+	}
+	release()
+	release()
+	if own(dir) {
+		t.Error("a directory that is let go of is its own")
+	}
+}
+
+// A directory that has a supervisor's own in it is one that the supervisor lists, and so is one that it is to make one in: a listing that was begun before the directory was made is then the supervisor's too.
+func TestHoldsIsTheDirectoriesThatHaveOneOrMayHave(t *testing.T) {
+	parent := t.TempDir()
+	dir, release := supervisorDir(t, parent)
+	other := filepath.Join(parent, "other")
+	if err := os.Mkdir(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	holds := func(path string) bool {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Holds(info)
+	}
+	if !holds(parent) {
+		t.Error("the directory that a held directory is in does not hold it")
+	}
+	if holds(dir) || holds(other) || holds(filepath.Join(dir, lockName)) {
+		t.Error("a directory that has none in it, or a file, holds one")
+	}
+	release()
+	if holds(parent) {
+		t.Error("a directory that has had one in it holds it still")
+	}
+	Expect(filepath.Join(parent, "none")) // nothing to make one in
+	Expect(filepath.Join(dir, lockName))  // a file is no directory
+	if holds(other) {
+		t.Error("a directory that nothing was said of holds one")
+	}
+	Expect(other)
+	if !holds(other) {
+		t.Error("a directory that one may be made in does not hold it")
+	}
+}

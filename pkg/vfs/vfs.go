@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/values-conflict/simulacra/internal/scratch"
 	"github.com/values-conflict/simulacra/pkg/vfs/inode"
 	"github.com/values-conflict/simulacra/pkg/vfs/mem"
 	"github.com/values-conflict/simulacra/pkg/vfs/upper"
@@ -73,7 +74,7 @@ func (m *Mount) WritableIndex() int {
 	return -1
 }
 
-// DirNeedsMerge reports whether a resolved directory needs a supervisor-served getdents64 view, because the host's own listing of it would differ from the guest's: synthetic mounts; directories present in more than one layer, holding whiteouts, or holding a mount point; and layer roots with a Residual file to hide.
+// DirNeedsMerge reports whether a resolved directory needs a supervisor-served getdents64 view, because the host's own listing of it would differ from the guest's: synthetic mounts; directories present in more than one layer, holding whiteouts, or holding a mount point; layer roots with a Residual file to hide; and a directory of the host that has a directory of the supervisor's own in it (or may, see [scratch.Expect]).
 func (v *VirtualFS) DirNeedsMerge(r *Resolved) bool {
 	if r.Synthetic || r.Mem != nil { // a directory of an in-memory layer has no host directory to list
 		return true
@@ -85,8 +86,13 @@ func (v *VirtualFS) DirNeedsMerge(r *Resolved) bool {
 	}
 	dirs := 0
 	for _, l := range r.Mount.Layers {
-		if info, err := l.lstat(r.Rel); err == nil && info.IsDir() && !whitedOut(l, r.Rel) {
-			dirs++
+		if info, err := l.lstat(r.Rel); err == nil && info.IsDir() {
+			if l.Mem == nil && scratch.Holds(info) {
+				return true // the host would list the supervisor's own directory, which is not in the guest's view
+			}
+			if !whitedOut(l, r.Rel) {
+				dirs++
+			}
 		}
 		if _, err := l.lstat("/" + ReservedFileName); r.Rel == "/" && err == nil {
 			return true

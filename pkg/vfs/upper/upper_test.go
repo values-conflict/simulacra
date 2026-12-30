@@ -1,12 +1,15 @@
 package upper_test
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/values-conflict/simulacra/internal/scratch"
 	"github.com/values-conflict/simulacra/pkg/vfs/upper"
 )
 
@@ -413,5 +416,64 @@ func TestNewTrailingSlash(t *testing.T) {
 	}
 	if err := b.CopyFrom(filepath.Join(dir, "file1"), "/file1"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A layer is of the guest's view of a directory of the host, and a directory that this supervisor holds is its own (a store of real sockets, a directory that a tmpfs is mounted on), which is not in the view: it is not found and not listed, by whatever name the layer meets it, unless the layer is made of what is inside it.
+func TestTheSupervisorsOwnDirectoriesAreNotInTheLayer(t *testing.T) {
+	parent := setupLayer(t)
+	own, err := os.MkdirTemp(parent, scratch.Prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := scratch.Hold(own)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if err := os.Mkdir(filepath.Join(own, "mnt"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Base(own), filepath.Join(parent, "way-round")); err != nil {
+		t.Fatal(err)
+	}
+
+	layer, err := upper.New(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer layer.Close() //nolint:errcheck // read only
+	if _, err := layer.Lstat("/" + filepath.Base(own)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the supervisor's own directory is found: %v", err)
+	}
+	if info, err := layer.Lstat("/way-round"); err != nil || info.Mode()&fs.ModeSymlink == 0 {
+		t.Errorf("a link to it, which is a link, is not found as one: %v", err) // where it leads is not found, as above
+	}
+	entries, err := layer.ReadDir("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() == filepath.Base(own) {
+			t.Error("the supervisor's own directory is listed")
+		}
+	}
+	if len(entries) != 4 { // file1, dir, link2 and the link to it
+		t.Errorf("what is not the supervisor's is missing from the listing: %d entries", len(entries))
+	}
+
+	inside, err := upper.New(filepath.Join(own, "mnt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inside.Close() //nolint:errcheck // read only
+	if _, err := inside.Lstat("/"); err != nil {
+		t.Errorf("a layer made of what is in the directory does not have its own root: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(own, "mnt", "x"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inside.Lstat("/x"); err != nil {
+		t.Errorf("a file of a layer that is inside the directory is not found: %v", err)
 	}
 }

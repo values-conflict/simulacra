@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/values-conflict/simulacra/internal/scratch"
 	"golang.org/x/sys/unix"
 )
 
@@ -59,9 +60,13 @@ func (b *DirBackend) normalize(p string) string {
 	return p
 }
 
-// Lstat stats the entry at p without following a final symlink.
+// Lstat stats the entry at p without following a final symlink.  A directory of the supervisor's own (see [scratch.Own]) is not found, wherever the layer meets it: a layer is of the guest's view of the host, and the supervisor's own directories are not in it.  The layer's own root is the guest's, whatever it is.
 func (b *DirBackend) Lstat(p string) (fs.FileInfo, error) {
-	return b.root.Lstat(b.normalize(p))
+	info, err := b.root.Lstat(b.normalize(p))
+	if err == nil && b.normalize(p) != "." && scratch.Own(info) {
+		return nil, &fs.PathError{Op: "lstat", Path: p, Err: syscall.ENOENT}
+	}
+	return info, err
 }
 
 // ReadDir lists the entries of directory p (name-sorted, matching os.ReadDir), each already described.  One that cannot be described fails the listing rather than going missing from it.
@@ -83,6 +88,7 @@ func (b *DirBackend) ReadDir(p string) ([]fs.FileInfo, error) {
 		case errors.Is(err, fs.ErrNotExist): // gone since it was listed; coverage exception: only a concurrent removal gets here
 		case err != nil:
 			return nil, err
+		case scratch.Own(info): // not in the guest's view (see Lstat)
 		default:
 			entries = append(entries, info)
 		}

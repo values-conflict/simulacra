@@ -5,6 +5,7 @@ package scratch
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -28,8 +29,21 @@ const (
 	held = "held\n"
 )
 
-// Hold says that a supervisor is alive in dir, which it has made (with the mode 0700, as [os.MkdirTemp] does), for as long as it is: release lets go of the lock, as the end of the process does.  It is to be called before anything is put in dir.
+// Hold says that a supervisor is alive in dir, which it has made (with the mode 0700, as [os.MkdirTemp] does), for as long as it is: release lets go of the lock, as the end of the process does.  It is to be called before anything is put in dir.  What is held is the supervisor's own, and [Own] says so of it.
 func Hold(dir string) (release func(), err error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, err
+	}
+	id, ok := idOf(info)
+	if !ok { // coverage exception: a host that has no device and inode to name a directory by is not one that this runs on
+		return nil, errors.New("no way to tell which directory " + dir + " is")
+	}
+	above, err := os.Stat(filepath.Join(dir, "..")) // the directory that it is in, whatever name dir is reached by
+	if err != nil {                                 // coverage exception: it was made in that directory a moment ago
+		return nil, err
+	}
+	aboveID, _ := idOf(above)
 	f, err := os.OpenFile(filepath.Join(dir, lockName), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600) // close-on-exec, so no guest has it
 	if err != nil {
 		return nil, err
@@ -42,7 +56,76 @@ func Hold(dir string) (release func(), err error) {
 		f.Close() //nolint:errcheck // as above
 		return nil, err
 	}
-	return sync.OnceFunc(func() { f.Close() }), nil //nolint:errcheck // nothing to do about it at the end
+	count(own, id, 1)
+	count(holders, aboveID, 1)
+	return sync.OnceFunc(func() {
+		count(own, id, -1)
+		count(holders, aboveID, -1)
+		f.Close() //nolint:errcheck // nothing to do about it at the end
+	}), nil
+}
+
+// fileID is what names a file for the kernel, whatever name it is reached by: its device and its inode.
+type fileID struct{ dev, ino uint64 }
+
+func idOf(info fs.FileInfo) (fileID, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fileID{}, false
+	}
+	return fileID{uint64(st.Dev), uint64(st.Ino)}, true //nolint:unconvert // the types of the fields are not the same on every architecture
+}
+
+var (
+	ownMu    sync.RWMutex
+	own      = map[fileID]int{}      // the directories that this process holds, by how many holds each has
+	holders  = map[fileID]int{}      // the directories that those are in, by how many of them each has
+	expected = map[fileID]struct{}{} // the directories that one is yet to be made in
+)
+
+// count changes what m says of id by n, and forgets an id that has none.
+func count(m map[fileID]int, id fileID, n int) {
+	ownMu.Lock()
+	defer ownMu.Unlock()
+	if m[id] += n; m[id] <= 0 {
+		delete(m, id)
+	}
+}
+
+// Own says whether info is of a directory that this process holds, which is the supervisor's own and no guest's to see: it is known by the device and the inode, so that a name that goes through a link, or a mount of the same directory, is no way around it.
+func Own(info fs.FileInfo) bool {
+	id, ok := idOf(info)
+	if !ok || !info.IsDir() {
+		return false
+	}
+	ownMu.RLock()
+	defer ownMu.RUnlock()
+	return own[id] > 0
+}
+
+// Expect says that a supervisor of this process may make a directory in parent, and not yet have: [Holds] says it of parent from now on, so that what lists it never has to be told of the directory when it is made, and a listing that was begun before it was made is of a directory that the supervisor serves.
+func Expect(parent string) {
+	info, err := os.Stat(parent)
+	if err != nil {
+		return // nothing to make a directory in
+	}
+	if id, ok := idOf(info); ok && info.IsDir() {
+		ownMu.Lock()
+		expected[id] = struct{}{}
+		ownMu.Unlock()
+	}
+}
+
+// Holds says whether info is of a directory that has a directory of the supervisor's own in it, or may have (see [Expect]): a listing of it by the kernel is not the guest's, since the supervisor's own is not in the guest's view (see [Own]).
+func Holds(info fs.FileInfo) bool {
+	id, ok := idOf(info)
+	if !ok || !info.IsDir() {
+		return false
+	}
+	ownMu.RLock()
+	defer ownMu.RUnlock()
+	_, comes := expected[id]
+	return comes || holders[id] > 0
 }
 
 // swept is the directories that this process has looked in, which it does once each: what a supervisor leaves is found by the next one to start, and a directory with a hundred thousand names in it is not read for each mount.

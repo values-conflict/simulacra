@@ -24,6 +24,7 @@ import (
 	"unsafe"
 
 	"github.com/values-conflict/simulacra/internal/fault"
+	"github.com/values-conflict/simulacra/internal/scratch"
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"github.com/values-conflict/simulacra/pkg/vfs"
 	"golang.org/x/sys/unix"
@@ -141,6 +142,7 @@ func run(ctx context.Context, sim *simulation.Simulation, preRaiseRlimits [16]un
 	}
 
 	defer s.backings.close()
+	scratch.Expect(os.TempDir()) // the store of real sockets and FIFOs is made there, when one is first wanted, and a listing of the directory that was begun before is not one that the kernel serves (see [scratch.Own])
 
 	waits.join()
 	defer waits.leave()
