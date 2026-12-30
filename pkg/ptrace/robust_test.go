@@ -5,10 +5,13 @@ package ptrace
 import (
 	"encoding/binary"
 	"errors"
+	"runtime"
 	"slices"
 	"testing"
+	"unsafe"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
+	"golang.org/x/sys/unix"
 )
 
 // fakeMemory is guest memory of 64 KiB at 0x10000, little-endian, whose pointers are w bytes wide.
@@ -85,5 +88,57 @@ func TestRobustLocksEndsOnBadLists(t *testing.T) {
 	m.putWord(head, 0x30000) // unmapped
 	if got := robustLocks(m.read, head, 4, 7); got != nil {
 		t.Errorf("a list at unmapped memory gave %#x", got)
+	}
+}
+
+// A thread of this process stands in for a task of the guest that holds a lock on the robust list it registered.  The list is walked once whichever way the kernel and the supervisor between them know of it: a 32-bit build's tasks are all of the 32-bit ABI, so that the kernel reports the list as the native one and the supervisor has recorded the same head from the call that registered it.  A lock that was found twice is rewritten twice before an execve, and what is put back afterwards is the second rewrite's idea of the original, which is the host's own thread ID, not the guest's.
+func TestRobustLocksAreFoundOnceAndPutBack(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	tid := unix.Gettid()
+	sim, proc := newTestProc(t, tid)
+	s := &supervisor{sim: sim}
+	owner := uint32(proc.VirtualTID())
+
+	memory, err := unix.Mmap(-1, 0, pageSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Munmap(memory) //nolint:errcheck
+	head := uintptr(unsafe.Pointer(&memory[0]))
+	entry, lockAddr := head+64, head+128
+	lock := memory[lockAddr-head:]
+	binary.LittleEndian.PutUint32(lock, owner)
+	putWord := func(at, v uintptr) { copy(memory[at-head:], appendWord(nil, v, unsafe.Sizeof(head))) }
+	putWord(head, entry)                              // the first entry
+	putWord(head+unsafe.Sizeof(head), lockAddr-entry) // from an entry to its lock
+	putWord(head+2*unsafe.Sizeof(head), 0)            // none being taken
+	putWord(entry, head)                              // the entry after it is the head: the end of the list
+	if _, _, errno := unix.Syscall(unix.SYS_SET_ROBUST_LIST, head, 3*unsafe.Sizeof(head), 0); errno != 0 {
+		t.Skipf("set_robust_list: %v", errno)
+	}
+	defer unix.Syscall(unix.SYS_SET_ROBUST_LIST, 0, 3*unsafe.Sizeof(head), 0) //nolint:errcheck // before the memory goes
+
+	var recorded uintptr // what the handler of set_robust_list keeps of a call by the 32-bit ABI, which is every call of a 32-bit build's tasks
+	if unsafe.Sizeof(head) == 4 {
+		recorded = head
+	}
+	if locks := s.ownedRobustLocks(tid, proc.VirtualTID(), recorded); len(locks) != 1 || locks[0] != lockAddr {
+		t.Errorf("the locks of the task are %#x, want the one at %#x", locks, lockAddr)
+	}
+
+	// an execve that fails: the owner is the host's for the length of the call, and the guest's again after it
+	ctx := &simulation.SyscallCtx{
+		Process: proc, HostPID: tid, Thread: &simulation.TracedThread{CompatRobustList: recorded},
+		ReadMem:  func(addr uintptr, buf []byte) error { return s.readMem(tid, addr, buf) },
+		WriteMem: func(addr uintptr, buf []byte) error { return s.writeMem(tid, addr, buf) },
+	}
+	s.releaseRobustOnExec(ctx)
+	if got := binary.LittleEndian.Uint32(lock); got != uint32(tid) {
+		t.Errorf("during the call the lock holds %d, want the host's thread ID %d", got, tid)
+	}
+	s.restoreRewrites(tid, ctx.Thread, &ptraceRegs{})
+	if got := binary.LittleEndian.Uint32(lock); got != owner {
+		t.Errorf("after the call the lock holds %d, want the guest's own %d", got, owner)
 	}
 }

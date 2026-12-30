@@ -24,11 +24,12 @@ const (
 // robustHeadSize is the size of `struct robust_list_head`, which holds three pointers (the list, the offset of a lock word from its entry, and the lock being taken or released): the width of a pointer of the ABI that registered it.
 func robustHeadSize(w uintptr) uintptr { return 3 * w }
 
-// ownedRobustLocks returns the addresses of the lock words on hostTID's robust lists that name owner: the native one the kernel reports, and the one a 32-bit task registered (compatHead, which the supervisor recorded, since the kernel reports it to nobody).
+// ownedRobustLocks returns the addresses of the lock words on hostTID's robust lists that name owner: the native one the kernel reports, and the one a 32-bit task registered (compatHead, which the supervisor recorded, since the kernel reports it only to a 32-bit caller).  Where the build is a 32-bit one the two are the same list, which the kernel reports as the native one, and it is walked once: a lock that was found twice would be rewritten twice, and what is put back after a failed execve would be the second rewrite's idea of what the guest had, which is the host's own thread ID.
 func (s *supervisor) ownedRobustLocks(hostTID int, owner simulation.VirtualPID, compatHead uintptr) []uintptr {
 	read := func(addr uintptr, buf []byte) error { return s.readMem(hostTID, addr, buf) }
-	locks := robustLocks(read, nativeHead(hostTID), unsafe.Sizeof(uintptr(0)), owner) // the list of the build's own word, which a 32-bit build's tasks register natively
-	if compatHead != 0 {
+	native := nativeHead(hostTID)
+	locks := robustLocks(read, native, unsafe.Sizeof(uintptr(0)), owner) // the list of the build's own word
+	if compatHead != 0 && compatHead != native {
 		locks = append(locks, robustLocks(read, compatHead, 4, owner)...)
 	}
 	return locks
