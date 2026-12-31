@@ -506,6 +506,7 @@ type Process struct {
 	// the file the process runs, by the device and inode the guest sees it with, for ETXTBSY (leaders only)
 	exeDev, exeIno uint64
 	exeFile        bool
+	ended          bool // the host kernel has reported its end, which is before it is retired (leaders only)
 
 	dumpable  int  // 0=not-dumpable, 1=dumpable, 2=dumpable-suid
 	hasExeced bool // true after PTRACE_EVENT_EXEC fires
@@ -670,12 +671,20 @@ func (p *Process) Exe() string {
 	return l.exe
 }
 
-// ExeFile is the device and inode (as the guest sees them) of the file that the process runs, which no one may open for writing while it does; ok is false if it has none.
+// ExeFile is the device and inode (as the guest sees them) of the file that the process runs, which no one may open for writing while it does; ok is false if it has none, as it is for a process that has ended.
 func (p *Process) ExeFile() (dev, ino uint64, ok bool) {
 	l := p.Leader()
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	return l.exeDev, l.exeIno, l.exeFile
+	return l.exeDev, l.exeIno, l.exeFile && !l.ended
+}
+
+// MarkEnded records that the host kernel has reported the end of p's process: it runs no file from then on, though it stays in the tables until its goroutine has retired it (see [Simulation.RemoveProcess]), and its parent, which the kernel wakes at that report, may ask about the file in between.
+func (p *Process) MarkEnded() {
+	l := p.Leader()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ended = true
 }
 
 // SetExeFile records [Process.ExeFile] for p's process; ok is false for none.
