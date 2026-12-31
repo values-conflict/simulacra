@@ -13,20 +13,24 @@ import (
 	"github.com/values-conflict/simulacra/pkg/simulation"
 )
 
-// coreTwoPages maps two pages of this process's memory and unmaps the second, so that a read or a write that starts in the first and runs on into the second comes up short, as one does for a guest that has unmapped what the supervisor is about to touch.  It returns the address of the page that is left, and its size.
+// coreTwoPages maps two pages of this process's memory, the second of them past the end of the file that they are mapped from, so that a read or a write that starts in the first and runs on into the second comes up short, as one does for a guest that has unmapped what the supervisor is about to touch (the kernel cannot fetch the page, and gives up on it as it does for one that is not there).  It returns the address of the first page, and the size of a page.  The second page is not unmapped, which would leave a gap for any other thread of the process to map something in, and the next read to succeed.
 func coreTwoPages(t *testing.T) (addr uintptr, page int) {
 	t.Helper()
 	page = os.Getpagesize()
-	mem, err := syscall.Mmap(-1, 0, 2*page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+	f, err := os.CreateTemp(t.TempDir(), "pages")
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr = uintptr(unsafe.Pointer(&mem[0]))
-	if _, _, e := syscall.Syscall(syscall.SYS_MUNMAP, addr+uintptr(page), uintptr(page), 0); e != 0 {
-		t.Fatal(e)
+	defer f.Close()
+	if err := f.Truncate(int64(page)); err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { syscall.Syscall(syscall.SYS_MUNMAP, addr, uintptr(page), 0) }) //nolint:errcheck // the page is ours
-	return addr, page
+	mem, err := syscall.Mmap(int(f.Fd()), 0, 2*page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.Munmap(mem) }) //nolint:errcheck // the pages are ours
+	return uintptr(unsafe.Pointer(&mem[0])), page
 }
 
 // coreMemAccess is a way of reading and writing a task's memory: the two that the supervisor has, each with the pair of functions that does it.
