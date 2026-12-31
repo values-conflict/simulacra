@@ -92,6 +92,23 @@ func TestIdentityNamespace(t *testing.T) {
 	if host, ok := ns.HostTID(999); !ok || host != 999 {
 		t.Errorf("HostTID of an unsupervised PID = %d, %v; want it unchanged", host, ok)
 	}
+	if vid, ok := ns.VirtualID(77); !ok || vid != 77 {
+		t.Errorf("VirtualID of a host ID = %d, %v; want it unchanged", vid, ok)
+	}
+	if _, ok := ns.VirtualID(0); ok {
+		t.Error("VirtualID of ID 0 is known, which is no task's")
+	}
+}
+
+func TestAddOverlayLayersAHostPathOverTheRoot(t *testing.T) {
+	var c Config
+	c.AddOverlay("/some/where")
+	if len(c.Mounts) != 1 {
+		t.Fatalf("mounts = %v", c.Mounts)
+	}
+	if m := c.Mounts[0]; m.Type != "bind" || m.Source != "/some/where" || m.Destination != "/" || !m.Overlay {
+		t.Errorf("the mount is %+v, want an overlay of /some/where on /", m)
+	}
 }
 
 func TestParseUlimit(t *testing.T) {

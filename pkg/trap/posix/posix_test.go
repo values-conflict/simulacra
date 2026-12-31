@@ -98,3 +98,13 @@ func TestSetSyscallReturnSkipsTheTrappingInstruction(t *testing.T) {
 		t.Errorf("program counter = %#x, want %#x", got, want)
 	}
 }
+
+// The handler is the interface that the frontend will be wired to, and has no dispatch yet: given a context it does nothing, and does not fail on one that is not there.
+func TestSIGILLHandlerLeavesTheContextAlone(t *testing.T) {
+	SIGILLHandler(nil)
+	var uc ucontext
+	SIGILLHandler(unsafe.Pointer(&uc))
+	if uc != (ucontext{}) {
+		t.Error("the handler changed the context it was given")
+	}
+}

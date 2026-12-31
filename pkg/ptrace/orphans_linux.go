@@ -86,7 +86,7 @@ func (s *supervisor) adoptOrphans(parentTID int) {
 		if _, known := s.dispatchCh.Load(tid); known {
 			continue
 		}
-		if _, adopted := s.orphans.Load(tid); adopted {
+		if _, adopted := s.orphans.Load(tid); adopted { // coverage exception: a thread that is adopted is adopted once, and the group has no second lost event to look for it again
 			continue
 		}
 		if g, tracer, ok := taskStatus(tid); !ok || g != tgid || !tracedByUs(tid) || tracer == 0 {

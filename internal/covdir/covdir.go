@@ -11,7 +11,7 @@ func Dir() string {
 	if f := flag.Lookup("test.gocoverdir"); f != nil {
 		return f.Value.String()
 	}
-	return ""
+	return "" // coverage exception: the flag is a test binary's, and nothing but a test binary collects coverage
 }
 
 // Env is env with GOCOVERDIR the directory of the run, where there is one, in place of what it said.

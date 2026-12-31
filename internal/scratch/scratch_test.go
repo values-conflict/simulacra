@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -408,3 +409,16 @@ func TestHoldsIsTheDirectoriesThatHaveOneOrMayHave(t *testing.T) {
 		t.Error("a directory that one may be made in does not hold it")
 	}
 }
+
+// A file that has no device and inode to be known by (one that a layer makes up) is no directory of the supervisor's, whatever it says it is.
+func TestOwnAndHoldsAreNotOfAFileWithNoIdentity(t *testing.T) {
+	if Own(made{}) || Holds(made{}) {
+		t.Error("a file that is no file of the host is the supervisor's")
+	}
+}
+
+// made is a directory that is not of the host: its Sys is not a stat.
+type made struct{ fs.FileInfo }
+
+func (made) IsDir() bool { return true }
+func (made) Sys() any    { return nil }

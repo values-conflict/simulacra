@@ -688,7 +688,7 @@ func (s *supervisor) handleBootstrap(hostPID int, proc *simulation.Process, thre
 		thread.BootstrapComplete = true
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 
-	default:
+	default: // coverage exception: the first stop of a task that the supervisor traces is a trap or a stop, and a stop that is neither is one that is let go on, with a word of it
 		slog.Warn("unexpected bootstrap stop", "pid", hostPID, "sig", sig)
 		thread.BootstrapComplete = true
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck

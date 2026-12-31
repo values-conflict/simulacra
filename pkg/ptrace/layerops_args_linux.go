@@ -223,7 +223,7 @@ func readXattrArgs(read func(uintptr, []byte) error, addr uintptr, usize uint64)
 		}
 	}
 	value, fits := guestPointer(binary.LittleEndian.Uint64(args))
-	if !fits { // coverage exception: a 64-bit build holds every address that a field of 64 bits does, so that only a 32-bit build gets here
+	if !fits { // a 64-bit build holds every address that a field of 64 bits does, so that only a 32-bit build gets here
 		return 0, 0, 0, syscall.EFAULT
 	}
 	return value, binary.LittleEndian.Uint32(args[8:]), binary.LittleEndian.Uint32(args[12:]), 0
