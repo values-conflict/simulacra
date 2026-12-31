@@ -185,7 +185,7 @@ func (s *supervisor) adoptExecThread(leaderHostPID, formerHostTID int, leader *s
 	leader.AwaitingPassthroughExit = true
 }
 
-// handleExit retires an exited or killed task.  When the initial process goes, so does everything else, as when a real init dies; its status is the simulation's.
+// handleExit retires an exited or killed task.  When the initial process goes, so does everything else, as when a real init dies; its status is the simulation's.  The report of the end was read before this runs, and the process was marked ended then (see [supervisor.dispatchStop]): until this has run, the tables still hold a process that its parent has been told is gone.
 func (s *supervisor) handleExit(hostPID int, proc *simulation.Process, thread *simulation.TracedThread, exitCode int, sig syscall.Signal, rusage syscall.Rusage) {
 	thread.SetExitRequested()
 	releaseScratch(thread)
