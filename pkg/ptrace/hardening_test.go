@@ -55,12 +55,12 @@ func TestMadviseThatInjectsMemoryErrorsIsRefused(t *testing.T) {
 	}
 }
 
-// What acts on the host as a whole is refused with EPERM whatever the arguments, as a program that is not root is by the kernel: a guest that is virtual root is not to reboot the host, load a module into its kernel, or set its name or its clock, which only a supervisor that is root could be made to do, and which the phases that serve a virtual one (Phase 6) take over.
+// What acts on the host as a whole is refused with EPERM whatever the arguments, as a program that is not root is by the kernel: a guest that is virtual root is not to reboot the host, load a module into its kernel, or set its clock, which only a supervisor that is root could be made to do, and which the phases that serve a virtual one (Phase 6) take over.  (The host's name is not among them: a guest sets the name of its UTS namespace, which is the simulation's.)
 func TestWhatActsOnTheHostAsAWholeIsRefused(t *testing.T) {
 	for name, nr := range map[string]uintptr{
 		"reboot": unix.SYS_REBOOT, "kexec_load": unix.SYS_KEXEC_LOAD,
 		"init_module": unix.SYS_INIT_MODULE, "finit_module": unix.SYS_FINIT_MODULE, "delete_module": unix.SYS_DELETE_MODULE,
-		"sethostname": unix.SYS_SETHOSTNAME, "setdomainname": unix.SYS_SETDOMAINNAME, "vhangup": unix.SYS_VHANGUP,
+		"vhangup":      unix.SYS_VHANGUP,
 		"settimeofday": unix.SYS_SETTIMEOFDAY, "clock_settime": unix.SYS_CLOCK_SETTIME,
 		"adjtimex": unix.SYS_ADJTIMEX, "clock_adjtime": unix.SYS_CLOCK_ADJTIME,
 	} {

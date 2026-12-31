@@ -110,6 +110,9 @@ func (s *supervisor) handleForkClone(ctx context.Context, parentHostPID int, pro
 	if regs, err := s.ptraceGetRegs(parentHostPID); err == nil {
 		regs.abi = abi(parent.ABI)
 		flags, parentTID, childTID = cloneArgs(regs)
+		if parent.CloneNewUTS {
+			flags |= unix.CLONE_NEWUTS
+		}
 	} else {
 		slog.Error("PTRACE_GETREGS at fork", "pid", parentHostPID, "err", err)
 	}

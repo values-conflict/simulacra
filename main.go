@@ -186,6 +186,9 @@ type runFlags struct {
 	readOnly bool
 	workdir  string
 
+	hostname     string
+	unameMachine string
+
 	tmpfsBackend string
 
 	cpuProfile string
@@ -213,11 +216,13 @@ func (f *runFlags) register(flags *pflag.FlagSet) {
 	flags.BoolVar(&f.inMemory, "in-memory", false, "make the guest's tree writable in memory: a tmpfs over every other layer of /, which what the guest makes goes to, and which nothing of leaves the process")
 	flags.BoolVar(&f.readOnly, "read-only", false, "make the guest's tree read-only, the host's own files too: a change is refused with EROFS (without it, a bare run changes the host's files)")
 	flags.StringVarP(&f.workdir, "workdir", "w", "", "guest initial working directory (virtual path; resolved through the VFS)")
+	flags.StringVar(&f.hostname, "hostname", "", "the guest's host name, as uname and sethostname see it (default: the host's own, as it is when the guest asks; at most 64 bytes)")
+	flags.StringVar(&f.unameMachine, "uname-machine", "", "the machine that uname reports, as uname -m prints it (default: the kernel's answer, the host's machine; at most 64 bytes).  It is a string and no more: it does not make the guest run as another architecture")
 	flags.StringVar(&f.tmpfsBackend, "tmpfs-backend", "auto",
 		"where each tmpfs of the guest's tree is kept: auto, the first of mount, directory and builtin that the host allows and that can hold what the tmpfs asks for; mount, a real tmpfs that the kernel mounts for it (needs CAP_SYS_ADMIN); directory, a directory on a tmpfs of the host's (it cannot hold size= or nr_inodes=, so a tmpfs with either is kept by builtin); builtin, the supervisor's own tree in memory, which every host has.  A backend that is asked for and is not there stops the run.  SIMULACRA_TMPFS_BACKEND picks one when this is auto")
 	flags.StringVar(&f.cpuProfile, "cpuprofile", "",
 		"write a CPU profile of simulacra itself to PATH, to read with go tool pprof.  It samples the supervisor's CPU time (serving the guest's syscalls, the VFS, the tracer) and not the guest, which is a process of its own and is not sampled, nor the time spent waiting for the guest")
-	singleValued(flags, "unknown-syscall", "pid", "user", "workdir", "tmpfs-backend", "cpuprofile")
+	singleValued(flags, "unknown-syscall", "pid", "user", "workdir", "hostname", "uname-machine", "tmpfs-backend", "cpuprofile")
 	// the other tools' name for it: sharing the value makes giving both a duplicate too
 	flags.AddFlag(&pflag.Flag{Name: "chdir", Usage: "alias for --workdir", Value: flags.Lookup("workdir").Value, Hidden: true})
 }
@@ -443,6 +448,7 @@ func (f *runFlags) apply(cfg *simulation.Config, host []string) error {
 	}
 
 	cfg.InMemory = f.inMemory
+	cfg.Hostname, cfg.UnameMachine = f.hostname, f.unameMachine
 
 	// the default identity is the host's own, as every default of a run is the host's (the kernel version, the hostname, the clock, the tree) and a flag is a departure from it
 	if f.user != "" {

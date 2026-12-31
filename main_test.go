@@ -148,6 +148,34 @@ func TestUserFlag(t *testing.T) {
 	}
 }
 
+// The names that uname reports are the simulation's when the flags give them, and left to the host's when they do not.
+func TestHostnameAndUnameMachineFlags(t *testing.T) {
+	tests := []struct {
+		args              []string
+		hostname, machine string
+	}{
+		{nil, "", ""},
+		{[]string{"--hostname", "spoon"}, "spoon", ""},
+		{[]string{"--uname-machine", "aarch64"}, "", "aarch64"},
+		{[]string{"--hostname", "spoon", "--uname-machine", "armv7l"}, "spoon", "armv7l"},
+	}
+	for _, tt := range tests {
+		var f runFlags
+		flags := pflag.NewFlagSet("run", pflag.ContinueOnError)
+		f.register(flags)
+		var cfg simulation.Config
+		if err := flags.Parse(tt.args); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.apply(&cfg, nil); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Hostname != tt.hostname || cfg.UnameMachine != tt.machine {
+			t.Errorf("%q: hostname %q and machine %q, want %q and %q", tt.args, cfg.Hostname, cfg.UnameMachine, tt.hostname, tt.machine)
+		}
+	}
+}
+
 func TestRunFlags(t *testing.T) {
 	host := []string{"HOME=/h", "TERM=t"}
 	tests := []struct {
@@ -167,6 +195,8 @@ func TestRunFlags(t *testing.T) {
 		{"single-valued flag twice", []string{"--unknown-syscall", "enosys", "--unknown-syscall", "enosys"}, nil},
 		{"workdir twice", []string{"--workdir", "/a", "--workdir", "/b"}, nil},
 		{"workdir under two names", []string{"-w", "/a", "--chdir", "/b"}, nil},
+		{"hostname twice", []string{"--hostname", "a", "--hostname", "b"}, nil},
+		{"uname-machine twice", []string{"--uname-machine", "a", "--uname-machine", "b"}, nil},
 		{"user without a GID", []string{"--user", "1000"}, nil},
 		{"user by name", []string{"--user", "root:root"}, nil},
 		{"negative user", []string{"--user", "-1:0"}, nil},

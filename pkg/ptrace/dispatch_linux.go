@@ -165,6 +165,9 @@ func init() {
 	serve(allABIs, (*supervisor).handleClone, unix.SYS_CLONE)
 	serve(allABIs, (*supervisor).handleUnshare, unix.SYS_UNSHARE)
 	serve(allABIs, (*supervisor).handleSetns, unix.SYS_SETNS)
+	serve(allABIs, (*supervisor).handleUname, unix.SYS_UNAME)
+	serve(allABIs, (*supervisor).handleSethostname, unix.SYS_SETHOSTNAME)
+	serve(allABIs, (*supervisor).handleSetdomainname, unix.SYS_SETDOMAINNAME)
 
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		s.redirectHarmless(regs)

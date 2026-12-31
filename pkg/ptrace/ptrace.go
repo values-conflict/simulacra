@@ -898,6 +898,7 @@ func (s *supervisor) handleSyscallExit(hostPID int, proc *simulation.Process, th
 		dirty = true
 	}
 
+	thread.CloneNewUTS = false // the event of a clone that made a task was before this
 	if flags := thread.PendingUnshare; flags != 0 {
 		thread.PendingUnshare = 0
 		if regs.result() == 0 {
@@ -1094,15 +1095,25 @@ func (s *supervisor) handleClone(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		ctx.Thread.PendingRax = negErrno(syscall.EINVAL)
 		return
 	}
-	if flags&allNSFlagsExceptUser != 0 {
+	if flags&(allNSFlagsExceptUser&^unix.CLONE_NEWUTS) != 0 {
 		s.redirectHarmless(regs)
 		ctx.Thread.HasPendingRaxRewrite = true
 		ctx.Thread.PendingRax = negErrno(syscall.ENOSYS)
 		return
 	}
+	kernelFlags := flags
+	if flags&unix.CLONE_NEWUTS != 0 {
+		if s.refuseNewUTS(ctx, regs) {
+			return
+		}
+		// the namespace is the simulation's, made for the child at the event of its creation (which reads the flags from the registers, where this has taken it out)
+		kernelFlags &^= unix.CLONE_NEWUTS
+		ctx.Thread.CloneNewUTS = true
+	}
 	// CLONE_UNTRACED is the one flag that keeps the kernel from attaching the child to its parent's tracer, which would leave the child entirely unsupervised: it would see host PIDs and reach the real kernel, and outlive the simulation.  The kernel offers it so that a tracee can start a task its tracer does not see; here that is exactly what the supervisor must not allow, so the child is created without it.  The guest's own flags are put back at the exit stop.  (CLONE_PTRACE can only add tracing, which the supervisor does anyway.)
-	if flags&unix.CLONE_UNTRACED != 0 {
-		setArg(ctx.Thread, regs, 0, uint64(flags&^unix.CLONE_UNTRACED))
+	kernelFlags &^= unix.CLONE_UNTRACED
+	if kernelFlags != flags {
+		setArg(ctx.Thread, regs, 0, uint64(kernelFlags))
 	}
 	// otherwise passthrough (PTRACE_EVENT_CLONE will handle child setup)
 }

@@ -266,6 +266,9 @@ jobs:
           SIMULACRA_TMPFS_BACKEND=fast /tmp/simulacra run true 2>/dev/null || rc=$?
           [ "$rc" = 125 ]
 
+          # Phase 6 (the UTS namespace): the host name and the machine that uname tells are the simulation's, which the host's are not
+          [ "$(/tmp/simulacra run --hostname spoon --uname-machine aarch64 uname -n -m 2>/dev/null)" = 'spoon aarch64' ]
+
           # Phase 2 (VFS): --root confines the guest, so a command that is only on the host is not found
           mkdir -p /tmp/empty-root
           rc=0

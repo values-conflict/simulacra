@@ -354,6 +354,8 @@ Implementation -- see DESIGN.md for full specification:
 
 **Goal:** `simulacra run --user 0:0 bash` works interactively.
 
+**Status:** begun: the UTS namespace (`--hostname`, `--uname-machine`, virtual `uname`, `sethostname` and `setdomainname`, `clone` and `unshare` with `CLONE_NEWUTS`), as built in DESIGN.md, "Hostname and domain name".  Not yet: `setns` into one (it needs `/proc/PID/ns/uts`) and the rest of this list, of which the synthetic `/proc`, the capabilities and the PTYs are the largest.
+
 **Outer-seccomp caveat (vanilla `docker run`):** `sethostname`, `mount`, `umount`, `unshare`, and `setns` are blocked by Moby's default seccomp profile with ERRNO before USER_NOTIF fires.  Interactive bash works fine; bash scripts calling `hostname -b` or `mount` will fail in vanilla mode.  Requires `--security-opt seccomp=<(simulacra operator seccomp-profile)` or `--security-opt seccomp=unconfined` for full Phase 6 syscall coverage.
 
 **Blocking decisions (must be settled before implementing this phase; each is tracked in TODO.md as its canonical open question):**

@@ -91,6 +91,7 @@ func clearPending(thread *simulation.TracedThread) {
 	thread.PendingSiginfo = 0
 	thread.PendingPID = nil
 	thread.PendingUnshare = 0
+	thread.CloneNewUTS = false
 	thread.SavedArgs = nil
 	thread.HasRestartArg = false
 	thread.SavedMem = nil

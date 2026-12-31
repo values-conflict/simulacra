@@ -266,14 +266,12 @@ var refused = map[uintptr]syscall.Errno{
 	unix.SYS_BPF:         syscall.EPERM, // pins objects to paths
 	sysUselib:            syscall.ENOSYS,
 
-	// what acts on the host as a whole, which a program that is not root is refused by the kernel and a guest that is virtual root is not to be given: the phases that serve them (Phase 6, with the UTS namespace and the module registry) take them off
+	// what acts on the host as a whole, which a program that is not root is refused by the kernel and a guest that is virtual root is not to be given: the phases that serve them (Phase 6, with the module registry) take them off
 	unix.SYS_REBOOT:        syscall.EPERM,
 	unix.SYS_KEXEC_LOAD:    syscall.EPERM,
 	unix.SYS_INIT_MODULE:   syscall.EPERM,
 	unix.SYS_FINIT_MODULE:  syscall.EPERM,
 	unix.SYS_DELETE_MODULE: syscall.EPERM,
-	unix.SYS_SETHOSTNAME:   syscall.EPERM,
-	unix.SYS_SETDOMAINNAME: syscall.EPERM,
 	unix.SYS_VHANGUP:       syscall.EPERM,
 	unix.SYS_SETTIMEOFDAY:  syscall.EPERM,
 	unix.SYS_CLOCK_SETTIME: syscall.EPERM,

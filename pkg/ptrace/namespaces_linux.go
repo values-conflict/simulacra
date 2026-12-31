@@ -1,6 +1,6 @@
 //go:build linux
 
-// unshare(2) and setns(2): no namespace can be created or joined yet, and the host's answer would be about the host's namespaces.
+// unshare(2) and setns(2): a UTS namespace can be created (uts_linux.go), and no other can be created or joined yet, and the host's answer would be about the host's namespaces.
 
 package ptrace
 
@@ -12,14 +12,21 @@ import (
 	"github.com/values-conflict/simulacra/pkg/simulation"
 )
 
-// handleUnshare refuses to create namespaces, as handleClone does, and passes the rest to the kernel, noting what the task will stop sharing.
+// handleUnshare refuses to create namespaces other than a UTS one, as handleClone does, and passes the rest to the kernel, noting what the task will stop sharing.
 func (s *supervisor) handleUnshare(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	switch flags := ctx.Args[0]; {
 	case flags&unix.CLONE_NEWUSER != 0:
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EINVAL))
-	case flags&(allNSFlagsExceptUser|unix.CLONE_NEWTIME) != 0: // clone has no time namespace flag: the bit is part of its exit signal there
+	case flags&(allNSFlagsExceptUser&^unix.CLONE_NEWUTS|unix.CLONE_NEWTIME) != 0: // clone has no time namespace flag: the bit is part of its exit signal there
 		s.intercept(ctx.Thread, regs, negErrno(syscall.ENOSYS))
+	case flags&unix.CLONE_NEWUTS != 0 && s.refuseNewUTS(ctx, regs):
+	case flags == unix.CLONE_NEWUTS: // nothing is left for the kernel to do, and a profile of the host's that refuses unshare whatever it is asked for (Docker's default does) would refuse it
+		ctx.Sim.Unshare(ctx.Process, uint64(flags))
+		s.intercept(ctx.Thread, regs, 0)
 	default:
+		if flags&unix.CLONE_NEWUTS != 0 { // the namespace is the simulation's, made when the kernel has done the rest
+			setArg(ctx.Thread, regs, 0, uint64(flags&^unix.CLONE_NEWUTS))
+		}
 		ctx.Thread.PendingUnshare = uint64(flags)
 	}
 }

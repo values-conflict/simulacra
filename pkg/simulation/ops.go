@@ -10,6 +10,11 @@ func (s *Simulation) AddProcess(hostPID int, proc *Process) {
 	if proc.isInit {
 		s.init = proc
 	}
+	proc.mu.Lock()
+	defer proc.mu.Unlock()
+	if proc.uts == nil { // the initial process: the others were made with their parents' namespaces
+		proc.uts = s.RootUTSNS
+	}
 }
 
 // LoadProcess returns the Process for hostPID.
@@ -102,6 +107,9 @@ func (s *Simulation) Unshare(p *Process, flags uint64) {
 	}
 	if flags&cloneFS != 0 {
 		p.unshareFS()
+	}
+	if flags&cloneNewUTS != 0 {
+		p.unshareUTS()
 	}
 }
 

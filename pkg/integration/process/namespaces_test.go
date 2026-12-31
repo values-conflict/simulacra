@@ -27,7 +27,7 @@ var fnNamespaces = supervisor.RegisterFunc("proc/namespaces", func() error {
 		_, _, errno := syscall.RawSyscall(unix.SYS_UNSHARE, flags, 0, 0)
 		return errno
 	}
-	for _, flag := range []uintptr{unix.CLONE_NEWPID, unix.CLONE_NEWNS, unix.CLONE_NEWNET, unix.CLONE_NEWUTS, unix.CLONE_NEWIPC, unix.CLONE_NEWCGROUP, unix.CLONE_NEWTIME} {
+	for _, flag := range []uintptr{unix.CLONE_NEWPID, unix.CLONE_NEWNS, unix.CLONE_NEWNET, unix.CLONE_NEWIPC, unix.CLONE_NEWCGROUP, unix.CLONE_NEWTIME, unix.CLONE_NEWUTS | unix.CLONE_NEWNET} {
 		check(fmt.Sprintf("unshare(%#x)", flag), unshare(flag), syscall.ENOSYS)
 	}
 	check("unshare(CLONE_NEWUSER)", unshare(unix.CLONE_NEWUSER|unix.CLONE_NEWNS), syscall.EINVAL)

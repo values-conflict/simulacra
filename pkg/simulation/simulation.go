@@ -3,8 +3,10 @@ package simulation
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -140,9 +142,6 @@ type MountNamespace struct{}
 // NetworkNamespace holds the virtual network state for one network namespace.  Full implementation in Phase 8.
 type NetworkNamespace struct{}
 
-// UTSNamespace holds the per-namespace hostname and domainname.  Full implementation in Phase 6.
-type UTSNamespace struct{}
-
 // IPCNamespace holds virtual SysV IPC and POSIX message queue state.  Full implementation in Phase 9.
 type IPCNamespace struct{}
 
@@ -232,7 +231,7 @@ type Simulation struct {
 	// KernelVer is the virtual kernel version returned by uname. Read-only after init.
 	KernelVer KernelVersion
 
-	// UnameMachine is the machine field in uname responses. Read-only after init. An empty string at construction time resolves to the host machine.
+	// UnameMachine is the machine field in uname responses. Read-only after init. An empty string leaves what the kernel says (Config.UnameMachine).
 	UnameMachine string
 
 	// UnknownSyscall is the policy for syscalls without an explicit handler.
@@ -283,6 +282,11 @@ func NewSimulation(cfg Config) (*Simulation, error) {
 			return nil, &invalidOptionError{msg: err.Error()}
 		}
 	}
+	for _, name := range []struct{ what, value string }{{"hostname", cfg.Hostname}, {"domain name", cfg.Domainname}, {"uname machine", cfg.UnameMachine}} {
+		if len(name.value) > UTSNameMax || strings.IndexByte(name.value, 0) >= 0 {
+			return nil, &invalidOptionError{msg: fmt.Sprintf("the %s must be at most %d bytes, with no NUL: %q", name.what, UTSNameMax, name.value)}
+		}
+	}
 	caps := runtimeCaps(cfg)
 	vfs, err := buildVFS(cfg, caps, osBackendHost())
 	if err != nil {
@@ -311,6 +315,9 @@ func NewSimulation(cfg Config) (*Simulation, error) {
 		Workdir:             cfg.Workdir,
 		Mounts:              cfg.Mounts,
 	}
+	sim.RootUTSNS = newUTSNamespace(nil)
+	sim.RootUTSNS.SetHostname(cfg.Hostname)
+	sim.RootUTSNS.SetDomainname(cfg.Domainname)
 	sim.nextNSID.Store(1)
 	sim.RootPIDNS = newPIDNamespace(sim.nextNSID.Add(1))
 	sim.RootPIDNS.identity = cfg.PIDHost

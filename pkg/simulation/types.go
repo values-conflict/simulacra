@@ -406,6 +406,9 @@ type TracedThread struct {
 	// PendingUnshare holds the flags of an unshare in flight, to be mirrored if the kernel carries it out (zero otherwise).
 	PendingUnshare uint64
 
+	// CloneNewUTS is set while a clone that asked for a UTS namespace is in flight: the kernel is not given the flag, so the event of the new task's creation, which reads the flags from the registers, adds it back.
+	CloneNewUTS bool
+
 	// ChildTID, when set, is the CLONE_CHILD_SETTID word to overwrite with the virtual TID at this new task's first stop.
 	ChildTID uintptr
 
@@ -503,6 +506,8 @@ type Process struct {
 	fs  *fsContext // shared under CLONE_FS (guarded by mu)
 	exe string     // see PendingExec.Exe (leaders only)
 
+	uts *UTSNamespace // the task's own, as the kernel's is: shared with its parent's unless CLONE_NEWUTS or unshare made another (guarded by mu); [Simulation.AddProcess] gives the initial process the root
+
 	// the file the process runs, by the device and inode the guest sees it with, for ETXTBSY (leaders only)
 	exeDev, exeIno uint64
 	exeFile        bool
@@ -559,6 +564,7 @@ func NewChildProcess(hostPID int, forker *Process, vpid VirtualPID, cloneFlags u
 		dumpable:    forker.Dumpable(),
 		fs:          inheritFS(forker, cloneFlags),
 		exe:         forker.Exe(),
+		uts:         inheritUTS(forker, cloneFlags),
 	}
 	ns.register(vpid, p)
 	ns.addWaitable(hostPID, vpid, parent.hostTGID)
@@ -772,6 +778,7 @@ func NewThreadEntry(hostPID int, sibling *Process, vtid VirtualPID, cloneFlags u
 		creds:       leader.creds,
 		fds:         inheritFDs(sibling.fds, cloneFlags),
 		fs:          inheritFS(sibling, cloneFlags),
+		uts:         inheritUTS(sibling, cloneFlags),
 		thread:      &TracedThread{},
 	}
 	p.pidNS.register(vtid, p)

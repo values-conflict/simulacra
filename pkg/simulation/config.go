@@ -35,11 +35,11 @@ type Config struct {
 	// KernelVer is the virtual kernel version returned by uname.  The zero value causes [NewSimulation] to auto-detect from the host kernel.
 	KernelVer KernelVersion
 
-	// Hostname and Domainname are the initial values seeded into the root UTS namespace at [NewSimulation] time.  Empty string inherits from the host for Hostname and defaults to "(none)" for Domainname (not the host NIS domain).
+	// Hostname and Domainname are the initial values seeded into the root UTS namespace at [NewSimulation] time.  Empty string inherits from the host for Hostname (the host's own name as it is when the guest asks, not as it was at the start) and defaults to "(none)" for Domainname (not the host NIS domain).  Each is at most [UTSNameMax] bytes, with no NUL.
 	Hostname   string
 	Domainname string
 
-	// UnameMachine is the machine field in uname responses.  An empty string causes [NewSimulation] to auto-detect from the host uname.
+	// UnameMachine is the machine field in uname responses.  An empty string leaves what the kernel says of the guest, which is the host's machine, or the 32-bit one that a 32-bit program of a 64-bit ARM host is given (`armv8l`).  At most [UTSNameMax] bytes, with no NUL.
 	UnameMachine string
 
 	// UnknownSyscall sets the policy for syscalls without an explicit handler.  The zero value is [UnknownSyscallPassthroughLog].
