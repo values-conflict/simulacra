@@ -308,3 +308,163 @@ func TestCapabilitiesOfAnExec(t *testing.T) {
 		t.Errorf("a first program that is set-user-ID root has %+v, want the exec's sets", got)
 	}
 }
+
+// The securebits change as the kernel lets them: by a process that has CAP_SETPCAP, to bits that are defined, and never a bit that is locked, or a lock undone; and the bit that keeps the capabilities has a call of its own, which takes 0 or 1.
+func TestSecurebits(t *testing.T) {
+	root, user := userCreds(ids{0, 0, 0, 0}), userCreds(ids{1000, 1000, 1000, 1000})
+
+	if errno := user.SetSecurebits(SecbitNoRoot); errno != syscall.EPERM {
+		t.Errorf("securebits by a process without CAP_SETPCAP = %v, want EPERM", errno)
+	}
+	if errno := root.SetSecurebits(1 << 8); errno != syscall.EPERM {
+		t.Errorf("a bit that is none = %v, want EPERM", errno)
+	}
+	if errno := root.SetSecurebits(SecbitNoRoot | SecbitNoRootLocked); errno != 0 || root.Securebits() != SecbitNoRoot|SecbitNoRootLocked {
+		t.Fatalf("setting a bit and its lock = %v, %#x", errno, root.Securebits())
+	}
+	if errno := root.SetSecurebits(SecbitNoRootLocked); errno != syscall.EPERM {
+		t.Errorf("changing a locked bit = %v, want EPERM", errno)
+	}
+	if errno := root.SetSecurebits(SecbitNoRoot); errno != syscall.EPERM {
+		t.Errorf("undoing a lock = %v, want EPERM", errno)
+	}
+	if errno := root.SetSecurebits(SecbitNoRoot | SecbitNoRootLocked | SecbitKeepCaps); errno != 0 {
+		t.Errorf("setting another bit beside a lock = %v", errno)
+	}
+
+	c := userCreds(ids{0, 0, 0, 0})
+	for value, want := range map[uint64]syscall.Errno{2: syscall.EINVAL, 1: 0} {
+		if errno := c.SetKeepCaps(value); errno != want {
+			t.Errorf("SetKeepCaps(%d) = %v, want %v", value, errno, want)
+		}
+	}
+	if c.KeepCaps() != 1 {
+		t.Error("the bit is not set")
+	}
+	c.SetKeepCaps(0)
+	if c.KeepCaps() != 0 {
+		t.Error("the bit is not cleared")
+	}
+	c.SetSecurebits(SecbitKeepCapsLocked)
+	if errno := c.SetKeepCaps(1); errno != syscall.EPERM {
+		t.Errorf("the bit that is locked = %v, want EPERM", errno)
+	}
+}
+
+// The ambient set takes a capability that is permitted and inheritable, unless the securebit forbids it, and gives it up at once; its calls have the kernel's errors for a capability that is none and for arguments that are not to be there.
+func TestAmbientCapabilities(t *testing.T) {
+	const raw = CapSet(1) << 13
+	user := func() *SharedCreds {
+		c := userCreds(ids{1000, 1000, 1000, 1000})
+		c.VirtualCaps = Capabilities{Effective: raw, Permitted: raw, Inheritable: raw, Bounding: AllCaps}
+		return c
+	}
+	const isSet, raise, lower, clear = 1, 2, 3, 4
+
+	c := user()
+	if v, errno := c.Ambient(isSet, 13, 0); v != 0 || errno != 0 {
+		t.Errorf("IS_SET of a capability that is not = %d, %v", v, errno)
+	}
+	if _, errno := c.Ambient(raise, 13, 0); errno != 0 {
+		t.Fatalf("raising a capability that is permitted and inheritable = %v", errno)
+	}
+	if v, _ := c.Ambient(isSet, 13, 0); v != 1 {
+		t.Error("the capability that was raised is not ambient")
+	}
+	if _, errno := c.Ambient(raise, 12, 0); errno != syscall.EPERM {
+		t.Errorf("raising one that is neither = %v, want EPERM", errno)
+	}
+	if _, errno := c.Ambient(lower, 13, 0); errno != 0 || c.Capabilities().Ambient != 0 {
+		t.Errorf("lowering = %v, ambient %#x", errno, c.Capabilities().Ambient)
+	}
+	c.Ambient(raise, 13, 0)
+	if _, errno := c.Ambient(clear, 0, 0); errno != 0 || c.Capabilities().Ambient != 0 {
+		t.Errorf("clearing = %v, ambient %#x", errno, c.Capabilities().Ambient)
+	}
+	for name, got := range map[string]syscall.Errno{
+		"a capability that is none":      errnoOf(c.Ambient(isSet, uint64(CapLast+1), 0)),
+		"an argument that is not wanted": errnoOf(c.Ambient(raise, 13, 1)),
+		"a clear with a capability":      errnoOf(c.Ambient(clear, 13, 0)),
+		"an operation that is none":      errnoOf(c.Ambient(9, 13, 0)),
+	} {
+		if got != syscall.EINVAL {
+			t.Errorf("%s = %v, want EINVAL", name, got)
+		}
+	}
+	forbidden := user()
+	forbidden.SetSecurebits(SecbitNoCapAmbientRaise) // a user has no CAP_SETPCAP to set it with, so it is set as the flags of a root that was made one would
+	forbidden.VirtualSecurebits = SecbitNoCapAmbientRaise
+	if _, errno := forbidden.Ambient(raise, 13, 0); errno != syscall.EPERM {
+		t.Errorf("raising where the securebit forbids it = %v, want EPERM", errno)
+	}
+}
+
+func errnoOf(_ int64, errno syscall.Errno) syscall.Errno { return errno }
+
+// The bits that keep what the user IDs would take, and that turn the fix-ups off, and the flag that an exec gives no more: the first keeps the permitted set of a process that leaves root (and the effective set goes with the effective ID), an exec takes it away, the second leaves the sets as they are, and under the third a set-user-ID file changes nothing and the new image's capabilities are within the old.
+func TestSecurebitsAndNoNewPrivsInTheTransitions(t *testing.T) {
+	t.Run("keep capabilities", func(t *testing.T) {
+		c := userCreds(ids{0, 0, 0, 0})
+		c.SetKeepCaps(1)
+		c.Setresuid(1000, 1000, 1000)
+		if got := c.Capabilities(); got.Permitted != AllCaps || got.Effective != 0 {
+			t.Errorf("sets = %+v, want the permitted set kept and no effective one", got)
+		}
+		c.Exec(1000, 1000, false, false)
+		if c.KeepCaps() != 0 {
+			t.Error("the bit survives an exec")
+		}
+	})
+	t.Run("no fix-up", func(t *testing.T) {
+		c := userCreds(ids{0, 0, 0, 0})
+		c.VirtualSecurebits = SecbitNoSetuidFixup
+		c.Setresuid(1000, 1000, 1000)
+		if got := c.Capabilities(); got != (Capabilities{Effective: AllCaps, Permitted: AllCaps, Bounding: AllCaps}) {
+			t.Errorf("sets = %+v, want them as they were", got)
+		}
+		c.Setfsuid(2000)
+		if got := c.Capabilities().Effective; got != AllCaps {
+			t.Errorf("a change of the file-system ID changed the effective set to %#x", got)
+		}
+	})
+	t.Run("no root", func(t *testing.T) {
+		c := userCreds(ids{0, 0, 0, 0})
+		c.VirtualSecurebits = SecbitNoRoot
+		c.Exec(0, 0, false, false)
+		if got := c.Capabilities(); got.Permitted != 0 || got.Effective != 0 {
+			t.Errorf("a root's exec where the securebit is set = %+v, want nothing", got)
+		}
+	})
+	t.Run("no new privileges", func(t *testing.T) {
+		c := userCreds(ids{1000, 1000, 1000, 1000})
+		c.VirtualCaps = Capabilities{Effective: 1 << 5, Permitted: 1 << 5, Bounding: AllCaps}
+		c.SetNoNewPrivs()
+		before := c.Snapshot()
+		if changed := c.Exec(0, 0, true, true); changed {
+			t.Error("a set-ID file changed the identity of a process that may not be given more")
+		}
+		if u := c.Snapshot(); u.EUID != before.EUID || u.EGID != before.EGID {
+			t.Errorf("identity = %d:%d, want it as it was, %d:%d", u.EUID, u.EGID, before.EUID, before.EGID)
+		}
+		if got := c.Capabilities(); got.Permitted != 0 {
+			t.Errorf("an exec of a user kept %+v: a user has nothing but the ambient set after one", got)
+		}
+		root := userCreds(ids{0, 0, 0, 0})
+		root.VirtualCaps.Permitted, root.VirtualCaps.Effective = 1<<5, 1<<5
+		root.SetNoNewPrivs()
+		root.Exec(0, 0, false, false)
+		if got := root.Capabilities(); got.Permitted != 1<<5 || got.Effective != 1<<5 {
+			t.Errorf("a root's exec gave %+v: no more than the one capability that it had", got)
+		}
+	})
+	t.Run("a child has them", func(t *testing.T) {
+		_, parent := newTestParent(t)
+		parent.Creds().SetNoNewPrivs()
+		parent.Creds().SetSecurebits(SecbitNoRoot) // a process that does not have CAP_SETPCAP is refused
+		parent.creds.VirtualSecurebits = SecbitKeepCaps
+		child := childProcess(parent, 0)
+		if !child.Creds().NoNewPrivs() || child.Creds().Securebits() != SecbitKeepCaps {
+			t.Error("a child does not have the securebits and the flag of its parent")
+		}
+	})
+}

@@ -43,6 +43,9 @@ type Config struct {
 	CapAdd  []string
 	CapDrop []string
 
+	// NoNewPrivileges makes the initial process, and every process that it makes, one that an exec gives no more than it has: the set-user-ID and set-group-ID bits of a file change nothing, and the capabilities of the new image are within the old.
+	NoNewPrivileges bool
+
 	// UnameMachine is the machine field in uname responses.  An empty string leaves what the kernel says of the guest, which is the host's machine, or the 32-bit one that a 32-bit program of a 64-bit ARM host is given (`armv8l`).  At most [UTSNameMax] bytes, with no NUL.
 	UnameMachine string
 

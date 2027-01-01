@@ -204,6 +204,25 @@ func TestCapabilityFlags(t *testing.T) {
 	}
 }
 
+// --no-new-privileges is a flag with an alias, and the guest is the one that has it.
+func TestNoNewPrivilegesFlag(t *testing.T) {
+	for _, args := range [][]string{nil, {"--no-new-privileges"}, {"--nnp"}} {
+		var f runFlags
+		flags := pflag.NewFlagSet("run", pflag.ContinueOnError)
+		f.register(flags)
+		var cfg simulation.Config
+		if err := flags.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.apply(&cfg, nil); err != nil {
+			t.Fatal(err)
+		}
+		if want := len(args) > 0; cfg.NoNewPrivileges != want {
+			t.Errorf("%q: NoNewPrivileges = %v, want %v", args, cfg.NoNewPrivileges, want)
+		}
+	}
+}
+
 func TestRunFlags(t *testing.T) {
 	host := []string{"HOME=/h", "TERM=t"}
 	tests := []struct {

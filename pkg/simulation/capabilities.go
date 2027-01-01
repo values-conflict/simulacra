@@ -191,13 +191,19 @@ func (c *SharedCreds) CapbsetDrop(capability int) syscall.Errno {
 // fsCaps are the capabilities that follow the file-system user ID: a process that has it set to 0 has them, and one that does not have it so has them not (whatever its other IDs say), which is how a process that acts for a user to read its files gives up what root can do to files.
 const fsCaps = CapSet(1)<<unix.CAP_CHOWN | 1<<unix.CAP_MKNOD | 1<<unix.CAP_DAC_OVERRIDE | 1<<unix.CAP_DAC_READ_SEARCH | 1<<unix.CAP_FOWNER | 1<<unix.CAP_FSETID | 1<<unix.CAP_MAC_OVERRIDE
 
-// afterSetxuid is what a change of the user IDs does to the capability sets, as the kernel's rules for it do (cap_emulate_setxuid): a process that has none of the three IDs left at 0 has no permitted, effective or ambient capabilities, one whose effective ID leaves 0 has no effective ones, and one whose effective ID comes to 0 has its permitted ones effective.  oldReal, oldEffective and oldSaved are the IDs before the change.  The locks are held.  (The keep-capabilities bit and the securebits, which turn this off, are not the process's yet.)
+// afterSetxuid is what a change of the user IDs does to the capability sets, as the kernel's rules for it do (cap_emulate_setxuid): a process that has none of the three IDs left at 0 has no permitted, effective or ambient capabilities, one whose effective ID leaves 0 has no effective ones, and one whose effective ID comes to 0 has its permitted ones effective.  oldReal, oldEffective and oldSaved are the IDs before the change.  The locks are held.  The securebit that keeps the capabilities keeps the permitted and effective sets of a process whose IDs leave 0, and the one that is for no fix-up turns all of this off.
 func (c *SharedCreds) afterSetxuid(oldReal, oldEffective, oldSaved uint32) {
+	if c.VirtualSecurebits&SecbitNoSetuidFixup != 0 {
+		return
+	}
 	caps := &c.VirtualCaps
 	wasRoot := oldReal == 0 || oldEffective == 0 || oldSaved == 0
 	isRoot := c.VirtualRUID == 0 || c.VirtualEUID == 0 || c.VirtualSUID == 0
 	if wasRoot && !isRoot {
-		caps.Permitted, caps.Effective, caps.Ambient = 0, 0, 0
+		if c.VirtualSecurebits&SecbitKeepCaps == 0 {
+			caps.Permitted, caps.Effective = 0, 0
+		}
+		caps.Ambient = 0 // a program that is not root's, and was, does not pass its ambient capabilities on whatever it keeps
 	}
 	if oldEffective == 0 && c.VirtualEUID != 0 {
 		caps.Effective = 0
@@ -209,6 +215,9 @@ func (c *SharedCreds) afterSetxuid(oldReal, oldEffective, oldSaved uint32) {
 
 // afterSetfsuid is what a change of the file-system user ID does to the effective set: the file-system capabilities leave it when the ID leaves 0, and come back from the permitted set when it returns.  was is the ID before the change.  The locks are held.
 func (c *SharedCreds) afterSetfsuid(was uint32) {
+	if c.VirtualSecurebits&SecbitNoSetuidFixup != 0 {
+		return
+	}
 	caps := &c.VirtualCaps
 	if was == 0 && c.VirtualFsUID != 0 {
 		caps.Effective &^= fsCaps
@@ -221,16 +230,136 @@ func (c *SharedCreds) afterSetfsuid(was uint32) {
 // afterExec is what an exec does to the capability sets of a process that runs a program with no file capabilities, as the kernel's does: a process that has its real or effective user ID at 0 has as its permitted set the bounding and inheritable sets, and its effective set is that if the effective ID is 0 too; any other has none but the ambient ones, which an exec that changes the identity takes away.  The IDs are already those of the new image.  The locks are held.
 func (c *SharedCreds) afterExec() {
 	caps := &c.VirtualCaps
+	before := caps.Permitted
+	c.VirtualSecurebits &^= SecbitKeepCaps                                // the bit is for the setuid that is before an exec
 	if c.VirtualEUID != c.VirtualRUID || c.VirtualEGID != c.VirtualRGID { // the kernel's is-setid: the effective IDs are not the real ones
 		caps.Ambient = 0
 	}
 	var permitted CapSet
-	if c.VirtualEUID == 0 || c.VirtualRUID == 0 {
+	if c.VirtualSecurebits&SecbitNoRoot == 0 && (c.VirtualEUID == 0 || c.VirtualRUID == 0) {
 		permitted = caps.Bounding | caps.Inheritable
 	}
 	caps.Permitted = permitted | caps.Ambient
 	caps.Effective = caps.Ambient
-	if c.VirtualEUID == 0 {
+	if c.VirtualSecurebits&SecbitNoRoot == 0 && c.VirtualEUID == 0 {
 		caps.Effective = caps.Permitted
 	}
+	if c.VirtualNoNewPrivs { // no more than the process had
+		caps.Permitted &= before
+		caps.Effective &= caps.Permitted
+	}
+}
+
+// The securebits of linux/securebits.h: each bit has a lock, the next bit up, which when it is set keeps the bit as it is for good.
+const (
+	SecbitNoRoot                  = 1 << 0 // a root is given no capabilities by its ID
+	SecbitNoRootLocked            = 1 << 1
+	SecbitNoSetuidFixup           = 1 << 2 // a change of the user IDs does not change the sets
+	SecbitNoSetuidFixupLocked     = 1 << 3
+	SecbitKeepCaps                = 1 << 4 // the sets are kept by the next change of the user IDs that would take them; an exec clears it
+	SecbitKeepCapsLocked          = 1 << 5
+	SecbitNoCapAmbientRaise       = 1 << 6 // nothing is raised to the ambient set
+	SecbitNoCapAmbientRaiseLocked = 1 << 7
+
+	secbitAllBits  = SecbitNoRoot | SecbitNoSetuidFixup | SecbitKeepCaps | SecbitNoCapAmbientRaise
+	secbitAllLocks = secbitAllBits << 1
+)
+
+// Securebits is the process's securebits.
+func (c *SharedCreds) Securebits() uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.VirtualSecurebits
+}
+
+// SetSecurebits is prctl(PR_SET_SECUREBITS): what the kernel allows, which is CAP_SETPCAP, and no change to a bit that is locked, no lock undone, and no bit that is none.
+func (c *SharedCreds) SetSecurebits(bits uint64) syscall.Errno {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	old := uint64(c.VirtualSecurebits)
+	switch {
+	case (old&secbitAllLocks)>>1&(old^bits) != 0, // a bit that is locked, changed
+		old&secbitAllLocks&^bits != 0,             // a lock that is undone
+		bits&^(secbitAllLocks|secbitAllBits) != 0, // a bit that is none
+		!c.VirtualCaps.Effective.Has(CapSetpcap):
+		return syscall.EPERM
+	}
+	c.VirtualSecurebits = uint32(bits)
+	return 0
+}
+
+// KeepCaps is prctl(PR_GET_KEEPCAPS): 1 if the securebit that keeps the capabilities is set, and 0 if it is not.
+func (c *SharedCreds) KeepCaps() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.VirtualSecurebits&SecbitKeepCaps != 0 {
+		return 1
+	}
+	return 0
+}
+
+// SetKeepCaps is prctl(PR_SET_KEEPCAPS): it sets the bit for 1 and clears it for 0, and any other value is invalid, and a bit that is locked is not changed.
+func (c *SharedCreds) SetKeepCaps(value uint64) syscall.Errno {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case value > 1:
+		return syscall.EINVAL
+	case c.VirtualSecurebits&SecbitKeepCapsLocked != 0:
+		return syscall.EPERM
+	case value == 1:
+		c.VirtualSecurebits |= SecbitKeepCaps
+	default:
+		c.VirtualSecurebits &^= SecbitKeepCaps
+	}
+	return 0
+}
+
+// Ambient is prctl(PR_CAP_AMBIENT): whether a capability is ambient, and raising and lowering it and clearing the set, as the kernel's rules say: a capability is raised if it is permitted and inheritable and the securebit that forbids it is not set.  capability is the third argument, and rest the fourth and fifth made one, which have to be 0 where they are not wanted.
+func (c *SharedCreds) Ambient(op, capability, rest uint64) (int64, syscall.Errno) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	caps := &c.VirtualCaps
+	if op == unix.PR_CAP_AMBIENT_CLEAR_ALL {
+		if capability|rest != 0 {
+			return 0, syscall.EINVAL
+		}
+		caps.Ambient = 0
+		return 0, 0
+	}
+	if capability > uint64(CapLast) || rest != 0 {
+		return 0, syscall.EINVAL
+	}
+	bit := CapSet(1) << capability
+	switch op {
+	case unix.PR_CAP_AMBIENT_IS_SET:
+		if caps.Ambient&bit != 0 {
+			return 1, 0
+		}
+		return 0, 0
+	case unix.PR_CAP_AMBIENT_RAISE:
+		if caps.Permitted&bit == 0 || caps.Inheritable&bit == 0 || c.VirtualSecurebits&SecbitNoCapAmbientRaise != 0 {
+			return 0, syscall.EPERM
+		}
+		caps.Ambient |= bit
+	case unix.PR_CAP_AMBIENT_LOWER:
+		caps.Ambient &^= bit
+	default:
+		return 0, syscall.EINVAL
+	}
+	return 0, 0
+}
+
+// NoNewPrivs reports whether the process has set that an exec is to give it no more than it has, which it may not take back and its children have.
+func (c *SharedCreds) NoNewPrivs() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.VirtualNoNewPrivs
+}
+
+// SetNoNewPrivs sets that an exec is to give the process no more than it has.
+func (c *SharedCreds) SetNoNewPrivs() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.VirtualNoNewPrivs = true
 }

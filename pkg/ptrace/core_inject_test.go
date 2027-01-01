@@ -74,6 +74,23 @@ func TestCoreInjectedCallsThatFail(t *testing.T) {
 			t.Errorf("not logged:\n%s", log.String())
 		}
 	})
+	t.Run("no new privileges", func(t *testing.T) {
+		log := coreCapturedLog(t)
+		s := &supervisor{}
+		call := s.noNewPrivsCall()
+		nr, args, ok := call.prepare(nil)
+		if !ok || nr != unix.SYS_PRCTL || args[0] != unix.PR_SET_NO_NEW_PRIVS || args[1] != 1 {
+			t.Errorf("the call is %d %v, want prctl(PR_SET_NO_NEW_PRIVS, 1)", nr, args)
+		}
+		call.finish(0)
+		if log.String() != "" {
+			t.Errorf("a call that worked said %q", log.String())
+		}
+		call.finish(-int64(syscall.EPERM))
+		if !strings.Contains(log.String(), "cannot set the kernel's flag") {
+			t.Errorf("not logged:\n%s", log.String())
+		}
+	})
 	t.Run("task name", func(t *testing.T) {
 		log := coreCapturedLog(t)
 		sim, proc := newTestProc(t, coreGoneTask)

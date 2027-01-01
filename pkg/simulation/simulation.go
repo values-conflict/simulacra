@@ -234,6 +234,9 @@ type Simulation struct {
 	// InitialCaps are the capabilities of the initial guest process, as [Config.CapAdd] and [Config.CapDrop] and the virtual identity made them. Read-only after init.
 	InitialCaps Capabilities
 
+	// NoNewPrivileges is [Config.NoNewPrivileges]. Read-only after init.
+	NoNewPrivileges bool
+
 	// UnameMachine is the machine field in uname responses. Read-only after init. An empty string leaves what the kernel says (Config.UnameMachine).
 	UnameMachine string
 
@@ -313,6 +316,7 @@ func NewSimulation(cfg Config) (*Simulation, error) {
 		KernelVer:           cfg.KernelVer,
 		UnameMachine:        cfg.UnameMachine,
 		InitialCaps:         initialCaps,
+		NoNewPrivileges:     cfg.NoNewPrivileges,
 		UnknownSyscall:      cfg.UnknownSyscall,
 		TimeMode:            cfg.TimeMode,
 		Plugins:             cfg.Plugins,

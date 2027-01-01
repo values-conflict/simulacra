@@ -21,6 +21,8 @@ type Credentials struct {
 	RGID, EGID, SGID, FsGID uint32
 	Groups                  []uint32 // supplementary groups, in the order getgroups(2) lists them
 	Caps                    Capabilities
+	Securebits              uint32
+	NoNewPrivs              bool
 }
 
 // Snapshot returns the identity as it is now.
@@ -32,6 +34,9 @@ func (c *SharedCreds) Snapshot() Credentials {
 		RGID: c.VirtualRGID, EGID: c.VirtualEGID, SGID: c.VirtualSGID, FsGID: c.VirtualFsGID,
 		Groups: slices.Clone(c.VirtualGroups),
 		Caps:   c.VirtualCaps,
+
+		Securebits: c.VirtualSecurebits,
+		NoNewPrivs: c.VirtualNoNewPrivs,
 	}
 }
 
@@ -216,6 +221,9 @@ func (c *SharedCreds) ExecAtStart(uid, gid uint32, setuid, setgid bool) (changed
 func (c *SharedCreds) exec(uid, gid uint32, setuid, setgid, atStart bool) (changed bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.VirtualNoNewPrivs { // a program that may not be given more than it has takes nothing from the bits of the file
+		setuid, setgid = false, false
+	}
 	if setuid {
 		changed = c.VirtualEUID != uid
 		c.VirtualEUID = uid

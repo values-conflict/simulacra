@@ -3,6 +3,8 @@
 package process_test
 
 import (
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
@@ -110,4 +112,148 @@ int main(int argc, char **argv) {
 	return 0;
 }
 `)
+}
+
+// The bit that keeps the capabilities across a change of the user IDs, the securebits that lock it, and the ambient set, as the kernel has them: a root that keeps them has its permitted set as a user (and no effective one), an exec clears the bit, and a user who made a capability ambient has it effective after an exec, where one that did not has none.
+func TestKeepCapabilitiesSecurebitsAndTheAmbientSet(t *testing.T) {
+	runCGuestIn(t, simulation.Config{VirtualUID: 1000, VirtualGID: 1000, CapAdd: []string{"NET_RAW"}}, capHelpers+capChecksHelpers+`
+#include <sys/wait.h>
+#define RAW (1ULL << CAP_NET_RAW)
+#ifndef PR_CAP_AMBIENT
+#define PR_CAP_AMBIENT 47
+#define PR_CAP_AMBIENT_IS_SET 1
+#define PR_CAP_AMBIENT_RAISE 2
+#define PR_CAP_AMBIENT_LOWER 3
+#define PR_CAP_AMBIENT_CLEAR_ALL 4
+#endif
+
+static int self(char *path) { ssize_t n = readlink("/proc/self/exe", path, 4095); if (n < 0) return -1; path[n] = 0; return 0; }
+
+int main(int argc, char **argv) {
+	unsigned long long e, p, i;
+	if (argc > 1) { /* the image after an exec: the argument says what it is to have */
+		if (sets(&e, &p, &i)) return 1;
+		int ambient = prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_NET_RAW, 0, 0);
+		if (argv[1][0] == 'a') return e == RAW && p == RAW && ambient == 1 ? 0 : 2;
+		return e == 0 && p == 0 && ambient == 0 ? 0 : 3;
+	}
+	char path[4096];
+	CHECK(1, self(path) == 0);
+	CHECK(2, sets(&e, &p, &i) == 0 && e == RAW && p == RAW && i == RAW);
+
+	/* what is neither permitted nor inheritable is not raised, and what is, is, and is given up */
+	FAILS(3, prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_KILL, 0, 0), EPERM);
+	FAILS(4, prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, 41, 0, 0), EINVAL);
+	CHECK(5, prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_NET_RAW, 0, 0) == 0);
+	CHECK(6, prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_NET_RAW, 0, 0) == 0);
+	CHECK(7, prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_NET_RAW, 0, 0) == 1);
+
+	pid_t child = fork();
+	if (child == 0) { execl(path, "guest", "ambient", (char *)0); _exit(10); }
+	int status;
+	CHECK(8, waitpid(child, &status, 0) == child && WIFEXITED(status));
+	if (WEXITSTATUS(status)) { fprintf(stderr, "the exec with an ambient capability exited %d\n", WEXITSTATUS(status)); return 9; }
+
+	CHECK(11, prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, CAP_NET_RAW, 0, 0) == 0);
+	child = fork();
+	if (child == 0) { execl(path, "guest", "none", (char *)0); _exit(10); }
+	CHECK(12, waitpid(child, &status, 0) == child && WIFEXITED(status));
+	if (WEXITSTATUS(status)) { fprintf(stderr, "the exec without one exited %d\n", WEXITSTATUS(status)); return 13; }
+
+	/* the bit and its lock: a process has CAP_SETPCAP for the lock, and a user has not, whatever it asks */
+	CHECK(20, prctl(PR_GET_KEEPCAPS) == 0);
+	CHECK(21, prctl(PR_SET_KEEPCAPS, 1) == 0 && prctl(PR_GET_KEEPCAPS) == 1);
+	FAILS(22, prctl(PR_SET_KEEPCAPS, 2), EINVAL);
+	FAILS(23, prctl(PR_SET_SECUREBITS, 1 << 6), EPERM);
+	CHECK(24, prctl(PR_GET_SECUREBITS) == (1 << 4));
+	return 0;
+}
+`)
+}
+
+// A root that sets the bit to keep its capabilities, and then gives itself to a user, has the permitted set still, as a user and with no effective one, and can make them effective again and take root back; and where it locks the bit, the bit is locked.
+func TestARootThatKeepsItsCapabilities(t *testing.T) {
+	runCGuestIn(t, simulation.Config{}, capHelpers+capChecksHelpers+`
+int main(void) {
+	unsigned long long e, p, i;
+	CHECK(1, prctl(PR_SET_KEEPCAPS, 1) == 0);
+	CHECK(2, setresuid(1000, 1000, 1000) == 0);
+	CHECK(3, sets(&e, &p, &i) == 0 && e == 0 && p == ALL);
+	FAILS(4, setresuid(-1, 0, -1), EPERM); /* no capability is effective, and no ID of the three is 0 */
+	CHECK(5, set_effective(ALL) == 0 && setresuid(-1, 0, -1) == 0 && sets(&e, &p, &i) == 0 && e == ALL && p == ALL);
+	CHECK(6, prctl(PR_SET_SECUREBITS, (1 << 4) | (1 << 5)) == 0);
+	FAILS(7, prctl(PR_SET_KEEPCAPS, 0), EPERM);
+	FAILS(8, prctl(PR_SET_SECUREBITS, 0), EPERM);
+	return 0;
+}
+`)
+}
+
+// A guest that may not be given more by an exec is not given it: the file that is root's and set-user-ID is the user's own, and the flag is the guest's to set, and inherited, and read back as one.
+func TestNoNewPrivileges(t *testing.T) {
+	program := capHelpers + capChecksHelpers + `
+int main(int argc, char **argv) {
+	unsigned long long e, p, i;
+	if (argc > 1) { /* the image of the set-user-ID file */
+		if (sets(&e, &p, &i)) return 1;
+		return geteuid() == 1000 && e == 0 && p == 0 ? 0 : 2;
+	}
+	CHECK(1, prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == WANT);
+	if (!WANT) {
+		FAILS(2, prctl(PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0), EINVAL);
+		CHECK(3, prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1);
+	}
+	int in, out;
+	char buf[65536];
+	ssize_t n;
+	CHECK(4, (in = open("/proc/self/exe", O_RDONLY)) >= 0 && (out = open("/tmp/suid", O_CREAT | O_WRONLY, 0755)) >= 0);
+	while ((n = read(in, buf, sizeof buf)) > 0) CHECK(5, write(out, buf, n) == n);
+	CHECK(6, close(in) == 0 && close(out) == 0 && chown("/tmp/suid", 0, 0) == 0 && chmod("/tmp/suid", 04755) == 0);
+	pid_t child = fork();
+	if (child == 0) {
+		if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) _exit(20); /* a child has it */
+		if (setresuid(1000, 1000, 1000)) _exit(21);
+		execl("/tmp/suid", "suid", "x", (char *)0);
+		_exit(22);
+	}
+	int status;
+	CHECK(7, waitpid(child, &status, 0) == child && WIFEXITED(status));
+	if (WEXITSTATUS(status)) { fprintf(stderr, "the child exited %d\n", WEXITSTATUS(status)); return 8; }
+	return 0;
+}
+`
+	t.Run("by the flag", func(t *testing.T) {
+		runCGuestIn(t, simulation.Config{InMemory: true, NoNewPrivileges: true}, strings.ReplaceAll(program, "WANT", "1"))
+	})
+	t.Run("by the guest", func(t *testing.T) {
+		runCGuestIn(t, simulation.Config{InMemory: true}, strings.ReplaceAll(program, "WANT", "0"))
+	})
+}
+
+// The flag of the command line is the kernel's too: the initial process has the kernel's own flag set, which /proc/self/status says of a process as the kernel has it (and which the host's is not, in a run that is asked nothing).  Where the tests themselves have it already, as a container that is told so does for every process in it, the run cannot show that it was set.
+func TestNoNewPrivilegesIsTheKernelsToo(t *testing.T) {
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		t.Skip("no /proc/self/status to read")
+	}
+	if strings.Contains(string(status), "NoNewPrivs:\t1") {
+		t.Skip("the flag is the kernel's already in this process, and in every process that it runs")
+	}
+	program := capHelpers + capChecksHelpers + `
+int main(void) {
+	char text[8192];
+	int fd = open("/proc/self/status", O_RDONLY);
+	ssize_t n = fd < 0 ? -1 : read(fd, text, sizeof text - 1);
+	CHECK(1, n > 0);
+	text[n] = 0;
+	CHECK(2, strstr(text, "NoNewPrivs:\t" WANT "\n") != NULL);
+	return 0;
+}
+`
+	t.Run("with the flag", func(t *testing.T) {
+		runCGuestIn(t, simulation.Config{NoNewPrivileges: true}, strings.ReplaceAll(program, "WANT", `"1"`))
+	})
+	t.Run("without it", func(t *testing.T) {
+		runCGuestIn(t, simulation.Config{}, strings.ReplaceAll(program, "WANT", `"0"`))
+	})
 }

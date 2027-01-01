@@ -157,3 +157,47 @@ func (s *supervisor) handleCapbset(ctx *simulation.SyscallCtx, regs *ptraceRegs,
 		s.intercept(ctx.Thread, regs, 0)
 	}
 }
+
+// handleCapPrctl answers the prctl calls that read and change what the kernel does with the capability sets: whether they are kept over a change of the user IDs, the securebits that lock that and more, the ambient set, and the flag that an exec is to give no more than there is.  The last is also the kernel's, which a guest that installs a filter of seccomp has to have set for itself, so that the set is let through, and is recorded where it is taken.
+func (s *supervisor) handleCapPrctl(ctx *simulation.SyscallCtx, regs *ptraceRegs, option int) {
+	creds := ctx.Process.Creds()
+	answer := func(value int64, errno syscall.Errno) {
+		if errno != 0 {
+			s.intercept(ctx.Thread, regs, negErrno(errno))
+			return
+		}
+		s.intercept(ctx.Thread, regs, uint64(value))
+	}
+	switch option {
+	case unix.PR_GET_KEEPCAPS:
+		answer(int64(creds.KeepCaps()), 0)
+	case unix.PR_SET_KEEPCAPS:
+		answer(0, creds.SetKeepCaps(uint64(ctx.Args[1])))
+	case unix.PR_GET_SECUREBITS:
+		answer(int64(creds.Securebits()), 0)
+	case unix.PR_SET_SECUREBITS:
+		answer(0, creds.SetSecurebits(uint64(ctx.Args[1])))
+	case unix.PR_CAP_AMBIENT:
+		value, errno := creds.Ambient(uint64(ctx.Args[1]), uint64(ctx.Args[2]), uint64(ctx.Args[3])|uint64(ctx.Args[4]))
+		answer(value, errno)
+	case unix.PR_GET_NO_NEW_PRIVS:
+		switch {
+		case ctx.Args[1]|ctx.Args[2]|ctx.Args[3]|ctx.Args[4] != 0:
+			answer(0, syscall.EINVAL)
+		case creds.NoNewPrivs():
+			answer(1, 0)
+		default:
+			answer(0, 0)
+		}
+	case unix.PR_SET_NO_NEW_PRIVS:
+		if ctx.Args[1] != 1 || ctx.Args[2]|ctx.Args[3]|ctx.Args[4] != 0 {
+			answer(0, syscall.EINVAL)
+			return
+		}
+		ctx.Thread.OnExit = func(result int64) { // the kernel's own flag is set by the kernel, and the simulation's where that was done
+			if result == 0 {
+				creds.SetNoNewPrivs()
+			}
+		}
+	}
+}

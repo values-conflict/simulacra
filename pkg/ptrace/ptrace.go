@@ -80,6 +80,8 @@ type supervisor struct {
 	// child subreaper injection into the initial process, touched only by its own B_pid goroutine after startup
 	initHostPID   int
 	wantSubreaper bool
+	// wantNoNewPrivs is set until the kernel's flag has been set in the initial process, if the simulation's configuration has it
+	wantNoNewPrivs bool
 
 	needsSetup sync.Map // tasks whose new image awaits setup -- key: host TID (int)
 	injections sync.Map // setup in progress -- key: host TID (int); value: *injection
@@ -309,6 +311,8 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 		VirtualFsGID:  s.sim.VirtualGID,
 		VirtualGroups: s.sim.SupplementaryGroups, // getgroups reflects Config.SupplementaryGroups
 		VirtualCaps:   s.sim.InitialCaps,
+
+		VirtualNoNewPrivs: s.sim.NoNewPrivileges,
 	}
 	proc := simulation.NewProcess(hostPID, hostPID, vpid, s.sim.RootPIDNS, initRlimits, initCreds)
 	proc.SetCWD(virtualCWD)
@@ -326,6 +330,7 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 
 	s.initHostPID = hostPID
 	s.wantSubreaper = !s.sim.RootPIDNS.Identity() // under --pid=host the guest keeps the host's reaping
+	s.wantNoNewPrivs = s.sim.NoNewPrivileges
 
 	s.needsSetup.Store(hostPID, struct{}{})
 	waits.claim(hostPID, s)
@@ -1076,6 +1081,9 @@ func (s *supervisor) handlePrctl(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 
 	case unix.PR_CAPBSET_READ, unix.PR_CAPBSET_DROP:
 		s.handleCapbset(ctx, regs, int(int32(ctx.Args[0])))
+
+	case unix.PR_GET_KEEPCAPS, unix.PR_SET_KEEPCAPS, unix.PR_GET_SECUREBITS, unix.PR_SET_SECUREBITS, unix.PR_CAP_AMBIENT, unix.PR_GET_NO_NEW_PRIVS, unix.PR_SET_NO_NEW_PRIVS:
+		s.handleCapPrctl(ctx, regs, int(int32(ctx.Args[0])))
 
 	default:
 		// other prctl operations: passthrough

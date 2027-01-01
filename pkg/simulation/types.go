@@ -209,6 +209,10 @@ type SharedCreds struct {
 
 	// VirtualCaps are the capability sets, which the process's threads share as they share the identity (libcap makes a change in every thread of a process, and the kernel's own is a thread's).  Seeded from [CapabilitiesFor] at simulation start, and changed by capset and prctl.
 	VirtualCaps Capabilities
+
+	// VirtualSecurebits are the bits that change what the kernel does with the sets (the SECBIT_ flags), and VirtualNoNewPrivs is the flag that an exec does not give a process more than it has.  Both are kept over a fork, and a process that has set the second cannot unset it.
+	VirtualSecurebits uint32
+	VirtualNoNewPrivs bool
 }
 
 // clone returns an independent copy of the credentials (a new thread group).
@@ -222,6 +226,9 @@ func (c *SharedCreds) clone() *SharedCreds {
 		VirtualRGID: s.RGID, VirtualEGID: s.EGID, VirtualSGID: s.SGID, VirtualFsGID: s.FsGID,
 		VirtualGroups: s.Groups, // a reference-typed field added to SharedCreds needs its own copy here
 		VirtualCaps:   s.Caps,
+
+		VirtualSecurebits: s.Securebits,
+		VirtualNoNewPrivs: s.NoNewPrivs,
 	}
 }
 

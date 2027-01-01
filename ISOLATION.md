@@ -2,7 +2,7 @@
 
 Every place where the supervisor uses a resource of the host that guests share, or that a guest's choice could reach, carries an `// ISOLATION:` comment next to it, which says what it uses, which invariant of [DESIGN.md](DESIGN.md)'s "The Isolation Invariant" it was checked against, and why it is safe.  This file is generated from those comments by `go generate` (`gen_isolation.go`): do not edit it, change the comment.  A comment that is missing a part, or cites an invariant that DESIGN.md does not have, makes the generation fail.
 
-67 places.
+68 places.
 
 ## the isolation invariant
 
@@ -17,6 +17,10 @@ Every place where the supervisor uses a resource of the host that guests share, 
 - `pkg/ptrace/inject_linux.go`, `supervisor.commCall`: native prctl in the guest process.
   - Checked: it changes only the calling task's own name.
   - Safe because: the effect is confined to the supervised task.
+
+- `pkg/ptrace/inject_linux.go`, `supervisor.noNewPrivsCall`: native prctl in the initial guest process.
+  - Checked: it only takes privileges from the initial process and its descendants, and gives none.
+  - Safe because: the kernel's flag cannot be unset, and it is the guest's own, as the flag of the command line says.
 
 - `pkg/ptrace/inject_linux.go`, `supervisor.subreaperCall`: native prctl in the initial guest process.
   - Checked: it changes only which supervised process adopts supervised orphans.

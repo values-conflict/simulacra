@@ -64,6 +64,10 @@ func (s *supervisor) startSetup(hostPID int, proc *simulation.Process, thread *s
 		s.wantSubreaper = false
 		in.pending = append(in.pending, s.subreaperCall())
 	}
+	if hostPID == s.initHostPID && s.wantNoNewPrivs {
+		s.wantNoNewPrivs = false
+		in.pending = append(in.pending, s.noNewPrivsCall())
+	}
 	in.pending = append(in.pending, s.scratchCalls(hostPID, proc)...)
 	if name, ok := s.comms.LoadAndDelete(hostPID); ok {
 		in.pending = append(in.pending, s.commCall(hostPID, proc, name.(string)))
@@ -249,6 +253,23 @@ func (s *supervisor) commCall(hostPID int, proc *simulation.Process, name string
 			}
 			if result != 0 {
 				failed(syscall.Errno(-result))
+			}
+		},
+	}
+}
+
+// noNewPrivsCall sets the kernel's own flag that an exec gives the initial process no more than it has, for the flag of the command line: the process and whatever it makes have it, which the kernel then enforces for the host's own set-ID files and the filters of seccomp that the guest installs, as well as the simulation does for the virtual ones.
+func (s *supervisor) noNewPrivsCall() injectedCall {
+	return injectedCall{
+		prepare: func(*ptraceRegs) (uintptr, [6]uint64, bool) {
+			// ISOLATION: native prctl in the initial guest process.
+			// Checked against: the isolation invariant -- it only takes privileges from the initial process and its descendants, and gives none.
+			// Safe because: the kernel's flag cannot be unset, and it is the guest's own, as the flag of the command line says.
+			return unix.SYS_PRCTL, [6]uint64{unix.PR_SET_NO_NEW_PRIVS, 1}, true
+		},
+		finish: func(result int64) {
+			if result != 0 {
+				slog.Warn("cannot set the kernel's flag that an exec gives the initial process no more than it has; the simulation's own is set", "errno", syscall.Errno(-result))
 			}
 		},
 	}

@@ -272,6 +272,10 @@ jobs:
           # Phase 6 (capabilities): what a guest reads of its capabilities is the simulation's, which the runner's are not (setpriv reads the inheritable set by capget, and says none for the runner's user)
           [ "$(/tmp/simulacra run --user 0:0 --in-memory --cap-drop ALL --cap-add NET_RAW setpriv --dump 2>/dev/null | grep '^Inheritable')" = 'Inheritable capabilities: net_raw' ]
 
+          # Phase 6 (capabilities): the flag that an exec gives no more is the guest's own, and not the runner's (which a container that is told so has set, and which setpriv reads by prctl)
+          [ "$(/tmp/simulacra run --no-new-privileges setpriv --dump 2>/dev/null | grep '^no_new_privs')" = 'no_new_privs: 1' ]
+          [ "$(/tmp/simulacra run setpriv --dump 2>/dev/null | grep '^no_new_privs')" = 'no_new_privs: 0' ]
+
           # Phase 2 (VFS): --root confines the guest, so a command that is only on the host is not found
           mkdir -p /tmp/empty-root
           rc=0
