@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -29,18 +30,23 @@ type ProcView interface {
 	Threads(group int) []int
 }
 
-// ProcFile is a file of /proc that the supervisor writes the contents of, from what the host has of the task and what the guest sees of it: a task's `status` and `stat`.
+// ProcFile is a file of /proc that the supervisor writes the contents of, from what the host has and what the guest sees instead: a task's `status` and `stat`, and the files of the system that say what the guest is (the names of its UTS namespace, the command line of its kernel).
 type ProcFile struct {
-	// Name is the file's name: "status" or "stat".
+	// Name is the file's name: "status" or "stat" of a task, and the path below /proc of a file of the system ("cmdline", "sys/kernel/hostname").
 	Name string
-	// Path is the path of the host's file of the task.
+	// Path is the path of the host's file.
 	Path string
-	// Task is the task the file is of.  Its Host is the one to read the host's file of.
+	// Task is the task the file is of, if it is of one.  Its Host is the one to read the host's file of.
 	Task ProcTask
+	// System says that the file is of the system and no task's.
+	System bool
 }
 
 // procGenerated are the files of a task's /proc directory whose contents say what the host knows, where the guest's view differs.
 var procGenerated = map[string]bool{"status": true, "stat": true}
+
+// procSystem are the files of /proc, by their path below it, whose contents are the guest's and not the host's.
+var procSystem = map[string]bool{"cmdline": true, "filesystems": true, "sys/kernel/hostname": true, "sys/kernel/domainname": true}
 
 // procNumber is the task ID that a name of /proc spells, as the kernel reads one: decimal digits, with no sign, no leading zero and no spaces.
 func procNumber(name string) (int, bool) {
@@ -82,9 +88,22 @@ func procWalk(parts []string, view ProcView) (host []string, task *ProcTask, err
 	return host, task, nil
 }
 
-// procFileOf is the generated file that the names (of the host's /proc, as procWalk gives them) lead to, if they lead to one: a task's own, or a thread's below its "task" directory.
+// ProcSystemFiles lists the files of the system that the supervisor writes the contents of, by their path below /proc.
+func ProcSystemFiles() []string {
+	names := make([]string, 0, len(procSystem))
+	for name := range procSystem {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+// procFileOf is the generated file that the names (of the host's /proc, as procWalk gives them) lead to, if they lead to one: a task's own, or a thread's below its "task" directory, or one of the system's.
 func procFileOf(names []string, task *ProcTask) *ProcFile {
 	if task == nil {
+		if name := strings.Join(names, "/"); procSystem[name] {
+			return &ProcFile{Name: name, Path: "/proc/" + name, System: true}
+		}
 		return nil
 	}
 	switch {

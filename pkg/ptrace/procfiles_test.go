@@ -68,3 +68,30 @@ func TestVirtualGroup(t *testing.T) {
 		}
 	}
 }
+
+// The VFS names the files of the system that the supervisor writes, and each has a generator: what it makes is the guest's, and the names of its UTS namespace are those of the reader's own.
+func TestSystemFilesAreMade(t *testing.T) {
+	for _, name := range vfs.ProcSystemFiles() {
+		if systemFiles[name] == nil {
+			t.Errorf("/proc/%s is the supervisor's and has no generator", name)
+		}
+	}
+	if len(systemFiles) != len(vfs.ProcSystemFiles()) {
+		t.Errorf("%d generators for %d files", len(systemFiles), len(vfs.ProcSystemFiles()))
+	}
+	sim, parent := newTestProc(t, os.Getpid())
+	s := &supervisor{sim: sim}
+	ctx := socksCtx(sim, parent, 0)
+	parent.UTS().SetHostname("spoon")
+	parent.UTS().SetDomainname("matrix")
+	for name, want := range map[string]string{
+		"sys/kernel/hostname": "spoon\n", "sys/kernel/domainname": "matrix\n", "cmdline": "BOOT_IMAGE=/vmlinuz\n",
+	} {
+		if got, errno := s.procFileData(ctx, &vfs.ProcFile{Name: name, System: true}); errno != 0 || string(got) != want {
+			t.Errorf("%s = %q, %d, want %q", name, got, errno, want)
+		}
+	}
+	if got, errno := s.procFileData(ctx, &vfs.ProcFile{Name: "filesystems", System: true}); errno != 0 || !strings.Contains(string(got), "nodev\ttmpfs\n") {
+		t.Errorf("filesystems = %q, %d", got, errno)
+	}
+}

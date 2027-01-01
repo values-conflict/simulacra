@@ -422,14 +422,17 @@ func (v *VirtualFS) resolveLayers(m *Mount, rel, p string, opts ResolveOpts) (*R
 
 // procEntry tells what of /proc's is the entry r, which is of the names in the host's /proc, for the reader: what it is owned by, that it is a listing that the host's is wrong for, or a file that the supervisor writes.
 func procEntry(m *Mount, r *Resolved, names []string, task *ProcTask, opts ResolveOpts) {
-	if m.FSType != FSTypeProc || opts.Self == nil || opts.Self.Procs == nil {
+	if m.FSType != FSTypeProc || opts.Self == nil {
 		return
+	}
+	r.ProcFile = procFileOf(names, task)
+	if opts.Self.Procs == nil {
+		return // the host's numbers are the guest's
 	}
 	if task != nil {
 		r.Proc = task
 		r.UID, r.GID = task.UID, task.GID // the kernel's owner of what is of a task is the task's effective identity
 	}
-	r.ProcFile = procFileOf(names, task)
 	r.ProcList = len(names) == 0 || task != nil && len(names) == 2 && names[1] == "task"
 }
 

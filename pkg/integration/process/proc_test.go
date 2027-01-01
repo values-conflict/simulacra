@@ -307,3 +307,76 @@ int main(void) {
 }
 `)
 }
+
+// The files of /proc that say what the system is say what the guest is: the host names of its UTS namespace (its own after it makes one, and as it sets them), and the command line and file system types that do not give away the host's.  A write to them is refused as to a read-only mount, and what else is in /proc/sys is the host's.
+func TestProcSystemFilesAreTheGuests(t *testing.T) {
+	program := procHelpers + `
+#include <sched.h>
+#include <sys/utsname.h>
+
+static int is(const char *path, const char *want) {
+	char text[1024];
+	return slurp(path, text, sizeof text) >= 0 && !strcmp(text, want);
+}
+
+int main(void) {
+	char text[4096];
+	struct utsname u;
+
+	CHECK(1, is("/proc/cmdline", "BOOT_IMAGE=/vmlinuz\n"));
+	CHECK(2, slurp("/proc/filesystems", text, sizeof text) > 0 && strstr(text, "nodev\ttmpfs\n") && strstr(text, "\text4\n"));
+	CHECK(3, is("/proc/sys/kernel/hostname", "spoon\n") && is("/proc/sys/kernel/domainname", "matrix\n"));
+
+	/* what the guest sets is what it reads, and the calls agree */
+	CHECK(4, sethostname("renamed", 7) == 0 && is("/proc/sys/kernel/hostname", "renamed\n"));
+	CHECK(5, setdomainname("nis", 3) == 0 && is("/proc/sys/kernel/domainname", "nis\n"));
+	CHECK(6, uname(&u) == 0 && !strcmp(u.nodename, "renamed") && !strcmp(u.domainname, "nis"));
+
+	/* a namespace of its own is its own names, and the parent's are as they were */
+	pid_t child = fork();
+	if (child == 0) {
+		if (unshare(CLONE_NEWUTS) != 0) _exit(10);
+		if (!is("/proc/sys/kernel/hostname", "renamed\n")) _exit(11); /* it starts with the names of the namespace it left */
+		if (sethostname("inner", 5) != 0 || !is("/proc/sys/kernel/hostname", "inner\n")) _exit(12);
+		_exit(0);
+	}
+	int status;
+	CHECK(7, waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	CHECK(8, is("/proc/sys/kernel/hostname", "renamed\n"));
+
+	/* a read-only mount, to a guest that may write the file, and permission's own answer to one that may not */
+	FAILS(9, open("/proc/sys/kernel/hostname", O_WRONLY), EROFS);
+	FAILS(10, open("/proc/sys/kernel/hostname", O_RDONLY | O_TRUNC), EROFS);
+	FAILS(11, open("/proc/cmdline", O_WRONLY), EACCES);
+	struct stat sb;
+	CHECK(12, stat("/proc/sys/kernel/hostname", &sb) == 0 && S_ISREG(sb.st_mode) && (sb.st_mode & 0777) == 0644);
+	CHECK(13, stat("/proc/cmdline", &sb) == 0 && S_ISREG(sb.st_mode) && (sb.st_mode & 0777) == 0444);
+
+	/* the rest of /proc/sys is the host's, which is what uname says as well */
+	CHECK(14, slurp("/proc/sys/kernel/osrelease", text, sizeof text) > 0 && uname(&u) == 0 && !strncmp(text, u.release, strlen(u.release)));
+	return 0;
+}
+`
+	runCGuestIn(t, simulation.Config{VirtualUID: 0, VirtualGID: 0, Hostname: "spoon", Domainname: "matrix"}, program)
+
+	// a guest that is not root has no write permission on them, which is what it is told first
+	runCGuestIn(t, simulation.Config{VirtualUID: 1000, VirtualGID: 1000, Hostname: "spoon"}, procHelpers+`
+int main(void) {
+	FAILS(1, open("/proc/sys/kernel/hostname", O_WRONLY), EACCES);
+	CHECK(2, field_of("/proc/self/status", "Pid") == getpid());
+	return 0;
+}
+`)
+}
+
+// What /proc says of the system is the guest's under --pid=host as well: the host's IDs are the guest's there, and the names are not.
+func TestProcSystemFilesUnderPIDHost(t *testing.T) {
+	runCGuestIn(t, simulation.Config{PIDHost: true, Hostname: "spoon"}, procHelpers+`
+int main(void) {
+	char text[256];
+	CHECK(1, slurp("/proc/sys/kernel/hostname", text, sizeof text) > 0 && !strcmp(text, "spoon\n"));
+	CHECK(2, slurp("/proc/cmdline", text, sizeof text) > 0 && !strcmp(text, "BOOT_IMAGE=/vmlinuz\n"));
+	return 0;
+}
+`)
+}

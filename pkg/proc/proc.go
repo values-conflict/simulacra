@@ -149,3 +149,27 @@ func Stat(host []byte, t Task) []byte {
 	state := t.state(fields[0][0])
 	return fmt.Appendf(nil, "%d %s %c %d %d %d 0 -1 %s", t.ID, s[open:end+1], state, t.Parent, t.PGID, t.SID, fields[6])
 }
+
+// Cmdline is the file `cmdline` of the system: what a kernel that booted the guest was given.  The host's is its own boot parameters (its root device, its options, what a program that reads them would act on), and the guest is given the least that a program that reads them can work with.
+func Cmdline() []byte { return []byte("BOOT_IMAGE=/vmlinuz\n") }
+
+// Filesystems is the file `filesystems` of the system: the types that a `mount` may name, as the guest has them (some are for devices that nothing here has, which a program that is told they are not there refuses to go on for).  Each line is the type, with `nodev` before it if no device is behind it.
+func Filesystems() []byte {
+	var b strings.Builder
+	for _, t := range []struct {
+		nodev bool
+		name  string
+	}{
+		{true, "sysfs"}, {true, "tmpfs"}, {true, "proc"}, {true, "cgroup"}, {true, "cgroup2"}, {true, "devtmpfs"}, {true, "devpts"},
+		{true, "mqueue"}, {true, "overlay"}, {false, "ext4"}, {false, "xfs"},
+	} {
+		if t.nodev {
+			b.WriteString("nodev")
+		}
+		b.WriteString("\t" + t.name + "\n")
+	}
+	return []byte(b.String())
+}
+
+// Name is the file of a name of a UTS namespace (`hostname`, `domainname` of the kernel's sysctl): the name and a newline.
+func Name(name string) []byte { return []byte(name + "\n") }

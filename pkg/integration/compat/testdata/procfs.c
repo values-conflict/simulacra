@@ -1,6 +1,7 @@
 /* what a program sees of itself and of the tasks around it in /proc: the files `status` and `stat`, the names that lead to the program's own task, and what is listed.  The numbers of tasks are not printed (they are the guest's own on simulacra), only what they say of each other, and the names of the lines of a `status` in the order they come, which is the kernel's and does not vary.  The helpers are in common.h, which is put before this. */
 #include <pthread.h>
 #include <sys/prctl.h>
+#include <sys/utsname.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 
@@ -49,6 +50,11 @@ static int listed(const char *dir, const char *want) {
 	while (d && (e = readdir(d))) if (!strcmp(e->d_name, want)) found = 1;
 	if (d) closedir(d);
 	return found;
+}
+
+static int uname_release_is(const char *text) {
+	struct utsname u;
+	return uname(&u) == 0 && !strncmp(text, u.release, strlen(u.release));
 }
 
 static volatile int ready, release;
@@ -158,6 +164,14 @@ int main(int argc, char **argv) {
 	yes("read-end", read(fd, b, sizeof b) == 0);
 	yes("read-again", lseek(fd, 0, SEEK_SET) == 0 && read(fd, b, 5) == 5 && !memcmp(b, "Name:", 5));
 	close(fd);
+
+	/* the files of the system that say what it is: the names agree with the calls, and the command line and the types are there */
+	char name[256];
+	yes("hostname-file", slurp("/proc/sys/kernel/hostname", text, sizeof text) > 0 && gethostname(name, sizeof name) == 0 && !strcmp(text, strcat(name, "\n")));
+	yes("domainname-file", slurp("/proc/sys/kernel/domainname", text, sizeof text) > 0 && getdomainname(name, sizeof name) == 0 && !strcmp(text, strcat(name, "\n")));
+	yes("cmdline-line", slurp("/proc/cmdline", text, sizeof text) > 1 && text[strlen(text) - 1] == '\n');
+	yes("filesystems-known", slurp("/proc/filesystems", text, sizeof text) > 0 && strstr(text, "\tproc\n") && strstr(text, "\ttmpfs\n"));
+	yes("osrelease-file", slurp("/proc/sys/kernel/osrelease", text, sizeof text) > 0 && uname_release_is(text));
 
 	/* a child, and a thread: named by the number that the calls give them */
 	int hold[2];

@@ -136,3 +136,40 @@ func TestStatMalformed(t *testing.T) {
 		}
 	}
 }
+
+// The kernel's command line is the same everywhere, and ends its line.
+func TestCmdline(t *testing.T) {
+	got := string(Cmdline())
+	if got != "BOOT_IMAGE=/vmlinuz\n" {
+		t.Errorf("cmdline = %q", got)
+	}
+}
+
+// Each line of the filesystems is a type, after `nodev` if no device is behind it, and a program that looks for one of the types that a container's runtime asks for finds it.
+func TestFilesystems(t *testing.T) {
+	seen := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSuffix(string(Filesystems()), "\n"), "\n") {
+		nodev, name, ok := strings.Cut(line, "\t")
+		if !ok || name == "" || nodev != "" && nodev != "nodev" {
+			t.Errorf("line %q is not of the form the kernel writes", line)
+		}
+		seen[name] = true
+	}
+	for _, want := range []string{"proc", "tmpfs", "sysfs", "devtmpfs", "devpts", "mqueue", "cgroup", "cgroup2", "overlay", "ext4", "xfs"} {
+		if !seen[want] {
+			t.Errorf("filesystems lacks %s", want)
+		}
+	}
+	if !strings.HasSuffix(string(Filesystems()), "\n") {
+		t.Error("the last line is not ended")
+	}
+}
+
+func TestName(t *testing.T) {
+	if got := string(Name("spoon")); got != "spoon\n" {
+		t.Errorf("name = %q", got)
+	}
+	if got := string(Name("")); got != "\n" {
+		t.Errorf("empty name = %q", got)
+	}
+}

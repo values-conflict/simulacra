@@ -225,3 +225,29 @@ func TestProcListingLeavesOutATaskThatIsGone(t *testing.T) {
 		t.Errorf("tasks listed = %v, want 5 alone: 9 is gone", got)
 	}
 }
+
+// The files of the system that the supervisor writes are the few that say what the guest is, found by their path below /proc with no task, whether the reader has a view of the tasks or not; what else is below /proc is the host's, and so is any of them to the supervisor's own resolution, which is no guest's.
+func TestProcSystemFiles(t *testing.T) {
+	v, opts, _ := procVFS(t)
+	want := []string{"cmdline", "filesystems", "sys/kernel/domainname", "sys/kernel/hostname"}
+	if got := ProcSystemFiles(); !slices.Equal(got, want) {
+		t.Fatalf("system files = %v, want %v", got, want)
+	}
+	plain := ResolveOpts{Follow: true, Self: &Self{TGID: os.Getpid(), TID: os.Getpid()}} // the host's numbers are the guest's
+	for _, o := range []ResolveOpts{opts, plain} {
+		for _, name := range want {
+			r, err := v.Resolve("/proc/"+name, o)
+			if err != nil || r.ProcFile == nil || !r.ProcFile.System || r.ProcFile.Name != name || r.ProcFile.Path != "/proc/"+name {
+				t.Errorf("/proc/%s = %+v, %v, want the supervisor's file of it", name, r.ProcFile, err)
+			}
+		}
+		for _, name := range []string{"uptime", "sys/kernel/osrelease", "sys/kernel", "sys", "version", "sys/kernel/hostname/x"} {
+			if r, err := v.Resolve("/proc/"+name, o); err == nil && r.ProcFile != nil {
+				t.Errorf("/proc/%s is the supervisor's: %+v", name, r.ProcFile)
+			}
+		}
+	}
+	if r, err := v.Resolve("/proc/cmdline", ResolveOpts{Follow: true}); err != nil || r.ProcFile != nil {
+		t.Errorf("/proc/cmdline of a resolution that is no guest's = %+v, %v, want the host's own", r.ProcFile, err)
+	}
+}

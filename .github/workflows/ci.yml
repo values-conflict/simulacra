@@ -272,6 +272,9 @@ jobs:
           # Phase 6 (/proc): the numbers in /proc are the guest's, and a task's files say what the guest is: the shell is process 1 in its own view, and the user that it was made, and not the runner's
           [ "$(/tmp/simulacra run --user 0:0 --in-memory sh -c 'read -r pid rest < /proc/self/stat; while read -r k uid rest; do [ "$k" = Uid: ] && break; done < /proc/self/status; echo "$pid $uid"' 2>/dev/null)" = '1 0' ]
 
+          # Phase 6 (/proc): the host name that the guest reads there is its namespace's, and not the runner's
+          [ "$(/tmp/simulacra run --hostname spoon cat /proc/sys/kernel/hostname 2>/dev/null)" = 'spoon' ]
+
           # Phase 6 (capabilities): what a guest reads of its capabilities is the simulation's, which the runner's are not (setpriv reads the inheritable set by capget, and says none for the runner's user)
           [ "$(/tmp/simulacra run --user 0:0 --in-memory --cap-drop ALL --cap-add NET_RAW setpriv --dump 2>/dev/null | grep '^Inheritable')" = 'Inheritable capabilities: net_raw' ]
 

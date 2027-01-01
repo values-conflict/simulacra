@@ -6,6 +6,7 @@ package ptrace
 
 import (
 	"os"
+	"strings"
 	"syscall"
 
 	"github.com/values-conflict/simulacra/pkg/proc"
@@ -24,7 +25,11 @@ func (s *supervisor) openProcFile(ctx *simulation.SyscallCtx, regs *ptraceRegs, 
 		fail(syscall.EEXIST)
 		return
 	case flags&unix.O_ACCMODE != unix.O_RDONLY || flags&unix.O_TRUNC != 0:
-		fail(syscall.EACCES)
+		if r.ProcFile.System && strings.HasPrefix(r.ProcFile.Name, "sys/") && r.HasAccessPerm(creds, 0o222) {
+			fail(syscall.EROFS) // /proc/sys is a read-only mount, as it is in a container: what a guest sets is the guest's, and this is not the place of it
+		} else {
+			fail(syscall.EACCES)
+		}
 		return
 	}
 	data, errno := s.procFileData(ctx, r.ProcFile)
@@ -37,6 +42,12 @@ func (s *supervisor) openProcFile(ctx *simulation.SyscallCtx, regs *ptraceRegs, 
 
 // procFileData is what the file f of a task says to the guest that asks: the host's file of the task, with what the guest has a different value of put in.
 func (s *supervisor) procFileData(ctx *simulation.SyscallCtx, f *vfs.ProcFile) ([]byte, syscall.Errno) {
+	if f.System {
+		if generate, ok := systemFiles[f.Name]; ok {
+			return generate(ctx.Process), 0
+		}
+		return nil, syscall.ENOENT // coverage exception: the files that the VFS says are the supervisor's are those of the table, which a test checks
+	}
 	ns := ctx.Process.PIDNamespace()
 	target, ok := ns.Lookup(simulation.VirtualPID(f.Task.ID))
 	if !ok || target.Ended() { // gone since it was found
@@ -58,6 +69,14 @@ func (s *supervisor) procFileData(ctx *simulation.SyscallCtx, f *vfs.ProcFile) (
 		return proc.Stat(host, task), 0
 	}
 	return proc.Status(host, task), 0
+}
+
+// systemFiles make the files of the system, by the path below /proc that the VFS names them by, for the task that reads them.
+var systemFiles = map[string]func(reader *simulation.Process) []byte{
+	"cmdline":               func(*simulation.Process) []byte { return proc.Cmdline() },
+	"filesystems":           func(*simulation.Process) []byte { return proc.Filesystems() },
+	"sys/kernel/hostname":   func(reader *simulation.Process) []byte { return proc.Name(reader.UTS().Hostname()) },
+	"sys/kernel/domainname": func(reader *simulation.Process) []byte { return proc.Name(reader.UTS().Domainname()) },
 }
 
 // virtualGroup is the guest's ID for a process group or session that the host has the ID host of.  One that no supervised task leads (the group of the supervisor itself) is the initial process's, as a container's init leads its own.
