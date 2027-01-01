@@ -147,6 +147,9 @@ int main(void) {
 	/* owned by the task's effective identity, read-only */
 	CHECK(41, stat("/proc/1", &sb) == 0 && S_ISDIR(sb.st_mode) && sb.st_uid == geteuid() && sb.st_gid == getegid());
 	CHECK(42, stat("/proc/self/status", &sb) == 0 && S_ISREG(sb.st_mode) && (sb.st_mode & 0777) == 0444 && sb.st_uid == geteuid());
+	CHECK(67, lstat("/proc/self/exe", &sb) == 0 && S_ISLNK(sb.st_mode) && sb.st_uid == geteuid() && sb.st_gid == getegid()); /* the links of a task are its own as well, and not the supervisor's user's */
+	CHECK(68, lstat("/proc/self/cwd", &sb) == 0 && S_ISLNK(sb.st_mode) && sb.st_uid == geteuid() && sb.st_gid == getegid());
+	CHECK(69, lstat("/proc/self/ns/uts", &sb) == 0 && S_ISLNK(sb.st_mode) && sb.st_uid == geteuid() && sb.st_gid == getegid());
 	FAILS(43, open("/proc/self/status", O_WRONLY), EACCES);
 	FAILS(44, open("/proc/self/status", O_RDWR), EACCES);
 	FAILS(45, open("/proc/self/status", O_RDONLY | O_CREAT | O_EXCL, 0644), EEXIST);
@@ -175,6 +178,7 @@ int main(void) {
 	CHECK(63, value(st, "CapEff", v, sizeof v) && !strcmp(v, "0000000000000000"));
 	CHECK(64, value(st, "CapPrm", v, sizeof v) && !strcmp(v, "0000000000000000"));
 	CHECK(65, stat("/proc/self/status", &sb) == 0 && sb.st_uid == 6);
+	CHECK(58, lstat("/proc/self/exe", &sb) == 0 && sb.st_uid == 6); /* a link follows the identity that the task has now */
 	CHECK(66, prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && field_of("/proc/self/status", "NoNewPrivs") == 1);
 	return 0;
 }

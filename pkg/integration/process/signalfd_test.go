@@ -65,6 +65,15 @@ int main(void) {
 	char few[16];
 	CHECK(15, read(sfd, few, sizeof few) == -1 && errno == EINVAL);
 
+	/* a call that fails makes no descriptor to note; the mask of one that there is can be changed, and what it reports is still the guest's */
+	errno = 0;
+	CHECK(18, signalfd(999, &mask, 0) == -1 && errno == EBADF);
+	sigset_t only_usr2;
+	sigemptyset(&only_usr2);
+	sigaddset(&only_usr2, SIGUSR2);
+	CHECK(19, signalfd(sfd, &only_usr2, 0) == sfd);
+	CHECK(20, kill(getpid(), SIGUSR2) == 0 && read(sfd, &info, sizeof info) == sizeof info && info.ssi_signo == SIGUSR2 && info.ssi_pid == (unsigned)getpid());
+
 	/* a pipe that has the number that a signalfd had is a pipe: what is read from it is what was written, whatever it looks like */
 	close(sfd);
 	int fds[2];

@@ -36,6 +36,15 @@ func TestPseudoTerminalsOfAGuest(t *testing.T) {
 #include <sys/sysmacros.h>
 #include <termios.h>
 
+/* the terminal that a stat says a task has, and the group in front of it */
+static int terminal_fields(const char *file, int *tty, int *tpgid) {
+	char text[2048], state;
+	int ppid, pgrp, session;
+	if (slurp(file, text, sizeof text) <= 0) return 0;
+	char *end = strrchr(text, ')');
+	return end && sscanf(end + 1, " %c %d %d %d %d %d", &state, &ppid, &pgrp, &session, tty, tpgid) == 6;
+}
+
 int main(void) {
 	char name[64], path[64], buf[32];
 	struct stat sb;
@@ -53,6 +62,14 @@ int main(void) {
 	char num[16];
 	snprintf(num, sizeof num, "%d", n);
 	CHECK(6, names("/dev/pts", num));
+
+	/* a second terminal is another slave, and both are listed */
+	int master2 = posix_openpt(O_RDWR | O_NOCTTY), n2 = -1;
+	CHECK(15, master2 >= 0 && grantpt(master2) == 0 && unlockpt(master2) == 0 && ioctl(master2, TIOCGPTN, &n2) == 0 && n2 != n);
+	char num2[16];
+	snprintf(num2, sizeof num2, "%d", n2);
+	CHECK(16, names("/dev/pts", num) && names("/dev/pts", num2));
+	close(master2);
 
 	/* a pair that talks, with no line editing between */
 	int slave = open(path, O_RDWR | O_NOCTTY);
@@ -78,6 +95,24 @@ int main(void) {
 	CHECK(20, !names("/dev/pts", "FOREIGN"));
 	FAILS(21, open("/dev/pts/FOREIGN", O_RDWR | O_NOCTTY), ENOENT);
 	FAILS(22, stat("/dev/pts/FOREIGN", &sb), ENOENT);
+
+	/* a task with no terminal has none in its stat, as the kernel writes it; a session leader that opens a slave takes it as its own, and its stat has the device of the slave and the group in front of it, which are what its own calls say */
+	int tty = 1, tpgid = 1;
+	CHECK(40, terminal_fields("/proc/self/stat", &tty, &tpgid) && tty == 0 && tpgid == -1);
+	pid_t child = fork();
+	if (child == 0) {
+		setsid();
+		int own = open(path, O_RDWR);
+		int code = own < 0 ? 10
+			: !terminal_fields("/proc/self/stat", &tty, &tpgid) ? 11
+			: tty != (136 << 8 | (n & 0xff) | (n & ~0xff) << 12) ? 12 /* the kernel's encoding of the device */
+			: tpgid != getpgrp() ? 13
+			: tcgetpgrp(own) != tpgid ? 14 : 0;
+		if (code) fprintf(stderr, "the terminal of a session leader: %d (tty %d, group %d, own group %d)\n", code, tty, tpgid, getpgrp());
+		_exit(code);
+	}
+	int status;
+	CHECK(41, waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 
 	/* let go of, it is gone from /dev/pts, whose numbers the host gives to others */
 	close(slave);

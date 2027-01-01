@@ -7,6 +7,7 @@ package ptrace
 import (
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -79,6 +80,7 @@ func (s *supervisor) procFileData(ctx *simulation.SyscallCtx, f *vfs.ProcFile) (
 	sid, _ := unix.Getsid(target.HostPID())
 	task.PGID, task.SID = virtualGroup(ns, pgid), virtualGroup(ns, sid)
 	if f.Name == "stat" {
+		task.Terminal = s.guestTerminal(ns, host)
 		return proc.Stat(host, task), 0
 	}
 	return proc.Status(host, task), 0
@@ -106,6 +108,16 @@ func (s *supervisor) mapPath(task *simulation.Process) func(string) string {
 		}
 		return host
 	}
+}
+
+// guestTerminal is the terminal that the host's `stat` of a task gives, if it is one that the guest has a device for: a slave of the host's devpts that /dev/pts lists (see ptySlaves), which a guest that holds it can open by the number that the stat gives; with the group in front of it as the guest numbers it, as the terminal's own calls say it.  The terminal of the supervisor that no guest holds, and any other kind, is none.
+func (s *supervisor) guestTerminal(ns *simulation.PIDNamespace, host []byte) proc.Terminal {
+	device, group, _ := proc.HostTerminal(host) // a file that says none, or cannot be read so, is the device 0, which is no slave
+	n, pty := proc.PtyNumber(device)
+	if !pty || !slices.ContainsFunc(s.ptySlaves(), func(p vfs.PtySlave) bool { return p.N == n }) {
+		return proc.Terminal{}
+	}
+	return proc.Terminal{Device: device, Group: virtualGroup(ns, group)}
 }
 
 // virtualGroup is the guest's ID for a process group or session that the host has the ID host of.  One that no supervised task leads (the group of the supervisor itself) is the initial process's, as a container's init leads its own.

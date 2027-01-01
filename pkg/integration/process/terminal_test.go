@@ -212,13 +212,27 @@ func TestTerminalProcessGroupsAreTheGuests(t *testing.T) {
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #define CHECK(n, cond) do { if (!(cond)) { printf("check %d: %s (errno %d, tcgetpgrp %d, getpgrp %d)\n", n, #cond, errno, (int)tcgetpgrp(0), (int)getpgrp()); return n; } } while (0)
 
+/* the terminal that the stat of this task says it has, and the group in front of it */
+static int terminal_fields(int *tty, int *tpgid) {
+	char text[2048], state;
+	int ppid, pgrp, session;
+	FILE *f = fopen("/proc/self/stat", "r");
+	if (!f) return 0;
+	size_t n = fread(text, 1, sizeof text - 1, f);
+	fclose(f);
+	text[n] = 0;
+	char *end = strrchr(text, ')');
+	return end && sscanf(end + 1, " %c %d %d %d %d %d", &state, &ppid, &pgrp, &session, tty, tpgid) == 6;
+}
+
 int main(void) {
-	int sid = -1, out = -1;
+	int sid = -1, out = -1, tty = 0, tpgid = 0;
 	signal(SIGTTOU, SIG_IGN); /* a shell does too, for the time it takes the terminal from a job */
 
 	/* the foreground group of the terminal is the guest's own, in its own numbers */
@@ -234,6 +248,10 @@ int main(void) {
 	int again = open(name, O_RDWR | O_NOCTTY);
 	CHECK(22, again >= 0);
 	close(again);
+
+	/* it is the terminal of the guest's own in its stat, as ps reads it: the device of the slave, and the group in front of it */
+	unsigned m = minor(sb.st_rdev);
+	CHECK(23, terminal_fields(&tty, &tpgid) && tty == (int)(136 << 8 | (m & 0xff) | (m & ~0xffu) << 12) && tpgid == getpgrp());
 
 	/* a job: a child in a group of its own, which the terminal is given to and takes back from */
 	int hold[2];
@@ -251,6 +269,7 @@ int main(void) {
 	CHECK(7, tcsetpgrp(0, child) == 0);
 	CHECK(8, tcgetpgrp(0) == child);
 	CHECK(9, ioctl(0, TIOCGPGRP, &out) == 0 && out == child);
+	CHECK(24, terminal_fields(&tty, &tpgid) && tpgid == child); /* a group that a task of the guest leads */
 	CHECK(10, tcsetpgrp(0, getpgrp()) == 0);
 	CHECK(11, tcgetpgrp(0) == getpgrp());
 
@@ -279,7 +298,13 @@ int main(void) {
 	int status;
 	CHECK(16, waitpid(child, &status, 0) == child && waitpid(member, &status, 0) == member);
 	printf("ok\n");
-	return 0;
+	fflush(stdout);
+
+	/* a terminal that no guest holds is the host's: the task has it still, and its stat says none */
+	close(0);
+	close(1);
+	close(2);
+	return terminal_fields(&tty, &tpgid) && tty == 0 && tpgid == -1 ? 0 : 30;
 }
 `)
 	if exit != 0 || !strings.Contains(output, "ok\r\n") {

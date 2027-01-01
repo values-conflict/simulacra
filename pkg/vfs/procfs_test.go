@@ -366,6 +366,15 @@ func TestProcLinksOfAnotherTask(t *testing.T) {
 			t.Errorf("%s = %q, %v, want a link to %s", name, r.SymlinkTarget, err, want)
 		}
 	}
+	// the kernel's owner of a link of a task is the task's effective identity, where the host's is the supervisor's user
+	for name, want := range map[string][2]uint32{"/proc/5/exe": {1000, 2000}, "/proc/5/fd/0": {1000, 2000}, "/proc/5/fd/1": {1000, 2000}, "/proc/self/cwd": {1000, 2000}, "/proc/9/root": {0, 0}} {
+		r, err := v.Resolve(name, noFollow)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+		} else if r.UID != want[0] || r.GID != want[1] {
+			t.Errorf("%s is owned by %d:%d, want the task's %d:%d", name, r.UID, r.GID, want[0], want[1])
+		}
+	}
 	// a descriptor that the view has no name for is the host's link, as it says, and a name that is no number is no descriptor
 	if r, err := v.Resolve("/proc/5/fd/1", noFollow); err != nil || !r.IsSymlink || r.SymlinkTarget == "" || r.SymlinkTarget == "/bin/prog" {
 		t.Errorf("/proc/5/fd/1 = %q, %v, want the host's own link", r.SymlinkTarget, err)

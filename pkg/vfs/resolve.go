@@ -417,6 +417,9 @@ func (v *VirtualFS) resolveLayers(m *Mount, rel, p string, opts ResolveOpts) (*R
 			if err != nil {
 				return nil, "", err
 			}
+			if guestProc && task != nil && opts.Self.Procs != nil {
+				r.UID, r.GID = task.UID, task.GID // as for the rest of what is of a task: the host's owner of its links is the supervisor's user
+			}
 			if opts.Self != nil { // read by the supervisor, these would name the supervisor
 				switch host {
 				case "/proc/self":

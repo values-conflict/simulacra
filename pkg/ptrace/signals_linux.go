@@ -184,7 +184,7 @@ func (s *supervisor) handleSignalfdRead(ctx *simulation.SyscallCtx, regs *ptrace
 			return
 		}
 		data := make([]byte, result-result%signalfdInfoSize)
-		if ctx.ReadMem(buf, data) != nil {
+		if ctx.ReadMem(buf, data) != nil { // coverage exception: the kernel has just written the buffer, which is gone only if another thread of the guest unmapped it while this one was in the call, which no test can time
 			return
 		}
 		changed := false

@@ -120,6 +120,62 @@ func TestStat(t *testing.T) {
 	}
 }
 
+// A task that has a terminal that the guest has a device for says it, with the group in front of it as the guest numbers it; one that has none says so as the kernel does.
+func TestStatTerminal(t *testing.T) {
+	host := "48212 (cat) t 48210 48211 48100 34817 48211 4194304 123\n"
+	task := guestTask()
+	task.Terminal = Terminal{Device: 34817, Group: 5}
+	if got, want := string(Stat([]byte(host), task)), "7 (cat) S 1 5 1 34817 5 4194304 123\n"; got != want {
+		t.Errorf("stat = %q, want %q", got, want)
+	}
+	task.Terminal = Terminal{Device: 34817} // a terminal that nothing is in front of: the group is the kernel's zero
+	if got, want := string(Stat([]byte(host), task)), "7 (cat) S 1 5 1 34817 0 4194304 123\n"; got != want {
+		t.Errorf("stat with no group in front = %q, want %q", got, want)
+	}
+}
+
+// The host's `stat` names its terminal by the device and the group in front of it, where a file that cannot be read so names none.
+func TestHostTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		host          string
+		device, group int
+		ok            bool
+	}{
+		{"48212 (cat) t 48210 48211 48100 34817 48211 4194304 123\n", 34817, 48211, true},
+		{"1 (init) S 0 1 1 0 -1 4194560 1\n", 0, -1, true},
+		{"9 (a) b (c)) Z 8 7 6 5 4 3 2 1\n", 5, 4, true},
+		{"", 0, 0, false},
+		{"1 (x) S 1 2 3\n", 0, 0, false},
+		{"1 (x) S 1 2 3 x 5 6\n", 0, 0, false},
+		{"1 (x) S 1 2 3 4 y 6\n", 0, 0, false},
+	} {
+		device, group, ok := HostTerminal([]byte(tc.host))
+		if device != tc.device || group != tc.group || ok != tc.ok {
+			t.Errorf("HostTerminal(%q) = %d, %d, %v, want %d, %d, %v", tc.host, device, group, ok, tc.device, tc.group, tc.ok)
+		}
+	}
+}
+
+// A slave of a devpts is told by its major number, and its number is the minor, which the kernel's encoding of a device splits around the major above 255.
+func TestPtyNumber(t *testing.T) {
+	for _, tc := range []struct {
+		device int
+		n      int
+		ok     bool
+	}{
+		{136<<8 | 1, 1, true},
+		{136<<8 | 255, 255, true},
+		{136<<8 | 300&0xff | (300&^0xff)<<12, 300, true},
+		{4<<8 | 1, 0, false}, // a virtual console
+		{5<<8 | 2, 0, false}, // the terminal of the process
+		{0, 0, false},
+	} {
+		if n, ok := PtyNumber(tc.device); n != tc.n || ok != tc.ok {
+			t.Errorf("PtyNumber(%d) = %d, %v, want %d, %v", tc.device, n, ok, tc.n, tc.ok)
+		}
+	}
+}
+
 // A task name with parentheses in it, and spaces, is kept whole: the last one ends it.
 func TestStatNameWithParentheses(t *testing.T) {
 	host := "9 (a) b (c)) Z 8 7 6 5 4 3 2 1\n"

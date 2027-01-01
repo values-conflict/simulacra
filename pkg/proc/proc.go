@@ -14,6 +14,44 @@ type Caps struct {
 	Inheritable, Permitted, Effective, Bounding, Ambient uint64
 }
 
+// Terminal is the controlling terminal of a task, as its `stat` says it: the device (the kernel's encoding of the major and minor numbers) and the process group that is in front of it, in the guest's numbers.  The zero value is no terminal.
+type Terminal struct {
+	Device, Group int
+}
+
+// ptyMajor is the major number of the slaves of a devpts.
+const ptyMajor = 136
+
+// HostTerminal is the controlling terminal that the host's `stat` of a task says: the device and the group in front of it, and whether the file is one that can be read so.  A device of zero is no terminal.
+func HostTerminal(host []byte) (device, group int, ok bool) {
+	s := string(host)
+	end := strings.LastIndexByte(s, ')')
+	if end < 0 {
+		return 0, 0, false
+	}
+	fields := strings.SplitN(strings.TrimPrefix(s[end+1:], " "), " ", 7) // the state, the parent, the group, the session, the terminal, the terminal's group, and the rest
+	if len(fields) < 7 {
+		return 0, 0, false
+	}
+	device, err := strconv.Atoi(fields[4])
+	if err != nil {
+		return 0, 0, false
+	}
+	group, err = strconv.Atoi(fields[5])
+	if err != nil {
+		return 0, 0, false
+	}
+	return device, group, true
+}
+
+// PtyNumber is the number of the slave of a devpts that a device of a `stat` is, if it is one.
+func PtyNumber(device int) (int, bool) {
+	if major := device >> 8 & 0xfff; major != ptyMajor {
+		return 0, false
+	}
+	return device&0xff | device>>12&0xfff00, true // the kernel's encoding of a device number, of which the minor is split around the major
+}
+
 // Task is what the guest sees of a task: the IDs of its PID namespace, and the identity it has in the guest's view.
 type Task struct {
 	// ID is the task's own ID (the Pid of its status), and Group the ID of its thread group (its Tgid).
@@ -22,6 +60,8 @@ type Task struct {
 	Parent int
 	// PGID and SID are the IDs of its process group and session.
 	PGID, SID int
+	// Terminal is the terminal that the task has as its own, which is none unless the guest can know it (see [Stat]).
+	Terminal Terminal
 	// Running is whether the task is the one reading the file, which is running as it does; any other is taken to be asleep.
 	Running bool
 	// UID and GID are the real, effective, saved and file system IDs.
@@ -136,7 +176,7 @@ func groups(g []uint32) string {
 
 func capSet(v uint64) string { return fmt.Sprintf("\t%016x\n", v) }
 
-// Stat is the file `stat` of a task: the host's, with the ID, the parent, the process group and the session as the guest numbers them.  The terminal is none (the terminal of the supervisor is the host's, and the guest has no device of the host's to match it with).  The rest, which is the kernel's to know, is kept.  A file it cannot read is returned as it is.
+// Stat is the file `stat` of a task: the host's, with the ID, the parent, the process group and the session as the guest numbers them.  The terminal is the task's [Terminal], which is none (0 and -1, as the kernel writes a task that has none) unless the guest has a device for it: the terminal of the supervisor is the host's.  The rest, which is the kernel's to know, is kept.  A file it cannot read is returned as it is.
 func Stat(host []byte, t Task) []byte {
 	s := string(host)
 	open, end := strings.IndexByte(s, '('), strings.LastIndexByte(s, ')') // the name is the kernel's, and may hold a parenthesis: the last one ends it
@@ -148,7 +188,11 @@ func Stat(host []byte, t Task) []byte {
 		return host
 	}
 	state := t.state(fields[0][0])
-	return fmt.Appendf(nil, "%d %s %c %d %d %d 0 -1 %s", t.ID, s[open:end+1], state, t.Parent, t.PGID, t.SID, fields[6])
+	tty, tpgid := 0, -1
+	if t.Terminal.Device != 0 {
+		tty, tpgid = t.Terminal.Device, t.Terminal.Group
+	}
+	return fmt.Appendf(nil, "%d %s %c %d %d %d %d %d %s", t.ID, s[open:end+1], state, t.Parent, t.PGID, t.SID, tty, tpgid, fields[6])
 }
 
 // Cmdline is the file `cmdline` of the system: what a kernel that booted the guest was given.  The host's is its own boot parameters (its root device, its options, what a program that reads them would act on), and the guest is given the least that a program that reads them can work with.

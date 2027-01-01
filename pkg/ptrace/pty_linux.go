@@ -27,7 +27,7 @@ func (s *supervisor) ptySlaves() []vfs.PtySlave {
 		// Checked against: the supervisor file access rule -- the path is built from the ID of a supervised process, not from guest input.
 		// Safe because: nothing is modified, and what is read decides only which terminals /dev/pts lists, of those the guest holds.
 		fds, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", tgid))
-		if err != nil {
+		if err != nil { // coverage exception: a process that ended between the list of the processes and the read of its descriptors, which no test can time
 			continue // gone
 		}
 		for _, fd := range fds {
@@ -52,7 +52,7 @@ func terminalOf(tgid int, fd string) (int, bool) {
 	switch {
 	case strings.HasSuffix(link, "/ptmx"): // a master: the kernel says which it is, in the descriptor's info
 		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/fdinfo/%s", tgid, fd))
-		if err != nil {
+		if err != nil { // coverage exception: a descriptor that was closed between the reading of its link and of its info, which no test can time
 			return 0, false
 		}
 		for line := range strings.Lines(string(data)) {
