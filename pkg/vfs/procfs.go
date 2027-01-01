@@ -18,6 +18,8 @@ type ProcTask struct {
 	Host int
 	// UID and GID own what /proc has of the task: the kernel's are those of the task's effective identity, which for a guest is the virtual one.
 	UID, GID uint32
+	// Zombie is whether the task has ended and its parent has not reaped it: the kernel has its directory until it does, and the supervisor's own record of it may outlast that, where the parent ignored the end of its child.
+	Zombie bool
 }
 
 // ProcView is the reader's view of the tasks its /proc has: those of the PID namespace it is in.  A reader that has none (nil) is shown the host's directories as they are.
@@ -195,6 +197,11 @@ func (v *VirtualFS) procListing(r *Resolved, entries []DirEntry, view ProcView) 
 		t, ok := view.Task(id)
 		if !ok { // gone since the listing was made
 			continue
+		}
+		if t.Zombie { // the supervisor's record of one may outlast the kernel's, where the parent did not wait for it to be reaped
+			if _, err := v.lookupComponent(r.Mount, "/"+strconv.Itoa(t.Host)); err != nil {
+				continue
+			}
 		}
 		out = append(out, DirEntry{
 			Name: strconv.Itoa(id),

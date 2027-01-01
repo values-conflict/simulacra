@@ -90,6 +90,7 @@ func (s *Simulation) RemoveProcess(hostPID int, proc *Process, rusage syscall.Ru
 	if proc.pidNS != nil {
 		proc.pidNS.unregister(proc.VirtualPID())
 		proc.pidNS.moveWaitableChildren(proc.hostTGID, reaperTGID)
+		proc.pidNS.reparentZombies(proc, reaper)
 	}
 
 	if parent != nil {

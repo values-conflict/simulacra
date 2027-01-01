@@ -2,7 +2,7 @@
 
 Every place where the supervisor uses a resource of the host that guests share, or that a guest's choice could reach, carries an `// ISOLATION:` comment next to it, which says what it uses, which invariant of [DESIGN.md](DESIGN.md)'s "The Isolation Invariant" it was checked against, and why it is safe.  This file is generated from those comments by `go generate` (`gen_isolation.go`): do not edit it, change the comment.  A comment that is missing a part, or cites an invariant that DESIGN.md does not have, makes the generation fail.
 
-72 places.
+73 places.
 
 ## the isolation invariant
 
@@ -73,6 +73,10 @@ Every place where the supervisor uses a resource of the host that guests share, 
 - `pkg/ptrace/process_linux.go`, `startWithUmask`: native umask of the supervisor process.
   - Checked: a umask is per-process and reaches nothing outside the process.
   - Safe because: it is put back to 0 before the lock is released, and the value set is the one simulacra itself was started with.
+
+- `pkg/ptrace/process_linux.go`, `supervisor.keepZombie`: native kill(pid, 0) existence probe.
+  - Checked: signal 0 delivers nothing and modifies nothing.
+  - Safe because: hostPID is the kernel's ID of a task that this supervisor traced and has just retired.
 
 - `pkg/ptrace/process_linux.go`, `supervisor.killGuest`: native SIGKILL from the supervisor.
   - Checked: only supervised processes are signalled.

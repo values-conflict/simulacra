@@ -253,6 +253,9 @@ type PIDNamespace struct {
 	// forked children the guest may still wait for, in both directions -- outlives procs, because a zombie leaves procs before its parent reaps it
 	waitByHost    map[int]waitableChild
 	waitByVirtual map[VirtualPID]int
+
+	// the processes that have ended and are still there for their parents to reap, by their virtual IDs: what /proc lists as the kernel does, which is no longer a process of procs
+	zombies map[VirtualPID]*Process
 }
 
 // newPIDNamespace creates a root PID namespace (nextPID starts at 1).
@@ -265,6 +268,7 @@ func newPIDNamespace(id uint64) *PIDNamespace {
 		seen:           make(map[int]VirtualPID),
 		waitByHost:     make(map[int]waitableChild),
 		waitByVirtual:  make(map[VirtualPID]int),
+		zombies:        make(map[VirtualPID]*Process),
 	}
 }
 

@@ -208,6 +208,7 @@ func (s *supervisor) handleExit(hostPID int, proc *simulation.Process, thread *s
 		}
 	}
 	s.sim.RemoveProcess(hostPID, proc, rusage)
+	s.keepZombie(hostPID, proc)
 	if s.initExited.Load() && s.sim.ProcessCount() == 0 {
 		s.doneOnce.Do(func() { close(s.done) })
 	}
@@ -296,4 +297,17 @@ func taskGone(tid int) bool {
 	// "pid (comm) state ...": comm may itself contain spaces and parentheses
 	fields := strings.Fields(string(data[bytes.LastIndexByte(data, ')')+1:]))
 	return len(fields) == 0 || fields[0] == "Z" || fields[0] == "X"
+}
+
+// keepZombie has the PID namespace remember a process that has ended and that its parent has not reaped yet, which /proc lists until the parent does (see [simulation.PIDNamespace.KeepZombie]).  The kernel says whether it is one: a child that its parent ignores the end of is reaped as it ends, and is none.
+func (s *supervisor) keepZombie(hostPID int, proc *simulation.Process) {
+	if proc.PIDNamespace() == nil || proc.PIDNamespace().Identity() {
+		return // the host's /proc is the guest's
+	}
+	// ISOLATION: native kill(pid, 0) existence probe.
+	// Checked against: the isolation invariant -- signal 0 delivers nothing and modifies nothing.
+	// Safe because: hostPID is the kernel's ID of a task that this supervisor traced and has just retired.
+	if syscall.Kill(hostPID, 0) == nil {
+		proc.PIDNamespace().KeepZombie(proc)
+	}
 }

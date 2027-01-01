@@ -320,5 +320,24 @@ int main(int argc, char **argv) {
 	yes("child-reaped", waitpid(child, &status, 0) == child);
 	snprintf(path, sizeof path, "/proc/%d/status", child);
 	opn("child-gone", path, O_RDONLY, 0);
+
+	/* a child that has ended and that its parent has not reaped is a zombie, which /proc lists until the parent waits for it */
+	pid_t dead = fork();
+	if (dead == 0) _exit(0);
+	siginfo_t si;
+	yes("zombie-ended", waitid(P_PID, dead, &si, WEXITED | WNOWAIT) == 0 && si.si_pid == dead);
+	snprintf(want, sizeof want, "%d", dead);
+	yes("zombie-listed", listed("/proc", want));
+	snprintf(path, sizeof path, "/proc/%d/status", dead);
+	char zstate[64];
+	yes("zombie-state", slurp(path, text, sizeof text) > 0 && value(text, "State", zstate, sizeof zstate) && zstate[0] == 'Z');
+	yes("zombie-ids", number(text, "Pid") == dead && number(text, "PPid") == getpid());
+	yes("zombie-signal-zero", kill(dead, 0) == 0);
+	snprintf(path, sizeof path, "/proc/%d/exe", dead);
+	yes("zombie-exe", readlink(path, link, sizeof link - 1) == -1 && errno == ENOENT);
+	yes("zombie-reaped", waitpid(dead, &status, 0) == dead);
+	yes("zombie-not-listed", !listed("/proc", want));
+	snprintf(path, sizeof path, "/proc/%d/status", dead);
+	opn("zombie-gone", path, O_RDONLY, 0);
 	return 0;
 }

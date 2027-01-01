@@ -1,6 +1,8 @@
 package simulation
 
 import (
+	"slices"
+
 	"github.com/values-conflict/simulacra/pkg/proc"
 	"github.com/values-conflict/simulacra/pkg/vfs"
 )
@@ -19,14 +21,23 @@ func (p *Process) ProcView() vfs.ProcView {
 // procView is the tasks of one PID namespace as its /proc lists them.
 type procView struct{ ns *PIDNamespace }
 
-// Task is the task the virtual ID names, if it is in the namespace and has not ended.
+// ProcessOrZombie is the process that the virtual ID names, if it is in the namespace: one that runs, or one that has ended and is still there for its parent to reap.  The second is the second result.
+func (ns *PIDNamespace) ProcessOrZombie(vpid VirtualPID) (p *Process, zombie, ok bool) {
+	if p, ok := ns.Lookup(vpid); ok && !p.Ended() {
+		return p, false, true
+	}
+	p, ok = ns.Zombie(vpid)
+	return p, ok, ok
+}
+
+// Task is the task the virtual ID names, if it is in the namespace and has not ended, or has ended and its parent has not reaped it.
 func (v procView) Task(id int) (vfs.ProcTask, bool) {
-	p, ok := v.ns.Lookup(VirtualPID(id))
-	if !ok || p.Ended() {
+	p, zombie, ok := v.ns.ProcessOrZombie(VirtualPID(id))
+	if !ok {
 		return vfs.ProcTask{}, false
 	}
 	c := p.Creds().Snapshot()
-	return vfs.ProcTask{ID: id, Group: int(p.Leader().VirtualPID()), Host: p.hostPID, UID: c.EUID, GID: c.EGID}, true
+	return vfs.ProcTask{ID: id, Group: int(p.Leader().VirtualPID()), Host: p.hostPID, UID: c.EUID, GID: c.EGID, Zombie: zombie}, true
 }
 
 // Groups lists the thread groups of the namespace by the ID of their leaders.
@@ -37,6 +48,10 @@ func (v procView) Groups() []int {
 			ids = append(ids, int(p.virtualTID))
 		}
 	}
+	for _, p := range v.ns.Zombies() { // which no longer run, and are listed where their IDs are
+		ids = append(ids, int(p.virtualTID))
+	}
+	slices.Sort(ids)
 	return ids
 }
 

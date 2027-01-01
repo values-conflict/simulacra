@@ -52,8 +52,8 @@ func (s *supervisor) procFileData(ctx *simulation.SyscallCtx, f *vfs.ProcFile) (
 		return nil, syscall.ENOENT // coverage exception: the files that the VFS says are the supervisor's are those of the table, which a test checks
 	}
 	ns := ctx.Process.PIDNamespace()
-	target, ok := ns.Lookup(simulation.VirtualPID(f.Task.ID))
-	if !ok || target.Ended() { // gone since it was found
+	target, _, ok := ns.ProcessOrZombie(simulation.VirtualPID(f.Task.ID))
+	if !ok { // gone since it was found
 		return nil, syscall.ENOENT
 	}
 	task := target.ProcTask()

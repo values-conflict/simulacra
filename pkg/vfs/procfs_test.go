@@ -533,3 +533,28 @@ func TestVirtualPathOfHost(t *testing.T) {
 		}
 	}
 }
+
+// A zombie is listed while the kernel has its directory, and the supervisor's record of one that the kernel no longer has is not: a parent that ignores the end of its child never leaves one, and the record goes unnoticed.  What the zombie's directory is owned by is the identity it had.
+func TestProcListingOfZombies(t *testing.T) {
+	v, opts, host := procVFS(t)
+	view := opts.Self.Procs.(testView)
+	view.tasks[11] = ProcTask{ID: 11, Group: 11, Host: host, UID: 1000, GID: 2000, Zombie: true}
+	view.tasks[12] = ProcTask{ID: 12, Group: 12, Host: 1 << 30, UID: 1000, GID: 2000, Zombie: true} // past every ID that the host gives
+	entries, err := v.ReadDirMergedFor("/proc", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owners := map[string][2]uint32{}
+	for _, e := range entries {
+		owners[e.Name] = [2]uint32{e.UID, e.GID}
+	}
+	if owners["11"] != [2]uint32{1000, 2000} {
+		t.Errorf("the zombie whose directory the host has is listed as %v, want it owned by what it was", owners["11"])
+	}
+	if _, ok := owners["12"]; ok {
+		t.Error("a zombie that the host has no directory for is listed")
+	}
+	if _, ok := owners["5"]; !ok {
+		t.Error("the running tasks are gone from the listing")
+	}
+}

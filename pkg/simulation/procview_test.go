@@ -3,6 +3,7 @@ package simulation
 import (
 	"os"
 	"slices"
+	"syscall"
 	"testing"
 
 	"github.com/values-conflict/simulacra/pkg/vfs"
@@ -315,5 +316,92 @@ func TestNamespaceNumbers(t *testing.T) {
 	}
 	if view.NS(2, "uts") != first { // the thread of it that did not
 		t.Errorf("a thread that did not join has %d, want %d", view.NS(2, "uts"), first)
+	}
+}
+
+// A process that has ended and that its parent has not reaped is a task of the view still, as the kernel has a directory for it: it is listed and named, with the mark that it is a zombie, and it is gone when its parent reaps it, when there is no one to, and when its number goes to another child.  One that is not told to be kept is not there.  A zombie whose parent goes first is the child of whoever adopts its parent's children.
+func TestProcViewHasZombies(t *testing.T) {
+	sim, init := newTestParent(t)
+	sim.SetInitAdoptsOrphans()
+	ns := sim.RootPIDNS
+	view := init.ProcView()
+	end := func(hostPID int, p *Process) {
+		t.Helper()
+		p.MarkEnded()
+		sim.RemoveProcess(hostPID, p, syscall.Rusage{})
+	}
+
+	child := NewChildProcess(200, init, 2, 0)
+	sim.AddProcess(200, child)
+	grandchild := NewChildProcess(300, child, 3, 0)
+	sim.AddProcess(300, grandchild)
+	end(300, grandchild)
+	if _, ok := view.Task(3); ok {
+		t.Error("an ended process that nothing kept is in the view")
+	}
+	ns.KeepZombie(grandchild)
+	want := vfs.ProcTask{ID: 3, Group: 3, Host: 300, UID: 1000, Zombie: true}
+	if got, ok := view.Task(3); !ok || got != want {
+		t.Errorf("task 3 = %+v, %v, want %+v", got, ok, want)
+	}
+	if got := grandchild.VirtualPPID(); got != 2 {
+		t.Fatalf("the parent of the zombie = %d, want 2", got)
+	}
+
+	// its parent goes first, and ends too: the zombie is the child of the process that adopts its parent's children, and the parent is a zombie of its own
+	end(200, child)
+	ns.KeepZombie(child)
+	if got := grandchild.VirtualPPID(); got != 1 {
+		t.Errorf("the parent of the zombie after its parent ended = %d, want 1", got)
+	}
+	if got := view.Groups(); !slices.Equal(got, []int{1, 2, 3}) {
+		t.Errorf("groups = %v, want the running one and the two zombies", got)
+	}
+	if got := view.Threads(2); got != nil {
+		t.Errorf("threads of a zombie = %v: none of them runs", got)
+	}
+	if p, zombie, ok := ns.ProcessOrZombie(2); !ok || !zombie || p != child {
+		t.Errorf("ProcessOrZombie(2) = %p, %v, %v, want the zombie", p, zombie, ok)
+	}
+	if p, zombie, ok := ns.ProcessOrZombie(1); !ok || zombie || p != init {
+		t.Errorf("ProcessOrZombie(1) = %p, %v, %v, want the running one", p, zombie, ok)
+	}
+	if _, _, ok := ns.ProcessOrZombie(9); ok {
+		t.Error("ProcessOrZombie names a process that there is not")
+	}
+
+	// reaped, it is gone
+	ns.Reaped(200)
+	if _, ok := view.Task(2); ok {
+		t.Error("a zombie that its parent reaped is in the view")
+	}
+	if _, ok := view.Task(3); !ok {
+		t.Error("the other zombie went with it")
+	}
+	ns.Reaped(300)
+	if got := view.Groups(); !slices.Equal(got, []int{1}) {
+		t.Errorf("groups after both were reaped = %v", got)
+	}
+
+	// one that the guest cannot reap any more is not kept, and is dropped where it is left with no parent or its number is given again
+	orphan := NewChildProcess(400, init, 4, 0)
+	sim.AddProcess(400, orphan)
+	end(400, orphan)
+	ns.KeepZombie(orphan)
+	ns.moveWaitableChildren(init.hostTGID, 0)
+	if _, ok := view.Task(4); ok {
+		t.Error("a zombie that no one can reap is in the view")
+	}
+	ns.KeepZombie(orphan)
+	if _, ok := ns.Zombie(4); ok {
+		t.Error("a process that no one can reap was kept")
+	}
+	other := NewChildProcess(500, init, 5, 0)
+	sim.AddProcess(500, other)
+	end(500, other)
+	ns.KeepZombie(other)
+	ns.addWaitable(500, 6, init.hostTGID) // the host gave 500 to another child
+	if _, ok := ns.Zombie(5); ok {
+		t.Error("a zombie whose host ID went to another child is in the view")
 	}
 }

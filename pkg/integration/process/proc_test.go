@@ -644,3 +644,79 @@ int main(void) {
 }
 `)
 }
+
+// A process that has ended and that its parent has not waited for is in /proc as the kernel has it, until the parent does: a zombie, listed and named by the ID that the guest has for it, whose parent is the guest's number for its parent, with no program and no working directory; a parent that ignores the end of its children is left with none; and a zombie whose parent goes first is the child of the process that adopts it.
+func TestProcHasZombies(t *testing.T) {
+	runCGuestIn(t, simulation.Config{VirtualUID: 0, VirtualGID: 0}, procHelpers+`
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <time.h>
+
+static void pause_ms(int ms) {
+	struct timespec ts = { 0, ms * 1000000L };
+	nanosleep(&ts, NULL);
+}
+
+int main(void) {
+	static char st[8192];
+	char path[64], num[16], v[256], link[64];
+	struct stat sb;
+	siginfo_t si;
+
+	/* a child that has ended, and that the parent has looked at without reaping */
+	pid_t z = fork();
+	if (z == 0) _exit(7);
+	CHECK(1, z == 2 && waitid(P_PID, z, &si, WEXITED | WNOWAIT) == 0 && si.si_pid == z);
+	snprintf(num, sizeof num, "%d", z);
+	CHECK(2, names("/proc", num));
+	snprintf(path, sizeof path, "/proc/%d/status", z);
+	CHECK(3, slurp(path, st, sizeof st) > 0 && value(st, "State", v, sizeof v) && v[0] == 'Z');
+	CHECK(4, number(st, "Pid") == z && number(st, "Tgid") == z && number(st, "PPid") == getpid());
+	snprintf(path, sizeof path, "/proc/%d/stat", z);
+	CHECK(5, slurp(path, st, sizeof st) > 0 && strstr(st, ") Z 1 ") != NULL); /* the state, and its parent's number */
+	snprintf(path, sizeof path, "/proc/%d", z);
+	CHECK(6, stat(path, &sb) == 0 && S_ISDIR(sb.st_mode) && sb.st_uid == geteuid());
+	CHECK(7, kill(z, 0) == 0);
+	snprintf(path, sizeof path, "/proc/%d/exe", z);
+	FAILS(8, readlink(path, link, sizeof link), ENOENT);
+
+	/* reaped, it is gone */
+	int status;
+	CHECK(9, waitpid(z, &status, 0) == z && WIFEXITED(status) && WEXITSTATUS(status) == 7);
+	CHECK(10, !names("/proc", num));
+	snprintf(path, sizeof path, "/proc/%d/status", z);
+	FAILS(11, open(path, O_RDONLY), ENOENT);
+
+	/* a parent that ignores the end of its children never has one */
+	signal(SIGCHLD, SIG_IGN);
+	pid_t a = fork();
+	if (a == 0) _exit(0);
+	for (int i = 0; i < 200 && kill(a, 0) == 0; i++) pause_ms(10); /* the kernel reaps it as it ends */
+	snprintf(num, sizeof num, "%d", a);
+	CHECK(12, kill(a, 0) == -1 && !names("/proc", num));
+	signal(SIGCHLD, SIG_DFL);
+
+	/* a zombie whose parent goes first is the child of the process that adopts it: this one, which is the supervisor's subreaper here */
+	CHECK(13, prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+	int sync[2];
+	CHECK(14, pipe(sync) == 0);
+	pid_t mid = fork();
+	if (mid == 0) {
+		pid_t gc = fork();
+		if (gc == 0) _exit(0);
+		siginfo_t inner;
+		waitid(P_PID, gc, &inner, WEXITED | WNOWAIT); /* it has ended, and is this process's to reap */
+		if (write(sync[1], &gc, sizeof gc) != sizeof gc) _exit(1);
+		_exit(0);
+	}
+	pid_t gc = 0;
+	CHECK(15, read(sync[0], &gc, sizeof gc) == sizeof gc && gc > mid);
+	CHECK(16, waitpid(mid, &status, 0) == mid);
+	snprintf(path, sizeof path, "/proc/%d/status", gc);
+	CHECK(17, slurp(path, st, sizeof st) > 0 && value(st, "State", v, sizeof v) && v[0] == 'Z' && number(st, "PPid") == getpid());
+	CHECK(18, waitpid(gc, &status, 0) == gc);
+	FAILS(19, open(path, O_RDONLY), ENOENT);
+	return 0;
+}
+`)
+}
