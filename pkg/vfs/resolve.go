@@ -628,7 +628,7 @@ func (v *VirtualFS) finalize(hit *layerHit, m *Mount, rel, p string, opts Resolv
 	if hit.Info.Mode()&fs.ModeSymlink != 0 {
 		r.IsSymlink = true
 		tgt, err := layer.readlink(rel)
-		if err != nil { // coverage exception: only an entry replaced since its lstat gets here
+		if err != nil { // a link in the directory of a zombie that the host lists and cannot read (its `exe`, `cwd` and `root`), and an entry replaced since its lstat
 			return nil, errnoOf(err)
 		}
 		r.SymlinkTarget = tgt
