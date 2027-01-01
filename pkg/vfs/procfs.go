@@ -38,7 +38,7 @@ type ProcView interface {
 
 // ProcFile is a file of /proc that the supervisor writes the contents of, from what the host has and what the guest sees instead: a task's `status` and `stat`, and the files of the system that say what the guest is (the names of its UTS namespace, the command line of its kernel).
 type ProcFile struct {
-	// Name is the file's name: "status", "stat", "mountinfo" or "mounts" of a task, and the path below /proc of a file of the system ("cmdline", "sys/kernel/hostname").
+	// Name is the file's name: "status", "stat", "mountinfo", "mounts", "maps" or "smaps" of a task, and the path below /proc of a file of the system ("cmdline", "sys/kernel/hostname").
 	Name string
 	// Path is the path of the host's file.
 	Path string
@@ -49,7 +49,7 @@ type ProcFile struct {
 }
 
 // procGenerated are the files of a task's /proc directory whose contents say what the host knows, where the guest's view differs.
-var procGenerated = map[string]bool{"status": true, "stat": true, "mountinfo": true, "mounts": true}
+var procGenerated = map[string]bool{"status": true, "stat": true, "mountinfo": true, "mounts": true, "maps": true, "smaps": true}
 
 // procSystem are the files of /proc, by their path below it, whose contents are the guest's and not the host's.
 var procSystem = map[string]bool{"cmdline": true, "filesystems": true, "sys/kernel/hostname": true, "sys/kernel/domainname": true}

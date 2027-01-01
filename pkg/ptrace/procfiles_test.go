@@ -275,3 +275,33 @@ func TestPtySlaves(t *testing.T) {
 		}
 	}
 }
+
+// A file that a task has mapped is named as the guest sees it: where a layer holds it, the guest's path; the program that was given to it in a file of memory, its own path, which is not a deleted file to it; and what is none of the guest's, as it was.
+func TestMapPath(t *testing.T) {
+	dir := t.TempDir()
+	sim, err := simulation.NewSimulation(simulation.Config{ReadOnly: true, Mounts: []simulation.MountSpec{simulation.BindMount(dir, "/")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sim.Close()
+	task := simulation.NewProcess(os.Getpid(), os.Getpid(), 1, sim.RootPIDNS, &simulation.SharedRlimits{}, &simulation.SharedCreds{})
+	s := &supervisor{sim: sim}
+	name := s.mapPath(task)
+	if got := name(dir + "/lib/libc.so"); got != "/lib/libc.so" {
+		t.Errorf("a file of the root = %q", got)
+	}
+	if got := name("/memfd:simulacra-program (deleted)"); got != "/memfd:simulacra-program (deleted)" {
+		t.Errorf("the program in memory, of a task that has none to say = %q, want it as it was", got)
+	}
+	task.SetExe("/bin/prog")
+	for _, in := range []string{"/memfd:simulacra-program (deleted)", "/memfd:simulacra-program"} {
+		if got := name(in); got != "/bin/prog" {
+			t.Errorf("%s = %q, want the program's own path", in, got)
+		}
+	}
+	for _, in := range []string{"/memfd:simulacra (deleted)", "/nowhere/else"} {
+		if got := name(in); got != in {
+			t.Errorf("%s = %q, want it as it was: it is none of the guest's", in, got)
+		}
+	}
+}

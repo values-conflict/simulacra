@@ -17,6 +17,9 @@ import (
 // execGuest is a dynamically linked program in a root of its own, whose loader is at a path the host does not have.  Run with a first argument of "report" (or by a script, which gives it "-from-script") it prints what it was run as; otherwise it runs the battery.
 const execGuest = `
 #define _GNU_SOURCE
+#ifndef ROOTDIR
+#define ROOTDIR "/no-root-of-the-host"
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -94,7 +97,9 @@ int main(int argc, char **argv) {
 	if (readlink("/proc/self/exe", self, sizeof self - 1) < 0 || strcmp(self, "/bin/prog")) { fprintf(stderr, "initial exe %s\n", self); failures++; }
 	if (strcmp(argv[0], "/bin/prog")) { fprintf(stderr, "initial argv0 %s\n", argv[0]); failures++; }
 	FILE *f = fopen("/proc/self/maps", "r");
-	if (!f || !fread(maps, 1, sizeof maps - 1, f) || !strstr(maps, "/opt/guest-ld.so")) { fprintf(stderr, "the root's loader is not mapped\n"); failures++; }
+	if (!f || !fread(maps, 1, sizeof maps - 1, f) || !strstr(maps, " /opt/guest-ld.so")) { fprintf(stderr, "the root's loader is not mapped by its own name\n"); failures++; }
+	if (!strstr(maps, " /bin/prog\n")) { fprintf(stderr, "the program is not mapped by its own name\n"); failures++; }
+	if (strstr(maps, ROOTDIR)) { fprintf(stderr, "a map says where the root is on the host: %s\n", strstr(maps, ROOTDIR)); failures++; }
 
 	RUNS("/bin/prog", "argv=custom0|report|x y comm=prog exe=/bin/prog", "custom0", "report", "x y");
 	RUNS("/bin/alias", "argv=a|report comm=alias exe=/bin/prog", "a", "report");
@@ -150,7 +155,7 @@ func TestInterpretersInPrivateRoot(t *testing.T) {
 	}
 	build := t.TempDir()
 	prog := filepath.Join(root, "bin/prog")
-	compileC(t, build, prog, execGuest, "-Wl,--dynamic-linker=/opt/guest-ld.so")
+	compileC(t, build, prog, execGuest, "-Wl,--dynamic-linker=/opt/guest-ld.so", `-DROOTDIR="`+root+`"`)
 
 	// the host's loader and C library, as the root's own
 	native := filepath.Join(build, "native")

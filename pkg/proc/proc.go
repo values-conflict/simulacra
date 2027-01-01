@@ -4,6 +4,7 @@ package proc
 import (
 	"bytes"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -235,4 +236,23 @@ func Mounts(mounts []Mount) []byte {
 		fmt.Fprintf(&b, "%s %s %s %s 0 0\n", mangle(m.Source), mangle(m.Point), m.FSType, m.options())
 	}
 	return []byte(b.String())
+}
+
+// mapsLine is a line of `maps` (and the first of each area in `smaps`): the range, the permissions, the offset, the device, the inode, and then, after the white space that pads it, the name of what is mapped, if it has one.
+var mapsLine = regexp.MustCompile(`^([0-9a-f]+-[0-9a-f]+ [-rwxps]{4} [0-9a-f]+ [0-9a-f]+:[0-9a-f]+ [0-9]+\s+)(/.*)$`)
+
+// Maps is the file `maps` (or `smaps`) of a task: the host's, with the name of each file that is mapped made the name that the guest has for it, by translate, which is given the path as the host has it (with " (deleted)" after it where the file is gone) and says it as the guest has it.  What is mapped and has no name, or a name that is no path (`[stack]`, `[vdso]`), is as it was.
+func Maps(host []byte, translate func(path string) string) []byte {
+	out := make([]byte, 0, len(host))
+	for line := range bytes.Lines(host) {
+		text := strings.TrimSuffix(string(line), "\n")
+		if m := mapsLine.FindStringSubmatch(text); m != nil {
+			out = append(out, m[1]...)
+			out = append(out, translate(m[2])...)
+			out = append(out, '\n')
+			continue
+		}
+		out = append(out, line...)
+	}
+	return out
 }

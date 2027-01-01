@@ -70,6 +70,9 @@ func (s *supervisor) procFileData(ctx *simulation.SyscallCtx, f *vfs.ProcFile) (
 	if err != nil {
 		return nil, vfs.ErrnoOf(err)
 	}
+	if f.Name == "maps" || f.Name == "smaps" {
+		return proc.Maps(host, s.mapPath(target)), 0
+	}
 	pgid, _ := syscall.Getpgid(target.HostPID())
 	sid, _ := unix.Getsid(target.HostPID())
 	task.PGID, task.SID = virtualGroup(ns, pgid), virtualGroup(ns, sid)
@@ -85,6 +88,22 @@ var systemFiles = map[string]func(reader *simulation.Process) []byte{
 	"filesystems":           func(*simulation.Process) []byte { return proc.Filesystems() },
 	"sys/kernel/hostname":   func(reader *simulation.Process) []byte { return proc.Name(reader.UTS().Hostname()) },
 	"sys/kernel/domainname": func(reader *simulation.Process) []byte { return proc.Name(reader.UTS().Domainname()) },
+}
+
+// mapPath is the name that the guest has for a file of the host's that the task has mapped: the path that the guest sees it by, where a layer of the simulation holds it; the program it runs, where the supervisor gave it the program in a file of memory; and what is no file of the guest's, a file of memory that the supervisor made or something of the host's that no layer has, as it is.
+func (s *supervisor) mapPath(task *simulation.Process) func(string) string {
+	return func(host string) string {
+		if strings.HasPrefix(host, "/memfd:simulacra-program") { // a file of memory that is not deleted, as far as the guest knows: it is the program's file
+			if exe := task.Exe(); exe != "" {
+				return exe
+			}
+			return host
+		}
+		if path, ok := s.sim.VFS.VirtualPathOfHost(host); ok {
+			return path
+		}
+		return host
+	}
 }
 
 // virtualGroup is the guest's ID for a process group or session that the host has the ID host of.  One that no supervised task leads (the group of the supervisor itself) is the initial process's, as a container's init leads its own.

@@ -200,3 +200,28 @@ func TestMountFiles(t *testing.T) {
 		t.Error("no mounts is an empty file")
 	}
 }
+
+// Each line of maps that names a file has the name that the guest has for it, with the padding kept, and the lines that do not, and the lines of smaps that are not of an area, are as they were.
+func TestMaps(t *testing.T) {
+	host := "55d0c8c0d000-55d0c8c0e000 r--p 00000000 08:01 1234                      /tmp/root/bin/prog\n" +
+		"55d0c8c0e000-55d0c8c0f000 r-xp 00001000 08:01 1234                      /tmp/root/bin/prog (deleted)\n" +
+		"7f0000000000-7f0000021000 rw-p 00000000 00:00 0 \n" +
+		"7f1000000000-7f1000001000 r--p 00000000 00:05 77                        /memfd:simulacra-program (deleted)\n" +
+		"7ffc00000000-7ffc00021000 rw-p 00000000 00:00 0                          [stack]\n" +
+		"7ffc00100000-7ffc00102000 r--p 00000000 00:00 0                          [vvar]\n" +
+		"Size:                132 kB\n" +
+		"Rss:                   4 kB\n"
+	got := string(Maps([]byte(host), func(p string) string {
+		if rest, ok := strings.CutPrefix(p, "/tmp/root"); ok {
+			return rest
+		}
+		return strings.Replace(p, "/memfd:simulacra-program", "/bin/prog", 1)
+	}))
+	want := strings.NewReplacer("/tmp/root/bin/prog", "/bin/prog", "/memfd:simulacra-program", "/bin/prog").Replace(host)
+	if got != want {
+		t.Errorf("maps:\n%s\nwant:\n%s", got, want)
+	}
+	if string(Maps(nil, nil)) != "" {
+		t.Error("an empty file is empty")
+	}
+}

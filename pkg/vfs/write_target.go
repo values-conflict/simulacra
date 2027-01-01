@@ -340,5 +340,35 @@ func (v *VirtualFS) DirLayerOf(hostPath string) (m *Mount, rel string, deleted, 
 	return nil, "", false, false
 }
 
+// VirtualPathOfHost is the path that the guest sees the file of the host's by, if a layer of a mount is a directory that holds it: the one of the layers whose directory is the longest that the path is in, as the file a program has mapped is named to the guest.  A path the kernel says of a file that is gone (" (deleted)" after it) is taken as it is, and the guest's has the same after it.  A file that no layer has is not found.
+func (v *VirtualFS) VirtualPathOfHost(hostPath string) (string, bool) {
+	deleted := ""
+	if p, ok := strings.CutSuffix(hostPath, " (deleted)"); ok {
+		hostPath, deleted = p, " (deleted)"
+	}
+	var best string
+	bestLen := -1
+	for _, m := range v.Mounts() {
+		for _, l := range m.Layers {
+			if l.Backend == nil {
+				continue // a tree of memory: its files are not the host's
+			}
+			dir := strings.TrimSuffix(l.Backend.Dir(), "/")
+			if hostPath != dir && !strings.HasPrefix(hostPath, dir+"/") || len(dir) <= bestLen {
+				continue
+			}
+			rel := strings.TrimPrefix(hostPath, dir)
+			if rel == "" {
+				rel = "/"
+			}
+			best, bestLen = path.Clean(mountVPath(m, rel)), len(dir)
+		}
+	}
+	if bestLen < 0 {
+		return "", false
+	}
+	return best + deleted, true
+}
+
 // VPathOfRel is the path of the guest's view for the path rel in a layer of the mount m.
 func VPathOfRel(m *Mount, rel string) string { return path.Clean(mountVPath(m, rel)) }

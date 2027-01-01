@@ -490,3 +490,37 @@ func TestPtsHasTheSlavesOfItsSource(t *testing.T) {
 		t.Errorf("/dev/pts/3 after the guest removed it = %v, want ENOENT", err)
 	}
 }
+
+// A file of the host's that a layer holds is named by the path the guest sees it by, in the layer whose directory is the longest that holds it, with what the kernel says of a file that is gone kept; a file that no layer holds, and one of a tree of memory, is not found.
+func TestVirtualPathOfHost(t *testing.T) {
+	root, under := t.TempDir(), t.TempDir()
+	v := New()
+	t.Cleanup(func() { v.Close() }) //nolint:errcheck // test teardown
+	rootLayer, err := upper.New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	underLayer, err := upper.New(under)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.AddMount(&Mount{FSType: FSTypeBind, Target: "/", Layers: []Layer{{Backend: rootLayer}}})
+	v.AddMount(&Mount{FSType: FSTypeBind, Target: "/data", Layers: []Layer{{Backend: underLayer}}})
+	for host, want := range map[string]string{
+		root + "/bin/prog":               "/bin/prog",
+		root + "/bin/prog (deleted)":     "/bin/prog (deleted)",
+		root:                             "/",
+		under + "/lib/libc.so":           "/data/lib/libc.so",
+		under:                            "/data",
+		under + "/lib/libc.so (deleted)": "/data/lib/libc.so (deleted)",
+	} {
+		if got, ok := v.VirtualPathOfHost(host); !ok || got != want {
+			t.Errorf("%s = %q, %v, want %q", host, got, ok, want)
+		}
+	}
+	for _, host := range []string{"/nowhere/else", root + "x/bin", "/memfd:simulacra (deleted)", ""} {
+		if got, ok := v.VirtualPathOfHost(host); ok {
+			t.Errorf("%q = %q, want none: no layer holds it", host, got)
+		}
+	}
+}

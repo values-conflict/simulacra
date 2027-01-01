@@ -157,6 +157,18 @@ int main(int argc, char **argv) {
 	yes("fd-link-is-the-number", held >= 0 && (n = readlink(path, link, sizeof link - 1)) > 0 && (link[n] = 0, !strcmp(link, want)));
 	close(held);
 
+	/* what is mapped is named as the program's own path is: the program is among the files mapped, by the name that its link gives */
+	{
+		char exe[512];
+		ssize_t len = readlink("/proc/self/exe", exe, sizeof exe - 1);
+		static char maps[1 << 18], seek[600];
+		if (len > 0) exe[len] = 0;
+		snprintf(seek, sizeof seek, " %s\n", exe);
+		int have = slurp("/proc/self/maps", maps, sizeof maps);
+		yes("maps-names-the-program", len > 0 && have > 0 && strstr(maps, seek));
+		yes("maps-smaps-agree", have > 0 && slurp("/proc/self/smaps", text, sizeof text) > 0 && strstr(text, seek));
+	}
+
 	/* the namespaces: a link says the kind and a number, which a stat of it says as its inode, and the namespaces of a task and of the child it made are the same where the child made none */
 	{
 		static const char *kinds[] = {"uts", "pid", "mnt", "net", "ipc", "user", "cgroup"};
