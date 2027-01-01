@@ -385,6 +385,10 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 		}
 		r = copied
 	}
+	if r.ProcFile != nil && !pathOnly {
+		s.openProcFile(ctx, regs, r, flags, opts.Creds)
+		return false, guestFlags
+	}
 	if r.Mem != nil && !pathOnly && r.Mode&unix.S_IFMT == unix.S_IFREG {
 		s.openMemFile(ctx, regs, r, flags, mode, exclusive, opts.Creds, opts)
 		return false, guestFlags
@@ -425,7 +429,7 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 	// merged/synthetic directories need a supervisor-served getdents64: materialize the listing now (phase 2 is read-only: it cannot change under an open fd)
 	var cursor uint64
 	if !pathOnly && r.Mode&unix.S_IFMT == unix.S_IFDIR && ctx.Sim.VFS.DirNeedsMerge(r) {
-		entries, derr := ctx.Sim.VFS.ReadDirMerged(r.VPath, opts.Creds)
+		entries, derr := ctx.Sim.VFS.ReadDirMergedFor(r.VPath, vfs.ResolveOpts{Follow: true, Creds: opts.Creds, Self: opts.Self})
 		if derr != nil { // coverage exception: the directory is read by the layer that has it, which is the one that the open found it in a moment ago, and a directory that the host user may not list is not one that needs merging (a name of another layer in it is one that the supervisor could not make there)
 			return fail(vfs.ErrnoOf(derr))
 		}

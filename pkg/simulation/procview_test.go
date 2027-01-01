@@ -1,0 +1,155 @@
+package simulation
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/values-conflict/simulacra/pkg/vfs"
+)
+
+// procTree is a PID namespace of two processes with a thread each: the initial one (ID 1, host 100) and a thread of it (2, host 101), and a child (3, host 102) and a thread of that (4, host 103).
+func procTree(t *testing.T) (init, thread, child, childThread *Process) {
+	t.Helper()
+	_, init = newTestParent(t)
+	thread = NewThreadEntry(101, init, 2, 0)
+	child = NewChildProcess(102, init, 3, 0)
+	childThread = NewThreadEntry(103, child, 4, 0)
+	return init, thread, child, childThread
+}
+
+// The view of a PID namespace lists its thread groups by their leaders' IDs, each group's threads, and names a task by the ID it has there, with the identity that owns what the kernel has of it.
+func TestProcViewListsTheNamespace(t *testing.T) {
+	init, thread, child, _ := procTree(t)
+	view := init.ProcView()
+	if view == nil {
+		t.Fatal("a task of a PID namespace has no view of it")
+	}
+	if got := view.Groups(); !slices.Equal(got, []int{1, 3}) {
+		t.Errorf("groups = %v, want the two leaders", got)
+	}
+	if got := view.Threads(1); !slices.Equal(got, []int{1, 2}) {
+		t.Errorf("threads of 1 = %v", got)
+	}
+	if got := view.Threads(3); !slices.Equal(got, []int{3, 4}) {
+		t.Errorf("threads of 3 = %v", got)
+	}
+	if got := view.Threads(2); got != nil {
+		t.Errorf("threads of 2 = %v: a thread leads no group", got)
+	}
+	want := vfs.ProcTask{ID: 2, Group: 1, Host: 101, UID: 1000}
+	if got, ok := view.Task(2); !ok || got != want {
+		t.Errorf("task 2 = %+v, %v, want %+v", got, ok, want)
+	}
+	if _, ok := view.Task(99); ok {
+		t.Error("a task that the namespace does not have is in it")
+	}
+	if thread.PIDNamespace() != init.PIDNamespace() || child.PIDNamespace() != init.PIDNamespace() {
+		t.Error("the tasks of one tree are in different namespaces")
+	}
+
+	// a process that has ended, and its threads with it, is gone from its directory, though the tables have it until its goroutine retires it
+	child.MarkEnded()
+	if got := view.Groups(); !slices.Equal(got, []int{1}) {
+		t.Errorf("groups after the end of 3 = %v", got)
+	}
+	for _, id := range []int{3, 4} {
+		if _, ok := view.Task(id); ok {
+			t.Errorf("task %d, of a process that has ended, is in the view", id)
+		}
+	}
+	if got := view.Threads(3); got != nil {
+		t.Errorf("threads of 3 after its end = %v", got)
+	}
+}
+
+// Under --pid=host the IDs are the host's, and there is no view to translate by.
+func TestProcViewIsNoneUnderPIDHost(t *testing.T) {
+	sim, err := NewSimulation(Config{ReadOnly: true, PIDHost: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewProcess(100, 100, 100, sim.RootPIDNS, &SharedRlimits{}, &SharedCreds{})
+	if p.ProcView() != nil {
+		t.Error("a task of the identity namespace has a view of it")
+	}
+	if (&Process{}).ProcView() != nil {
+		t.Error("a task with no namespace has a view of it")
+	}
+}
+
+// What the files of /proc say of a task is what the supervisor has of it: its IDs in the namespace, its parent's, its identity, its capabilities.
+func TestProcTaskHasTheGuestsValues(t *testing.T) {
+	init, _, child, childThread := procTree(t)
+	child.creds.VirtualRUID, child.creds.VirtualEUID, child.creds.VirtualSUID, child.creds.VirtualFsUID = 1, 2, 3, 4
+	child.creds.VirtualRGID, child.creds.VirtualEGID, child.creds.VirtualSGID, child.creds.VirtualFsGID = 5, 6, 7, 8
+	child.creds.VirtualGroups = []uint32{9, 10}
+	child.creds.VirtualCaps = Capabilities{Effective: 1, Permitted: 3, Inheritable: 4, Bounding: 7, Ambient: 8}
+	child.creds.VirtualNoNewPrivs = true
+
+	task := childThread.ProcTask()
+	if task.ID != 4 || task.Group != 3 || task.Parent != 1 {
+		t.Errorf("IDs = %d in %d of %d, want 4 in 3 of 1", task.ID, task.Group, task.Parent)
+	}
+	if task.UID != [4]uint32{1, 2, 3, 4} || task.GID != [4]uint32{5, 6, 7, 8} || !slices.Equal(task.Groups, []uint32{9, 10}) {
+		t.Errorf("identity = %v %v %v", task.UID, task.GID, task.Groups)
+	}
+	if c := task.Caps; c.Effective != 1 || c.Permitted != 3 || c.Inheritable != 4 || c.Bounding != 7 || c.Ambient != 8 || !task.NoNewPrivs {
+		t.Errorf("capabilities = %+v, no new privileges %v", c, task.NoNewPrivs)
+	}
+	if got := init.ProcTask(); got.Parent != 0 || got.ID != 1 || got.Group != 1 {
+		t.Errorf("the initial process = %+v, want no parent: its own is the supervisor, which the namespace does not have", got)
+	}
+}
+
+// The simulation's /proc is the host's, served by the supervisor: it is in the mount table whether or not the user made it, and is the user's own where the user made one of something else.
+func TestProcIsAMountOfTheHostsUnlessTheUserMadeOne(t *testing.T) {
+	v, err := BuildVFS(asHost(Config{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close() //nolint:errcheck
+	if m := v.MountForPath("/proc/self/status"); m == nil || m.Target != "/proc" || m.FSType != vfs.FSTypeProc {
+		t.Errorf("mount of /proc = %+v, want the supervisor's", m)
+	}
+
+	mine := t.TempDir()
+	v2, err := BuildVFS(asHost(Config{Mounts: []MountSpec{BindMount(mine, "/proc")}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Close() //nolint:errcheck
+	if m := v2.MountForPath("/proc/x"); m == nil || m.FSType != vfs.FSTypeBind {
+		t.Errorf("mount of /proc that the user made = %+v, want theirs", m)
+	}
+
+	v3, err := BuildVFS(asHost(Config{Mounts: []MountSpec{BindMount("/proc", "/proc").RO()}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v3.Close() //nolint:errcheck
+	if m := v3.MountForPath("/proc/x"); m == nil || m.FSType != vfs.FSTypeProc || m.Layers[0].Writable {
+		t.Errorf("mount of the host's /proc that the user made = %+v, want the supervisor's kind, read-only as it was made", m)
+	}
+}
+
+// A thread that has ended is gone from its group without the process being, and a process that has ended takes its threads with it.
+func TestProcViewLosesAThreadWhenItEnds(t *testing.T) {
+	init, thread, _, _ := procTree(t)
+	view := init.ProcView()
+	thread.MarkEnded()
+	if !thread.Ended() || init.Ended() {
+		t.Errorf("ended: thread %v, process %v, want the thread alone", thread.Ended(), init.Ended())
+	}
+	if _, ok := view.Task(2); ok {
+		t.Error("the thread that has ended is in the view")
+	}
+	if got := view.Threads(1); !slices.Equal(got, []int{1}) {
+		t.Errorf("threads of 1 = %v, want the leader alone", got)
+	}
+	if got := view.Groups(); !slices.Equal(got, []int{1, 3}) {
+		t.Errorf("groups = %v: the process goes on", got)
+	}
+	if _, ok := view.Task(1); !ok {
+		t.Error("the process that a thread of it left is gone")
+	}
+}

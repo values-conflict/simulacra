@@ -1,4 +1,4 @@
-// Package vfs implements the virtual filesystem: the mount table (longest-prefix-match, newest-entry-wins), the overlay layer stack with Residual metadata overlaying, whiteout/opaque suppression, symlink resolution, the synthetic /dev (devtmpfs), and getdents64 merging.  /proc, /sys, and /sys/fs/cgroup are reserved here (phase 2 passes them through to the real kernel) and become synthetic in phases 6-7.
+// Package vfs implements the virtual filesystem: the mount table (longest-prefix-match, newest-entry-wins), the overlay layer stack with Residual metadata overlaying, whiteout/opaque suppression, symlink resolution, the synthetic /dev (devtmpfs), and getdents64 merging.  /proc is the host's with the tasks of the reader's PID namespace in the place of the host's (phase 6, and more of it is synthetic as the phase goes on), and /sys and /sys/fs/cgroup are reserved here and pass through to the real kernel until phase 7.
 package vfs
 
 import (
@@ -76,7 +76,7 @@ func (m *Mount) WritableIndex() int {
 
 // DirNeedsMerge reports whether a resolved directory needs a supervisor-served getdents64 view, because the host's own listing of it would differ from the guest's: synthetic mounts; directories present in more than one layer, holding whiteouts, or holding a mount point; layer roots with a Residual file to hide; and a directory of the host that has a directory of the supervisor's own in it (or may, see [scratch.Expect]).
 func (v *VirtualFS) DirNeedsMerge(r *Resolved) bool {
-	if r.Synthetic || r.Mem != nil { // a directory of an in-memory layer has no host directory to list
+	if r.Synthetic || r.Mem != nil || r.ProcList { // a directory of an in-memory layer has no host directory to list, and the host's /proc lists the host's tasks
 		return true
 	}
 	for _, m := range v.Mounts() {

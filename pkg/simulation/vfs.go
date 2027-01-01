@@ -107,6 +107,11 @@ func buildVFS(cfg Config, caps RuntimeCaps, host backendHost) (*vfs.VirtualFS, e
 		byDst["/dev/shm"] = &dstMounts{base: &MountSpec{Type: "tmpfs", Destination: "/dev/shm", Size: defaultShmSize, Mode: &mode}}
 	}
 
+	// /proc is the host's, with the tasks of the guest's PID namespace in the place of the host's, unless the user mounted something there
+	if _, ok := byDst["/proc"]; !ok {
+		byDst["/proc"] = &dstMounts{base: &MountSpec{Type: "bind", Source: "/proc", Destination: "/proc", Residual: ResidualModeOff}}
+	}
+
 	dsts := make([]string, 0, len(byDst))
 	for dst := range byDst {
 		dsts = append(dsts, dst)
@@ -152,6 +157,9 @@ func buildVFS(cfg Config, caps RuntimeCaps, host backendHost) (*vfs.VirtualFS, e
 		}
 		if specs[len(specs)-1].Type == "tmpfs" && len(specs) == 1 {
 			mount.FSType = vfs.FSTypeTmpfs
+		}
+		if len(specs) == 1 && specs[0].Type == "bind" && filepath.Clean(specs[0].Source) == "/proc" {
+			mount.FSType = vfs.FSTypeProc // the host's /proc, whose numbers are the host's: the guest's are its PID namespace's
 		}
 		v.AddMount(mount)
 	}

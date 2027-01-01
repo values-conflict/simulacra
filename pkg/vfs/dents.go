@@ -20,7 +20,12 @@ type DirEntry struct {
 
 // ReadDirMerged returns the merged listing for directory virtual path p: the layer stack merged top-down (first layer claiming a name wins), whiteout/opaque suppression from Residuals, and mount-point name injection for any mount whose parent directory is p.  Name-sorted; "." and ".." excluded.
 func (v *VirtualFS) ReadDirMerged(p string, creds *Creds) ([]DirEntry, error) {
-	r, err := v.Resolve(p, ResolveOpts{Follow: true, Creds: creds})
+	return v.ReadDirMergedFor(p, ResolveOpts{Follow: true, Creds: creds})
+}
+
+// ReadDirMergedFor is [VirtualFS.ReadDirMerged] for a reader that resolves as opts say: one that is a task of a PID namespace is listed the tasks of it in /proc, in place of the host's.
+func (v *VirtualFS) ReadDirMergedFor(p string, opts ResolveOpts) ([]DirEntry, error) {
+	r, err := v.Resolve(p, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -33,7 +38,11 @@ func (v *VirtualFS) ReadDirMerged(p string, creds *Creds) ([]DirEntry, error) {
 	if r.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return nil, syscall.ENOTDIR
 	}
-	return v.readDirLayers(r)
+	entries, err := v.readDirLayers(r)
+	if err == nil && r.ProcList && opts.Self != nil && opts.Self.Procs != nil {
+		entries = v.procListing(r, entries, opts.Self.Procs)
+	}
+	return entries, err
 }
 
 // readDirSynthetic lists a devtmpfs directory (guest state merged over the static defaults, whiteouts applied).

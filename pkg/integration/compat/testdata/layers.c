@@ -6,7 +6,7 @@ static void treep(const char *prefix, const char *dir) {
 	char *names[256];
 	int n = 0;
 	for (struct dirent *e; (e = readdir(d)) && n < 256; )
-		if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..") && strcmp(e->d_name, "prog") && strcmp(e->d_name, "dev")) names[n++] = strdup(e->d_name);
+		if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..") && strcmp(e->d_name, "prog") && strcmp(e->d_name, "dev") && strcmp(e->d_name, "proc")) names[n++] = strdup(e->d_name);
 	closedir(d);
 	qsort(names, n, sizeof *names, byname);
 	for (int i = 0; i < n; i++) {

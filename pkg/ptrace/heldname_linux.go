@@ -37,7 +37,7 @@ func (s *supervisor) heldNameOf(ctx *simulation.SyscallCtx, fd uintptr, e simula
 	}
 	if err == nil {
 		kind := r.Mode & unix.S_IFMT
-		if r.Mem != nil || r.Synthetic || r.Magic || r.HostPath == "" || kind != unix.S_IFREG && kind != unix.S_IFDIR {
+		if r.Mem != nil || r.Synthetic || r.Magic || r.ProcFile != nil || r.HostPath == "" || kind != unix.S_IFREG && kind != unix.S_IFDIR { // a file that the supervisor writes is held by itself, and /proc has no name that moves
 			return e.VFSPath, heldSame
 		}
 		if sameFile(heldPath(ctx.HostPID, fd), r.HostPath) {

@@ -1,0 +1,127 @@
+package vfs
+
+import (
+	"math"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+// ProcTask is one task of the reader's PID namespace, as the reader's /proc has it: the names of its directories are virtual IDs, and the kernel has it by its own.
+type ProcTask struct {
+	// ID is the virtual ID of the task (a thread ID, and for the leader of a thread group the group's ID as well).
+	ID int
+	// Group is the virtual ID of the thread group the task is in.
+	Group int
+	// Host is the kernel's ID for the task, which names its directory in the host's /proc.
+	Host int
+	// UID and GID own what /proc has of the task: the kernel's are those of the task's effective identity, which for a guest is the virtual one.
+	UID, GID uint32
+}
+
+// ProcView is the reader's view of the tasks its /proc has: those of the PID namespace it is in.  A reader that has none (nil) is shown the host's directories as they are.
+type ProcView interface {
+	// Task is the task that a virtual ID names in the reader's namespace.
+	Task(id int) (ProcTask, bool)
+	// Groups lists the virtual IDs of the thread groups, in order.
+	Groups() []int
+	// Threads lists the virtual IDs of the threads of the thread group, in order.
+	Threads(group int) []int
+}
+
+// ProcFile is a file of /proc that the supervisor writes the contents of, from what the host has of the task and what the guest sees of it: a task's `status` and `stat`.
+type ProcFile struct {
+	// Name is the file's name: "status" or "stat".
+	Name string
+	// Path is the path of the host's file of the task.
+	Path string
+	// Task is the task the file is of.  Its Host is the one to read the host's file of.
+	Task ProcTask
+}
+
+// procGenerated are the files of a task's /proc directory whose contents say what the host knows, where the guest's view differs.
+var procGenerated = map[string]bool{"status": true, "stat": true}
+
+// procNumber is the task ID that a name of /proc spells, as the kernel reads one: decimal digits, with no sign, no leading zero and no spaces.
+func procNumber(name string) (int, bool) {
+	n, err := strconv.Atoi(name)
+	if err != nil || n <= 0 || n > math.MaxInt32 || strconv.Itoa(n) != name { // the kernel's IDs are 32 bits at most, and must not wrap into one that is a task's
+		return 0, false
+	}
+	return n, true
+}
+
+// procWalk says what the names below /proc (parts, the path of the mount) lead to in the host's /proc, for a reader whose tasks are those of view: a number is a virtual ID, which the host's directories have as the kernel's ID for the task.  task is the task whose directory the names are in (nil for /proc itself, and for a name that is not a number), which is the thread that a name below a "task" directory gives, where there is one.  A number that names no task, or a thread that is not of the group it is named under, is ENOENT.
+func procWalk(parts []string, view ProcView) (host []string, task *ProcTask, err error) {
+	host = append([]string(nil), parts...)
+	if len(parts) == 0 {
+		return host, nil, nil
+	}
+	id, ok := procNumber(parts[0])
+	if !ok {
+		return host, nil, nil // self, thread-self, and what is not a task's
+	}
+	t, ok := view.Task(id)
+	if !ok {
+		return nil, nil, syscall.ENOENT
+	}
+	host[0] = strconv.Itoa(t.Host)
+	task = &t
+	if len(parts) >= 3 && parts[1] == "task" {
+		tid, ok := procNumber(parts[2])
+		if !ok {
+			return nil, nil, syscall.ENOENT
+		}
+		thread, ok := view.Task(tid)
+		if !ok || thread.Group != t.Group {
+			return nil, nil, syscall.ENOENT
+		}
+		host[2] = strconv.Itoa(thread.Host)
+		task = &thread
+	}
+	return host, task, nil
+}
+
+// procFileOf is the generated file that the names (of the host's /proc, as procWalk gives them) lead to, if they lead to one: a task's own, or a thread's below its "task" directory.
+func procFileOf(names []string, task *ProcTask) *ProcFile {
+	if task == nil {
+		return nil
+	}
+	switch {
+	case len(names) == 2 && procGenerated[names[1]]:
+		return &ProcFile{Name: names[1], Path: "/proc/" + strings.Join(names, "/"), Task: *task}
+	case len(names) == 4 && names[1] == "task" && procGenerated[names[3]]:
+		return &ProcFile{Name: names[3], Path: "/proc/" + strings.Join(names, "/"), Task: *task}
+	}
+	return nil
+}
+
+// procListing is the directory listing of the host's /proc, or of a task's "task" directory, with the tasks that the reader's PID namespace has in place of the host's: the numbers of the host's are dropped, and the virtual IDs are put in, as entries of directories the reader's tasks own.
+func (v *VirtualFS) procListing(r *Resolved, entries []DirEntry, view ProcView) []DirEntry {
+	var ids []int
+	if r.Rel == "/" {
+		ids = view.Groups()
+	} else if r.Proc != nil {
+		ids = view.Threads(r.Proc.Group)
+	}
+	out := make([]DirEntry, 0, len(entries)+len(ids))
+	for _, e := range entries {
+		if _, isTask := procNumber(e.Name); !isTask {
+			out = append(out, e)
+		}
+	}
+	for _, id := range ids {
+		t, ok := view.Task(id)
+		if !ok { // gone since the listing was made
+			continue
+		}
+		out = append(out, DirEntry{
+			Name: strconv.Itoa(id),
+			Ino:  v.stableSyntheticIno(r.Mount.ID, r.Rel+"/"+strconv.Itoa(id), 0),
+			Mode: syscall.S_IFDIR | 0o555,
+			UID:  t.UID, GID: t.GID,
+		})
+	}
+	sortDirEntries(out)
+	return out
+}

@@ -1,0 +1,309 @@
+//go:build linux && !posix_trap
+
+package process_test
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/values-conflict/simulacra/pkg/simulation"
+)
+
+// procHelpers are what the C guests of /proc share: a check that names itself and its number when it fails, a file read whole, and the value of a line of a `status`.
+const procHelpers = `
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/capability.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define CHECK(n, cond) do { if (!(cond)) { fprintf(stderr, "check %d: %s (errno %d)\n", n, #cond, errno); return n; } } while (0)
+#define FAILS(n, call, want) do { errno = 0; if ((call) != -1 || errno != (want)) { fprintf(stderr, "check %d: %s: errno %d, want %d\n", n, #call, errno, (int)(want)); return n; } } while (0)
+
+/* the whole of a file, or -1 */
+static int slurp(const char *path, char *buf, size_t n) {
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) return -1;
+	size_t len = 0;
+	ssize_t r;
+	while (len < n - 1 && (r = read(fd, buf + len, n - 1 - len)) > 0) len += r;
+	close(fd);
+	buf[len] = 0;
+	return (int)len;
+}
+
+/* the text after "key:" and the white space that follows it, on the line that starts with it */
+static int value(const char *text, const char *key, char *out, size_t n) {
+	size_t k = strlen(key);
+	const char *line = text;
+	while (line && *line) {
+		if (!strncmp(line, key, k) && line[k] == ':') {
+			const char *v = line + k + 1;
+			while (*v == '\t' || *v == ' ') v++;
+			size_t len = strcspn(v, "\n");
+			if (len >= n) len = n - 1;
+			memcpy(out, v, len);
+			out[len] = 0;
+			return 1;
+		}
+		line = strchr(line, '\n');
+		if (line) line++;
+	}
+	return 0;
+}
+
+static long number(const char *text, const char *key) {
+	char v[128];
+	return value(text, key, v, sizeof v) ? atol(v) : -1;
+}
+
+/* the status of the task that a name of /proc leads to, as a string of the field asked for */
+static long field_of(const char *path, const char *key) {
+	static char text[8192];
+	return slurp(path, text, sizeof text) > 0 ? number(text, key) : -2;
+}
+
+static int names(const char *dir, const char *want) {
+	DIR *d = opendir(dir);
+	struct dirent *e;
+	int found = 0;
+	while (d && (e = readdir(d))) if (!strcmp(e->d_name, want)) found = 1;
+	if (d) closedir(d);
+	return found;
+}
+`
+
+// What a task's `status` and `stat` say of it is the guest's: its IDs in its PID namespace, its identity, its capabilities, and that it runs; what /proc/self and the listing of /proc lead to and list is the guest's own; and the file is made when it is opened, so that it says what the guest is then.
+func TestProcStatusIsTheGuests(t *testing.T) {
+	program := strings.NewReplacer("SUPERVISOR", fmt.Sprint(os.Getpid())).Replace(procHelpers + `
+int main(void) {
+	static char st[8192];
+	char v[256], link[64];
+	struct stat sb;
+
+	CHECK(1, getpid() == 1);
+	CHECK(2, slurp("/proc/self/status", st, sizeof st) > 0);
+	CHECK(3, number(st, "Pid") == getpid() && number(st, "Tgid") == getpid());
+	CHECK(4, number(st, "PPid") == getppid() && number(st, "TracerPid") == 0);
+	CHECK(5, value(st, "Uid", v, sizeof v) && !strcmp(v, "0\t0\t0\t0"));
+	CHECK(6, value(st, "Gid", v, sizeof v) && !strcmp(v, "0\t0\t0\t0"));
+	CHECK(7, number(st, "NSpid") == getpid() && number(st, "NStgid") == getpid());
+	CHECK(8, number(st, "NSpgid") == getpgrp() && number(st, "NSsid") == getsid(0));
+	CHECK(9, value(st, "State", v, sizeof v) && v[0] == 'R');
+	CHECK(10, number(st, "NoNewPrivs") == 0);
+
+	/* the capability sets are what capget says */
+	struct __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, 0};
+	struct __user_cap_data_struct data[2];
+	CHECK(11, syscall(SYS_capget, &header, data) == 0);
+	unsigned long long eff = 0, prm = 0, inh = 0;
+	CHECK(12, value(st, "CapEff", v, sizeof v) && sscanf(v, "%llx", &eff) == 1);
+	CHECK(13, value(st, "CapPrm", v, sizeof v) && sscanf(v, "%llx", &prm) == 1);
+	CHECK(14, value(st, "CapInh", v, sizeof v) && sscanf(v, "%llx", &inh) == 1);
+	CHECK(15, eff == ((unsigned long long)data[1].effective << 32 | data[0].effective) && eff != 0);
+	CHECK(16, prm == ((unsigned long long)data[1].permitted << 32 | data[0].permitted));
+	CHECK(17, inh == ((unsigned long long)data[1].inheritable << 32 | data[0].inheritable));
+
+	/* stat: the ID, the parent, the group and the session are the guest's, and there is no terminal of the guest's */
+	long pid, ppid, pgrp, sid, tty, tpgid;
+	char state;
+	CHECK(20, slurp("/proc/self/stat", st, sizeof st) > 0);
+	CHECK(21, sscanf(st, "%ld (%*[^)]) %c %ld %ld %ld %ld %ld", &pid, &state, &ppid, &pgrp, &sid, &tty, &tpgid) == 7);
+	CHECK(22, pid == getpid() && state == 'R' && ppid == getppid() && pgrp == getpgrp() && sid == getsid(0));
+	CHECK(23, tty == 0 && tpgid == -1);
+
+	/* what the names of /proc lead to */
+	ssize_t n = readlink("/proc/self", link, sizeof link - 1);
+	CHECK(30, n > 0 && (link[n] = 0, !strcmp(link, "1")));
+	n = readlink("/proc/thread-self", link, sizeof link - 1);
+	CHECK(31, n > 0 && (link[n] = 0, !strcmp(link, "1/task/1")));
+	CHECK(32, field_of("/proc/1/status", "Pid") == 1 && field_of("/proc/thread-self/status", "Pid") == 1);
+	CHECK(33, field_of("/proc/self/task/1/status", "Pid") == 1);
+	CHECK(34, names("/proc", "1") && names("/proc", "self") && names("/proc", "uptime"));
+	CHECK(35, names("/proc/self/task", "1") && names("/proc/1", "status") && names("/proc/1", "task"));
+	FAILS(36, open("/proc/2/status", O_RDONLY), ENOENT);
+	FAILS(37, open("/proc/SUPERVISOR/status", O_RDONLY), ENOENT);
+	FAILS(38, open("/proc/01/status", O_RDONLY), ENOENT);
+	FAILS(39, open("/proc/1/task/2/status", O_RDONLY), ENOENT);
+	FAILS(40, open("/proc/SUPERVISOR", O_RDONLY | O_DIRECTORY), ENOENT);
+
+	/* owned by the task's effective identity, read-only */
+	CHECK(41, stat("/proc/1", &sb) == 0 && S_ISDIR(sb.st_mode) && sb.st_uid == geteuid() && sb.st_gid == getegid());
+	CHECK(42, stat("/proc/self/status", &sb) == 0 && S_ISREG(sb.st_mode) && (sb.st_mode & 0777) == 0444 && sb.st_uid == geteuid());
+	FAILS(43, open("/proc/self/status", O_WRONLY), EACCES);
+	FAILS(44, open("/proc/self/status", O_RDWR), EACCES);
+	FAILS(45, open("/proc/self/status", O_RDONLY | O_CREAT | O_EXCL, 0644), EEXIST);
+	FAILS(46, open("/proc/self/status", O_RDONLY | O_TRUNC | O_CREAT | O_EXCL, 0644), EEXIST);
+
+	/* read in parts, more than once, through a duplicate, and from a descriptor's own offset */
+	int fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+	CHECK(50, fd >= 0);
+	char head[16], rest[8192];
+	CHECK(51, read(fd, head, sizeof head) == sizeof head && !memcmp(head, "Name:", 5));
+	int copy = dup(fd);
+	ssize_t got = read(copy, rest, sizeof rest);
+	CHECK(52, got > 0 && memmem(rest, got, "Pid:\t1\n", 7));
+	CHECK(53, lseek(fd, 0, SEEK_SET) == 0 && read(fd, head, 5) == 5 && !memcmp(head, "Name:", 5));
+	CHECK(54, fcntl(fd, F_GETFD) == FD_CLOEXEC);
+	CHECK(55, fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && (sb.st_mode & 0777) == 0444 && sb.st_size == 0 && sb.st_uid == geteuid()); /* what the name says of it: the kernel's file has no size */
+	CHECK(56, fstatat(fd, "", &sb, AT_EMPTY_PATH) == 0 && (sb.st_mode & 0777) == 0444 && sb.st_size == 0);
+	FAILS(57, openat(fd, "x", O_RDONLY), ENOTDIR);
+	close(fd);
+	close(copy);
+
+	/* it is made as the guest is when it is opened: a guest that is no root has no capability, and is the IDs it now is */
+	CHECK(60, setresuid(5, 6, 7) == 0);
+	CHECK(61, slurp("/proc/self/status", st, sizeof st) > 0);
+	CHECK(62, value(st, "Uid", v, sizeof v) && !strcmp(v, "5\t6\t7\t6"));
+	CHECK(63, value(st, "CapEff", v, sizeof v) && !strcmp(v, "0000000000000000"));
+	CHECK(64, value(st, "CapPrm", v, sizeof v) && !strcmp(v, "0000000000000000"));
+	CHECK(65, stat("/proc/self/status", &sb) == 0 && sb.st_uid == 6);
+	CHECK(66, prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && field_of("/proc/self/status", "NoNewPrivs") == 1);
+	return 0;
+}
+`)
+	runCGuestIn(t, simulation.Config{VirtualUID: 0, VirtualGID: 0}, program)
+}
+
+// Another task's directory is named by the ID that the guest has for it, and what its `status` says is that task's: its own ID, its parent, its group, and that it is asleep where it waits.  The thread of a process is a task of it, listed below the process's "task" directory and not in /proc itself, and /proc/self is the process and /proc/thread-self the thread.  A task that is gone is not there.
+func TestProcHasTheTasksOfTheGuest(t *testing.T) {
+	runCGuestIn(t, simulation.Config{VirtualUID: 0, VirtualGID: 0}, procHelpers+`
+static volatile int ready, release;
+static volatile long tid, thread_failed;
+
+static void *thread(void *arg) {
+	tid = syscall(SYS_gettid);
+	static char st[8192];
+	char link[64];
+	/* /proc/self is the process and /proc/thread-self this thread, whose ID is its own */
+	if (field_of("/proc/self/status", "Pid") != getpid() || field_of("/proc/self/status", "Tgid") != getpid()) thread_failed = 1;
+	if (field_of("/proc/thread-self/status", "Pid") != tid || field_of("/proc/thread-self/status", "Tgid") != getpid()) thread_failed = 2;
+	ssize_t n = readlink("/proc/thread-self", link, sizeof link - 1);
+	char want[64];
+	snprintf(want, sizeof want, "%d/task/%ld", getpid(), tid);
+	if (n <= 0 || (link[n] = 0, strcmp(link, want))) thread_failed = 3;
+	if (slurp("/proc/thread-self/status", st, sizeof st) <= 0 || st[0] != 'N') thread_failed = 4;
+	ready = 1;
+	while (!release) usleep(1000);
+	return NULL;
+}
+
+int main(void) {
+	char path[64], text[8192], v[128];
+	int pipes[2], hold[2];
+
+	/* a child, asleep in a read */
+	CHECK(1, pipe(pipes) == 0 && pipe(hold) == 0);
+	pid_t child = fork();
+	if (child == 0) {
+		char b;
+		close(hold[1]); /* the guest's own end is the one whose close lets this read end */
+		write(pipes[1], "x", 1);
+		read(hold[0], &b, 1);
+		_exit(0);
+	}
+	CHECK(2, child > 1);
+	char b;
+	CHECK(3, read(pipes[0], &b, 1) == 1);
+	snprintf(path, sizeof path, "/proc/%d/status", child);
+	for (int i = 0; i < 400; i++) { /* it is asleep once it is in its read, which takes as long as the machine takes to get it there */
+		if (slurp(path, text, sizeof text) > 0 && value(text, "State", v, sizeof v) && v[0] == 'S') break;
+		usleep(5000);
+	}
+	CHECK(4, slurp(path, text, sizeof text) > 0);
+	CHECK(5, number(text, "Pid") == child && number(text, "Tgid") == child && number(text, "PPid") == getpid());
+	CHECK(6, number(text, "NSpid") == child && number(text, "NSpgid") == getpgrp() && number(text, "NSsid") == getsid(0));
+	CHECK(7, value(text, "State", v, sizeof v) && v[0] == 'S');
+	snprintf(path, sizeof path, "/proc/%d/stat", child);
+	CHECK(8, slurp(path, text, sizeof text) > 0);
+	long pid, ppid, pgrp;
+	char state;
+	CHECK(9, sscanf(text, "%ld (%*[^)]) %c %ld %ld", &pid, &state, &ppid, &pgrp) == 4 && pid == child && state == 'S' && ppid == getpid() && pgrp == getpgrp());
+	snprintf(path, sizeof path, "/proc/%d", child);
+	char dirname[16];
+	snprintf(dirname, sizeof dirname, "%d", child);
+	CHECK(10, names("/proc", dirname));
+
+	/* a thread of this process, while it lives */
+	pthread_t th;
+	CHECK(11, pthread_create(&th, NULL, thread, NULL) == 0);
+	while (!ready) usleep(1000);
+	CHECK(12, thread_failed == 0);
+	CHECK(13, tid > getpid() && tid != child);
+	char tidname[16];
+	snprintf(tidname, sizeof tidname, "%ld", tid);
+	CHECK(14, names("/proc/self/task", tidname) && names("/proc/self/task", "1") && !names("/proc", tidname));
+	snprintf(path, sizeof path, "/proc/self/task/%ld/status", tid);
+	CHECK(15, field_of(path, "Pid") == tid && field_of(path, "Tgid") == getpid());
+	snprintf(path, sizeof path, "/proc/%ld/status", tid); /* a thread may be named directly: it is just not listed */
+	CHECK(16, field_of(path, "Pid") == tid && field_of(path, "Tgid") == getpid());
+	snprintf(path, sizeof path, "/proc/%d/task/%ld/status", child, tid); /* a thread of another group is not of the child's */
+	FAILS(17, open(path, O_RDONLY), ENOENT);
+	snprintf(path, sizeof path, "/proc/%ld/task/%ld/status", tid, tid);
+	CHECK(18, field_of(path, "Pid") == tid);
+	release = 1;
+	CHECK(19, pthread_join(th, NULL) == 0);
+	CHECK(20, thread_failed == 0);
+	snprintf(path, sizeof path, "/proc/self/task/%ld/status", tid);
+	FAILS(21, open(path, O_RDONLY), ENOENT); /* the thread has ended: its joiner is woken after the supervisor has seen its end */
+	CHECK(22, !names("/proc/self/task", tidname));
+
+	/* the child's view of the guest: its parent is the guest, and its own ID is 2 */
+	pid_t second = fork();
+	if (second == 0) {
+		char p[64];
+		snprintf(p, sizeof p, "/proc/%d/status", getppid());
+		int ok = field_of("/proc/self/status", "Pid") == getpid() && field_of("/proc/self/status", "PPid") == getppid() && field_of(p, "Pid") == getppid() && getppid() == 1;
+		/* a group of its own is its own ID in the guest's numbers, as getpgrp says, and not the host's */
+		ok = ok && setpgid(0, 0) == 0 && field_of("/proc/self/status", "NSpgid") == getpid() && getpgrp() == getpid();
+		char stat[512];
+		long pid, pgrp;
+		ok = ok && slurp("/proc/self/stat", stat, sizeof stat) > 0 && sscanf(stat, "%ld (%*[^)]) %*c %*d %ld", &pid, &pgrp) == 2 && pgrp == getpid();
+		_exit(ok ? 0 : 1);
+	}
+	int status;
+	CHECK(23, waitpid(second, &status, 0) == second && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	snprintf(path, sizeof path, "/proc/%d/status", second);
+	FAILS(24, open(path, O_RDONLY), ENOENT); /* reaped */
+
+	/* a child that has ended stays until it is waited for, as a task that is no longer running: the listing of /proc does not have it, as the kernel's does not list one that is gone */
+	close(hold[1]);
+	CHECK(25, waitpid(child, &status, 0) == child && WIFEXITED(status));
+	snprintf(path, sizeof path, "/proc/%d/status", child);
+	FAILS(26, open(path, O_RDONLY), ENOENT);
+	CHECK(27, !names("/proc", dirname));
+	return 0;
+}
+`)
+}
+
+// A guest that is given the host's IDs (--pid=host) has the host's /proc as it is: the numbers are the same in both, and the files are the kernel's.
+func TestProcUnderPIDHostIsTheHosts(t *testing.T) {
+	runCGuestIn(t, simulation.Config{PIDHost: true}, procHelpers+`
+int main(void) {
+	char path[64], link[64];
+	CHECK(1, field_of("/proc/self/status", "Pid") == getpid());
+	snprintf(path, sizeof path, "/proc/%d/status", getpid());
+	CHECK(2, field_of(path, "Pid") == getpid());
+	ssize_t n = readlink("/proc/self", link, sizeof link - 1);
+	char want[32];
+	snprintf(want, sizeof want, "%d", getpid());
+	CHECK(3, n > 0 && (link[n] = 0, !strcmp(link, want)));
+	CHECK(4, names("/proc", want) && names("/proc", "1"));
+	return 0;
+}
+`)
+}

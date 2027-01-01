@@ -126,6 +126,10 @@ func resolveOpts(proc *simulation.Process, follow bool) vfs.ResolveOpts {
 		// the kernel's working directory is where the process started, and its root the host's: both links are the guest's own
 		Self: &vfs.Self{TGID: proc.HostTGID(), TID: proc.HostPID(), Exe: proc.Exe(), Cwd: seenFromRoot(root, proc.CWD()), Root: "/"},
 	}
+	if view := proc.ProcView(); view != nil { // the guest's /proc is of the tasks of its PID namespace, by the IDs it has for them
+		opts.Self.Procs = view
+		opts.Self.VTGID, opts.Self.VTID = int(proc.Leader().VirtualPID()), int(proc.VirtualTID())
+	}
 	if root != "/" { // ".." at the root stays there, and a link to an absolute path starts there
 		opts.Limits = &vfs.Limits{Root: root, InRoot: true, Chroot: true}
 	}

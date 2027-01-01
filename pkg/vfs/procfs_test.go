@@ -1,0 +1,227 @@
+package vfs
+
+import (
+	"fmt"
+	"os"
+	"slices"
+	"syscall"
+	"testing"
+
+	"github.com/values-conflict/simulacra/pkg/vfs/upper"
+)
+
+// testView is a PID namespace of a few tasks, as the VFS asks of one: a group led by 5 with a thread 6 (which the host has as this process's own ID), and a group led by 9.
+type testView struct{ tasks map[int]ProcTask }
+
+func newTestView(host int) testView {
+	return testView{map[int]ProcTask{
+		5: {ID: 5, Group: 5, Host: host, UID: 1000, GID: 2000},
+		6: {ID: 6, Group: 5, Host: host, UID: 1000, GID: 2000},
+		9: {ID: 9, Group: 9, Host: host, UID: 0, GID: 0},
+	}}
+}
+
+func (v testView) Task(id int) (ProcTask, bool) { t, ok := v.tasks[id]; return t, ok }
+
+func (v testView) Groups() []int {
+	var ids []int
+	for id, t := range v.tasks {
+		if id == t.Group {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func (v testView) Threads(group int) []int {
+	var ids []int
+	for id, t := range v.tasks {
+		if t.Group == group {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// procVFS is a VFS with the host's /proc mounted as the synthetic one is, and a reader whose PID namespace is view.
+func procVFS(t *testing.T) (*VirtualFS, ResolveOpts, int) {
+	t.Helper()
+	host := os.Getpid()
+	v := buildTestVFS(t, t.TempDir(), "", nil, nil).V
+	proc, err := upper.New("/proc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.AddMount(&Mount{FSType: FSTypeProc, Target: "/proc", Layers: []Layer{{Backend: proc}}})
+	t.Cleanup(func() { v.Close() }) //nolint:errcheck // test teardown
+	return v, ResolveOpts{Follow: true, Self: &Self{TGID: host, TID: host, VTGID: 5, VTID: 6, Procs: newTestView(host)}}, host
+}
+
+// A number in /proc is a task of the reader's namespace, and is the kernel's for it in the host's /proc: the host's own number for the task is no task of the reader's, and neither is a number that the namespace does not have.
+func TestProcNumbersAreTheReadersOwn(t *testing.T) {
+	v, opts, host := procVFS(t)
+	r, err := v.Resolve("/proc/5", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.VPath != "/proc/5" || r.Rel != fmt.Sprintf("/%d", host) || r.Proc == nil || r.Proc.ID != 5 {
+		t.Errorf("/proc/5 = %q at %q for %+v", r.VPath, r.Rel, r.Proc)
+	}
+	if r.UID != 1000 || r.GID != 2000 {
+		t.Errorf("/proc/5 is owned by %d:%d, want the task's 1000:2000", r.UID, r.GID)
+	}
+	for _, name := range []string{fmt.Sprintf("/proc/%d", host), "/proc/7", "/proc/5/task/9", "/proc/05", "/proc/+5", "/proc/5/task/x", "/proc/9999999999999999999", "/proc/5/task/7/status"} {
+		if host == 5 || host == 9 {
+			t.Skip("the host's number for this process is one of the test's")
+		}
+		if _, err := v.Resolve(name, opts); err != syscall.ENOENT {
+			t.Errorf("%s: %v, want ENOENT", name, err)
+		}
+	}
+	if r, err := v.Resolve("/proc/5/task/6", opts); err != nil || r.Proc == nil || r.Proc.ID != 6 {
+		t.Errorf("/proc/5/task/6 = %+v, %v", r, err)
+	}
+}
+
+// /proc/self and /proc/thread-self are the reader's numbers, and go through to its task.
+func TestProcSelfIsTheReaders(t *testing.T) {
+	v, opts, _ := procVFS(t)
+	for name, want := range map[string]string{"/proc/self": "5", "/proc/thread-self": "5/task/6"} {
+		noFollow := opts
+		noFollow.Follow = false
+		r, err := v.Resolve(name, noFollow)
+		if err != nil || r.SymlinkTarget != want {
+			t.Errorf("%s leads to %q, %v, want %q", name, r.SymlinkTarget, err, want)
+		}
+	}
+	r, err := v.Resolve("/proc/self/status", opts)
+	if err != nil || r.VPath != "/proc/5/status" || r.ProcFile == nil || r.ProcFile.Name != "status" || r.ProcFile.Task.ID != 5 {
+		t.Errorf("/proc/self/status = %+v, %v", r, err)
+	}
+	if r, err = v.Resolve("/proc/thread-self/stat", opts); err != nil || r.ProcFile == nil || r.ProcFile.Name != "stat" || r.ProcFile.Task.ID != 6 {
+		t.Errorf("/proc/thread-self/stat = %+v, %v", r, err)
+	}
+	// with no view of its own, the numbers are the host's, as they were
+	plain := ResolveOpts{Follow: true, Self: &Self{TGID: 77, TID: 78}}
+	if r, err = v.Resolve("/proc/thread-self", ResolveOpts{Self: plain.Self}); err != nil || r.SymlinkTarget != "77/task/78" {
+		t.Errorf("/proc/thread-self of a reader with no view = %q, %v", r.SymlinkTarget, err)
+	}
+}
+
+// The files that the supervisor writes are a task's `status` and `stat`, and those of a thread below its "task" directory; nothing else is one.
+func TestProcFiles(t *testing.T) {
+	v, opts, host := procVFS(t)
+	for name, want := range map[string]string{
+		"/proc/5/status":        fmt.Sprintf("/proc/%d/status", host),
+		"/proc/5/stat":          fmt.Sprintf("/proc/%d/stat", host),
+		"/proc/5/task/6/status": fmt.Sprintf("/proc/%d/task/%d/status", host, host),
+		"/proc/5/task/6/stat":   fmt.Sprintf("/proc/%d/task/%d/stat", host, host),
+	} {
+		r, err := v.Resolve(name, opts)
+		if err != nil || r.ProcFile == nil || r.ProcFile.Path != want {
+			t.Errorf("%s = %+v, %v, want the file at %s", name, r.ProcFile, err, want)
+		}
+	}
+	for _, name := range []string{"/proc/5/comm", "/proc/5/task", "/proc/5", "/proc/5/task/6", "/proc", "/proc/uptime", "/proc/5/task/6/comm"} {
+		r, err := v.Resolve(name, opts)
+		if err != nil || r.ProcFile != nil {
+			t.Errorf("%s: %+v, %v, want a file that the kernel writes", name, r.ProcFile, err)
+		}
+	}
+}
+
+// What lists tasks is /proc, and the "task" directory of a task: the host's numbers are dropped, and the reader's put in, as directories the tasks own.
+func TestProcListing(t *testing.T) {
+	v, opts, host := procVFS(t)
+	names := func(dir string) (out []string, owners map[string][2]uint32) {
+		t.Helper()
+		entries, err := v.ReadDirMergedFor(dir, opts)
+		if err != nil {
+			t.Fatal(dir, err)
+		}
+		owners = map[string][2]uint32{}
+		for _, e := range entries {
+			out = append(out, e.Name)
+			owners[e.Name] = [2]uint32{e.UID, e.GID}
+		}
+		return out, owners
+	}
+	root, owners := names("/proc")
+	for _, want := range []string{"5", "9", "self", "uptime"} {
+		if !slices.Contains(root, want) {
+			t.Errorf("/proc lacks %q: %v", want, root)
+		}
+	}
+	for _, not := range []string{"6", fmt.Sprint(host)} {
+		if slices.Contains(root, not) {
+			t.Errorf("/proc has %q: %v", not, root)
+		}
+	}
+	if owners["5"] != [2]uint32{1000, 2000} || owners["9"] != [2]uint32{0, 0} {
+		t.Errorf("owners of the tasks' directories: %v", owners)
+	}
+	if !slices.IsSorted(root) {
+		t.Errorf("/proc is not in order: %v", root)
+	}
+	if threads, _ := names("/proc/5/task"); !slices.Equal(threads, []string{"5", "6"}) {
+		t.Errorf("/proc/5/task = %v, want its two threads", threads)
+	}
+	if threads, _ := names("/proc/9/task"); !slices.Equal(threads, []string{"9"}) {
+		t.Errorf("/proc/9/task = %v, want its one", threads)
+	}
+	if inside, _ := names("/proc/5"); !slices.Contains(inside, "status") || !slices.Contains(inside, "task") {
+		t.Errorf("/proc/5 = %v", inside)
+	}
+	// a reader with no view is listed the host's
+	plain := ResolveOpts{Follow: true, Self: &Self{TGID: host, TID: host}}
+	if entries, err := v.ReadDirMergedFor("/proc", plain); err != nil || !slices.ContainsFunc(entries, func(e DirEntry) bool { return e.Name == fmt.Sprint(host) }) {
+		t.Errorf("the host's own /proc lacks this process: %v", err)
+	}
+	if v.DirNeedsMerge(&Resolved{ProcList: true}) != true {
+		t.Error("a listing of tasks is served by the supervisor")
+	}
+}
+
+func TestProcNumber(t *testing.T) {
+	for name, want := range map[string]int{"1": 1, "42": 42, "2147483647": 2147483647} {
+		if n, ok := procNumber(name); !ok || n != want {
+			t.Errorf("procNumber(%q) = %d, %v", name, n, ok)
+		}
+	}
+	for _, name := range []string{"", "0", "-1", "+1", "01", "1 ", "a", "self", "1.5", "99999999999999999999", "2147483648", "4294967297"} {
+		if n, ok := procNumber(name); ok {
+			t.Errorf("procNumber(%q) = %d, want none", name, n)
+		}
+	}
+}
+
+// vanishing is a view whose listing has a task that is gone when the listing asks about it.
+type vanishing struct{ testView }
+
+func (v vanishing) Task(id int) (ProcTask, bool) {
+	if id == 9 {
+		return ProcTask{}, false
+	}
+	return v.testView.Task(id)
+}
+
+// A task that the namespace lists and has lost by the time the listing is made is left out of it.
+func TestProcListingLeavesOutATaskThatIsGone(t *testing.T) {
+	v, opts, host := procVFS(t)
+	opts.Self.Procs = vanishing{newTestView(host)}
+	entries, err := v.ReadDirMergedFor("/proc", ResolveOpts{Follow: true, Self: opts.Self})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range entries {
+		if _, isTask := procNumber(e.Name); isTask {
+			got = append(got, e.Name)
+		}
+	}
+	if !slices.Equal(got, []string{"5"}) {
+		t.Errorf("tasks listed = %v, want 5 alone: 9 is gone", got)
+	}
+}

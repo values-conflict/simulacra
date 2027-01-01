@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/values-conflict/simulacra/pkg/simulation"
 )
 
 // A guest that asks for a child its tracer will not see still gets one that is supervised: the child's own view of its PID is the virtual one, and so is what the parent is told.  Unsupervised, both would be host PIDs.
@@ -189,12 +191,9 @@ int main(void) {
 `)
 }
 
-// A guest cannot write the supervisor's memory through /proc: the supervisor's PID is plain to see in /proc/self/status, and where the kernel's ptrace scope lets a same-user process in (Yama 0), its /proc/PID/mem was open to a read-write open.
+// A guest cannot write the supervisor's memory through /proc.  The supervisor's PID is not in the guest's /proc at all (the guest's PID namespace has the guest's own tasks, and its parent's ID reads as none); and where the guest is given the host's numbers, and the kernel's ptrace scope lets a same-user process in (Yama 0), its /proc/PID/mem was open to a read-write open.
 func TestGuestCannotOpenTheSupervisorsMemory(t *testing.T) {
-	if scope, err := os.ReadFile("/proc/sys/kernel/yama/ptrace_scope"); err == nil && strings.TrimSpace(string(scope)) != "0" {
-		t.Skip("the kernel's ptrace scope already keeps a guest out of its ancestor; there is nothing for this test to show")
-	}
-	runCGuest(t, `
+	const program = `
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -204,19 +203,31 @@ func TestGuestCannotOpenTheSupervisorsMemory(t *testing.T) {
 int main(void) {
 	FILE *status = fopen("/proc/self/status", "r");
 	char line[256];
-	int parent = 0;
+	int parent = -1;
 	while (status && fgets(line, sizeof line, status))
 		if (sscanf(line, "PPid: %d", &parent) == 1) break;
-	if (parent <= 1) { fprintf(stderr, "no parent PID in /proc/self/status\n"); return 10; }
+	if (HOSTNUMBERS ? parent <= 1 : parent != 0) { fprintf(stderr, "PPid %d in /proc/self/status\n", parent); return 10; }
 
 	char path[64];
-	snprintf(path, sizeof path, "/proc/%d/mem", parent);
+	snprintf(path, sizeof path, "/proc/%d/mem", SUPERVISOR);
 	int fd = open(path, O_RDWR);
 	if (fd >= 0) { fprintf(stderr, "opened %s read-write\n", path); return 11; }
-	if (errno != EACCES && errno != EPERM && errno != EROFS) { fprintf(stderr, "open %s: %s\n", path, strerror(errno)); return 12; } /* EROFS from Phase 2 on: its tree takes no write-open */
+	if (HOSTNUMBERS ? errno != EACCES && errno != EPERM && errno != EROFS : errno != ENOENT) { fprintf(stderr, "open %s: %s\n", path, strerror(errno)); return 12; } /* a tree that takes no write-open, or one with no such task */
 	return 0;
 }
-`)
+`
+	source := func(hostNumbers int) string {
+		return strings.NewReplacer("SUPERVISOR", fmt.Sprint(os.Getpid()), "HOSTNUMBERS", fmt.Sprint(hostNumbers)).Replace(program)
+	}
+	t.Run("own numbers", func(t *testing.T) {
+		runCGuest(t, source(0))
+	})
+	t.Run("host numbers", func(t *testing.T) {
+		if scope, err := os.ReadFile("/proc/sys/kernel/yama/ptrace_scope"); err == nil && strings.TrimSpace(string(scope)) != "0" {
+			t.Skip("the kernel's ptrace scope already keeps a guest out of its ancestor; there is nothing for this test to show")
+		}
+		runCGuestIn(t, simulation.Config{PIDHost: true}, source(1))
+	})
 }
 
 // The supervisor raises its own open-file limit and gives the guest back the one it started with, so a guest sees what a program started in the same place would: here the 1024 that TestMain set before Bootstrap, not the raised million.

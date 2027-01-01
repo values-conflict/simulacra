@@ -491,8 +491,8 @@ func TestVFSTier2(t *testing.T) {
 	}
 
 	// getdents merge: root listing = lower names + upper's extra + injected /dev, minus the whiteout (hidden)
-	if got := get("list-"); got != "dev,dir,extra,file1,link2,rootonly,shadow,suidbin" {
-		t.Errorf("ls / = %q, want dev,dir,extra,file1,link2,rootonly,shadow,suidbin (merged, whiteout suppressed, /dev injected)", got)
+	if got := get("list-"); got != "dev,dir,extra,file1,link2,proc,rootonly,shadow,suidbin" {
+		t.Errorf("ls / = %q, want dev,dir,extra,file1,link2,proc,rootonly,shadow,suidbin (merged, whiteout suppressed, /dev and /proc injected)", got)
 	}
 	if got := get("list-dir"); got != "inner,link" {
 		t.Errorf("ls /dir = %q, want inner,link", got)

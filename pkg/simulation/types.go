@@ -522,7 +522,8 @@ type Process struct {
 	// the file the process runs, by the device and inode the guest sees it with, for ETXTBSY (leaders only)
 	exeDev, exeIno uint64
 	exeFile        bool
-	ended          bool // the host kernel has reported its end, which is before it is retired (leaders only)
+	ended          bool        // the host kernel has reported its end, which is before it is retired (leaders only)
+	threadEnded    atomic.Bool // the same for a thread: the kernel has begun to end it (threads only)
 
 	dumpable  int  // 0=not-dumpable, 1=dumpable, 2=dumpable-suid
 	hasExeced bool // true after PTRACE_EVENT_EXEC fires
@@ -696,8 +697,12 @@ func (p *Process) ExeFile() (dev, ino uint64, ok bool) {
 	return l.exeDev, l.exeIno, l.exeFile && !l.ended
 }
 
-// MarkEnded records that the host kernel has reported the end of p's process: it runs no file from then on, though it stays in the tables until its goroutine has retired it (see [Simulation.RemoveProcess]), and its parent, which the kernel wakes at that report, may ask about it in between.  A lookup in the tables that is answered from them alone, as the kernel would answer for a process that is gone, is to treat it as gone ([Process.Ended]).
+// MarkEnded records that the host kernel has reported the end of p's process: it runs no file from then on, though it stays in the tables until its goroutine has retired it (see [Simulation.RemoveProcess]), and its parent, which the kernel wakes at that report, may ask about it in between.  A lookup in the tables that is answered from them alone, as the kernel would answer for a process that is gone, is to treat it as gone ([Process.Ended]).  For a thread it is the thread that ends, at its exit event, which the kernel reaches before it wakes whoever joins the thread, and the process goes on.
 func (p *Process) MarkEnded() {
+	if p.leader != nil {
+		p.threadEnded.Store(true)
+		return
+	}
 	l := p.Leader()
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -706,6 +711,9 @@ func (p *Process) MarkEnded() {
 
 // Ended reports whether the end of p's process has been reported by the host kernel, which is before the process is retired from the tables.
 func (p *Process) Ended() bool {
+	if p.threadEnded.Load() {
+		return true
+	}
 	l := p.Leader()
 	l.mu.RLock()
 	defer l.mu.RUnlock()

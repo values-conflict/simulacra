@@ -74,6 +74,11 @@ type Resolved struct {
 
 	// Magic marks a path through a /proc magic link (an open descriptor, the executable, and the like): only the kernel can follow it, so HostPath leaves that to the kernel and the metadata is that of whatever it leads to.
 	Magic bool
+
+	// Proc is the task whose directory of /proc the path is in, or is (nil for /proc itself, and for any other path); ProcFile is the file of it that the supervisor writes the contents of, if it is one; ProcList says it is a directory that lists tasks (/proc, and the "task" directory of one), which the host's listing is wrong for.
+	Proc     *ProcTask
+	ProcFile *ProcFile
+	ProcList bool
 }
 
 // RdevMajor returns the device major (Residual DevType or real st_rdev).
@@ -108,9 +113,26 @@ type ResolveOpts struct {
 
 // Self identifies the calling task to the host's /proc.
 type Self struct {
+	// TGID and TID are the kernel's IDs for the task.
 	TGID, TID int
+	// VTGID and VTID are the IDs the task has in its PID namespace, which /proc/self and /proc/thread-self lead to (zero to say the kernel's).
+	VTGID, VTID int
+	// Procs is the view of the task's PID namespace that its /proc is of, in which a number is a virtual ID (nil to leave the directories to the host, whose numbers are the task's own).
+	Procs ProcView
 	// Exe, Cwd, and Root are the virtual paths the task's own /proc links of those names lead to, where the host's links would be wrong in the guest's view ("" to leave one to the host).
 	Exe, Cwd, Root string
+}
+
+// selfTarget is what /proc/self and /proc/thread-self lead to, as the task's PID namespace numbers it.
+func (s *Self) selfTarget(thread bool) string {
+	tgid, tid := s.TGID, s.TID
+	if s.VTGID != 0 {
+		tgid, tid = s.VTGID, s.VTID
+	}
+	if thread {
+		return fmt.Sprintf("%d/task/%d", tgid, tid)
+	}
+	return strconv.Itoa(tgid)
 }
 
 // link returns where the host path's link leads in the guest's view, if it is one of the task's own that the supervisor answers for ("" otherwise).
@@ -237,7 +259,7 @@ func (v *VirtualFS) resolveOnce(p string, opts ResolveOpts) (*Resolved, string, 
 		return nil, "", syscall.ENAMETOOLONG
 	}
 
-	// layer 1: /proc, /sys, /sys/fs/cgroup are reserved synthetic prefixes (phases 6-7).  Phase 2 has no synthetic handlers for them, so they pass through the mount table to the real kernel (the default base layer is host "/"), which is the intended phase 2 behavior.
+	// /proc is a mount of its own (FSTypeProc: the host's, with the numbers of the reader's PID namespace in the place of the host's, see resolveLayers); /sys and /sys/fs/cgroup are reserved synthetic prefixes (phase 7), which pass through the mount table to the real kernel until then.
 
 	m := v.MountForPath(p)
 	if m == nil {
@@ -316,6 +338,14 @@ func (v *VirtualFS) resolveDev(m *Mount, p string) (*Resolved, string, error) {
 // resolveLayers walks m's layer stack for rel (mount-relative, "/" rooted), checking each path component in turn.  A symlink at any depth is returned with its suffix so the Resolve loop can follow it (the kernel follows intermediate symlinks during the walk); other intermediate components must be directories and traversable.
 func (v *VirtualFS) resolveLayers(m *Mount, rel, p string, opts ResolveOpts) (*Resolved, string, error) {
 	parts := splitRel(rel)
+	names := parts // the names of the files in the layers: where the guest's numbers in /proc are its PID namespace's, they are the host's
+	var task *ProcTask
+	if m.FSType == FSTypeProc && opts.Self != nil && opts.Self.Procs != nil {
+		var err error
+		if names, task, err = procWalk(parts, opts.Self.Procs); err != nil {
+			return nil, "", err
+		}
+	}
 	if len(parts) == 0 {
 		// the mount target itself: owned by the topmost layer's root directory
 		hit, err := v.lookupComponent(m, "/")
@@ -323,11 +353,14 @@ func (v *VirtualFS) resolveLayers(m *Mount, rel, p string, opts ResolveOpts) (*R
 			return nil, "", err
 		}
 		r, err := v.finalize(hit, m, "/", p, opts)
+		if err == nil {
+			procEntry(m, r, names, task, opts)
+		}
 		return r, "", err
 	}
 
 	for i := 0; ; i++ { // the final component returns
-		curRel := "/" + strings.Join(parts[:i+1], "/")
+		curRel := "/" + strings.Join(names[:i+1], "/")
 		hit, err := v.lookupComponent(m, curRel)
 		if err != nil {
 			return nil, "", err
@@ -354,16 +387,16 @@ func (v *VirtualFS) resolveLayers(m *Mount, rel, p string, opts ResolveOpts) (*R
 				return r, "", err
 			}
 			// finalize under the symlink's OWN virtual path (joinSymlinkTarget bases relative targets on it)
-			r, err := v.finalize(hit, m, curRel, mountVPath(m, curRel), opts)
+			r, err := v.finalize(hit, m, curRel, mountVPath(m, "/"+strings.Join(parts[:i+1], "/")), opts)
 			if err != nil {
 				return nil, "", err
 			}
 			if opts.Self != nil { // read by the supervisor, these would name the supervisor
 				switch host {
 				case "/proc/self":
-					r.SymlinkTarget = strconv.Itoa(opts.Self.TGID)
+					r.SymlinkTarget = opts.Self.selfTarget(false)
 				case "/proc/thread-self":
-					r.SymlinkTarget = fmt.Sprintf("%d/task/%d", opts.Self.TGID, opts.Self.TID)
+					r.SymlinkTarget = opts.Self.selfTarget(true)
 				}
 			}
 			if own != "" {
@@ -373,6 +406,9 @@ func (v *VirtualFS) resolveLayers(m *Mount, rel, p string, opts ResolveOpts) (*R
 		}
 		if isFinal {
 			r, err := v.finalize(hit, m, curRel, p, opts)
+			if err == nil {
+				procEntry(m, r, names, task, opts)
+			}
 			return r, "", err
 		}
 		if !hit.Info.IsDir() {
@@ -382,6 +418,19 @@ func (v *VirtualFS) resolveLayers(m *Mount, rel, p string, opts ResolveOpts) (*R
 			return nil, "", syscall.EACCES
 		}
 	}
+}
+
+// procEntry tells what of /proc's is the entry r, which is of the names in the host's /proc, for the reader: what it is owned by, that it is a listing that the host's is wrong for, or a file that the supervisor writes.
+func procEntry(m *Mount, r *Resolved, names []string, task *ProcTask, opts ResolveOpts) {
+	if m.FSType != FSTypeProc || opts.Self == nil || opts.Self.Procs == nil {
+		return
+	}
+	if task != nil {
+		r.Proc = task
+		r.UID, r.GID = task.UID, task.GID // the kernel's owner of what is of a task is the task's effective identity
+	}
+	r.ProcFile = procFileOf(names, task)
+	r.ProcList = len(names) == 0 || task != nil && len(names) == 2 && names[1] == "task"
 }
 
 // procMagicLink matches the host /proc symlinks whose text is a description rather than a path to follow.

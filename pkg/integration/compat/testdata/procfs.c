@@ -1,0 +1,203 @@
+/* what a program sees of itself and of the tasks around it in /proc: the files `status` and `stat`, the names that lead to the program's own task, and what is listed.  The numbers of tasks are not printed (they are the guest's own on simulacra), only what they say of each other, and the names of the lines of a `status` in the order they come, which is the kernel's and does not vary.  The helpers are in common.h, which is put before this. */
+#include <pthread.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+
+static void yes(const char *label, int cond) { printf("%s: %s\n", label, cond ? "yes" : "no"); }
+
+static int slurp(const char *path, char *buf, size_t n) {
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) return -1;
+	size_t len = 0;
+	ssize_t r;
+	while (len < n - 1 && (r = read(fd, buf + len, n - 1 - len)) > 0) len += r;
+	close(fd);
+	buf[len] = 0;
+	return (int)len;
+}
+
+/* the text after "key:" and the white space that follows it, on the line that starts with it */
+static int value(const char *text, const char *key, char *out, size_t n) {
+	size_t k = strlen(key);
+	const char *line = text;
+	while (line && *line) {
+		if (!strncmp(line, key, k) && line[k] == ':') {
+			const char *v = line + k + 1;
+			while (*v == '\t' || *v == ' ') v++;
+			size_t len = strcspn(v, "\n");
+			if (len >= n) len = n - 1;
+			memcpy(out, v, len);
+			out[len] = 0;
+			return 1;
+		}
+		line = strchr(line, '\n');
+		if (line) line++;
+	}
+	return 0;
+}
+
+static long number(const char *text, const char *key) {
+	char v[256];
+	return value(text, key, v, sizeof v) ? atol(v) : -1;
+}
+
+static int listed(const char *dir, const char *want) {
+	DIR *d = opendir(dir);
+	struct dirent *e;
+	int found = 0;
+	while (d && (e = readdir(d))) if (!strcmp(e->d_name, want)) found = 1;
+	if (d) closedir(d);
+	return found;
+}
+
+static volatile int ready, release;
+static volatile long tid;
+
+static void *thread(void *arg) {
+	tid = syscall(SYS_gettid);
+	ready = 1;
+	while (!release) usleep(1000);
+	return NULL;
+}
+
+int main(int argc, char **argv) {
+	static char st[8192], text[8192];
+	char v[256], link[64], path[96], want[32];
+	struct stat sb;
+
+	/* what the kernel says of the task, in the order that it says it: the names of the lines, and what the lines say of the task in relation to what the calls say */
+	if (slurp("/proc/self/status", st, sizeof st) <= 0) { printf("status: unreadable\n"); return 0; }
+	char keys[2048] = "";
+	for (const char *line = st; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL) {
+		size_t k = strcspn(line, ":\n");
+		if (line[k] != ':') continue;
+		if (strlen(keys) + k + 2 < sizeof keys) { strncat(keys, line, k); strcat(keys, ","); }
+	}
+	printf("status-keys: %s\n", keys);
+	yes("status-pid", number(st, "Pid") == getpid());
+	yes("status-tgid", number(st, "Tgid") == getpid());
+	yes("status-ppid", number(st, "PPid") == getppid());
+	yes("status-tracer", number(st, "TracerPid") == 0);
+	yes("status-nspid", number(st, "NSpid") == getpid());
+	yes("status-nstgid", number(st, "NStgid") == getpid());
+	yes("status-nspgid", number(st, "NSpgid") == getpgrp());
+	yes("status-nssid", number(st, "NSsid") == getsid(0));
+	yes("status-state", value(st, "State", v, sizeof v) && !strcmp(v, "R (running)"));
+	yes("status-name", value(st, "Name", v, sizeof v) && v[0]);
+	yes("status-uid", number(st, "Uid") == (long)getuid());
+	yes("status-gid", number(st, "Gid") == (long)getgid());
+	printf("status-threads: %ld\n", number(st, "Threads"));
+	yes("status-nonewprivs", number(st, "NoNewPrivs") == prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0));
+
+	/* stat */
+	long pid, ppid, pgrp, sid;
+	char state;
+	int fields = 0;
+	if (slurp("/proc/self/stat", text, sizeof text) > 0) {
+		char *end = strrchr(text, ')');
+		for (char *p = end; end && *p && *p != '\n'; p++) if (*p == ' ') fields++;
+		printf("stat-fields: %d\n", fields + 1);
+	}
+	yes("stat-parsed", sscanf(text, "%ld (%*[^)]) %c %ld %ld %ld", &pid, &state, &ppid, &pgrp, &sid) == 5);
+	yes("stat-pid", pid == getpid());
+	yes("stat-state", state == 'R');
+	yes("stat-ppid", ppid == getppid());
+	yes("stat-pgrp", pgrp == getpgrp());
+	yes("stat-session", sid == getsid(0));
+
+	/* the names that lead to this task */
+	ssize_t n = readlink("/proc/self", link, sizeof link - 1);
+	snprintf(want, sizeof want, "%d", getpid());
+	yes("self-link", n > 0 && (link[n] = 0, !strcmp(link, want)));
+	n = readlink("/proc/thread-self", link, sizeof link - 1);
+	snprintf(want, sizeof want, "%d/task/%ld", getpid(), syscall(SYS_gettid));
+	yes("thread-self-link", n > 0 && (link[n] = 0, !strcmp(link, want)));
+	snprintf(path, sizeof path, "/proc/%d/status", getpid());
+	yes("by-number", slurp(path, text, sizeof text) > 0 && number(text, "Pid") == getpid());
+	snprintf(path, sizeof path, "/proc/%d/task/%d/stat", getpid(), getpid());
+	yes("by-number-task", slurp(path, text, sizeof text) > 0 && atol(text) == getpid());
+	snprintf(want, sizeof want, "%d", getpid());
+	yes("listed-self", listed("/proc", "self") && listed("/proc", "thread-self"));
+	yes("listed-number", listed("/proc", want));
+	yes("listed-task", listed("/proc/self/task", want));
+	yes("listed-files", listed("/proc/self", "status") && listed("/proc/self", "stat") && listed("/proc/self", "task") && listed("/proc/self", "fd"));
+
+	/* the numbers that lead nowhere */
+	opn("no-task", "/proc/0/status", O_RDONLY, 0);
+	opn("no-task-leading-zero", "/proc/0001/status", O_RDONLY, 0);
+	opn("no-task-sign", "/proc/+1/status", O_RDONLY, 0);
+	opn("no-task-big", "/proc/99999999999/status", O_RDONLY, 0);
+	snprintf(path, sizeof path, "/proc/%d/task/0/status", getpid());
+	opn("no-thread", path, O_RDONLY, 0);
+	snprintf(path, sizeof path, "/proc/%d/task/x/status", getpid());
+	opn("no-thread-name", path, O_RDONLY, 0);
+	snprintf(path, sizeof path, "/proc/%d/nothing", getpid());
+	opn("no-file", path, O_RDONLY, 0);
+	snprintf(path, sizeof path, "/proc/%d/status/deeper", getpid());
+	opn("not-a-directory", path, O_RDONLY, 0);
+	opn("directory-of-a-file", "/proc/self/status", O_RDONLY | O_DIRECTORY, 0);
+	opn("exclusive", "/proc/self/status", O_RDONLY | O_CREAT | O_EXCL, 0644);
+
+	/* what it is that the name is: owned by the task, read by everyone, in the directory that is the task's */
+	N("stat-status", stat("/proc/self/status", &sb));
+	printf("status-mode: %o\n", sb.st_mode & 07777);
+	yes("status-regular", S_ISREG(sb.st_mode));
+	yes("status-owner", sb.st_uid == geteuid() && sb.st_gid == getegid());
+	N("stat-dir", stat("/proc/self", &sb));
+	yes("dir-is-a-directory", S_ISDIR(sb.st_mode));
+	yes("dir-owner", sb.st_uid == geteuid() && sb.st_gid == getegid());
+	N("lstat-self", lstat("/proc/self", &sb));
+	yes("self-is-a-link", S_ISLNK(sb.st_mode));
+
+	/* a file is the same each time it is read, and a descriptor of it reads to its end, and again from the start */
+	int fd = open("/proc/self/status", O_RDONLY);
+	char a[64], b[64];
+	yes("read-head", fd >= 0 && read(fd, a, 5) == 5 && !memcmp(a, "Name:", 5));
+	yes("read-rest", read(fd, text, sizeof text) > 0);
+	yes("read-end", read(fd, b, sizeof b) == 0);
+	yes("read-again", lseek(fd, 0, SEEK_SET) == 0 && read(fd, b, 5) == 5 && !memcmp(b, "Name:", 5));
+	close(fd);
+
+	/* a child, and a thread: named by the number that the calls give them */
+	int hold[2];
+	if (pipe(hold) != 0) return 1;
+	pid_t child = fork();
+	if (child == 0) {
+		char c;
+		close(hold[1]);
+		read(hold[0], &c, 1);
+		_exit(0);
+	}
+	snprintf(path, sizeof path, "/proc/%d/status", child);
+	for (int i = 0; i < 400; i++) { /* it is asleep once it is in its read, which takes as long as the machine takes to get it there */
+		if (slurp(path, text, sizeof text) > 0 && value(text, "State", v, sizeof v) && v[0] == 'S') break;
+		usleep(5000);
+	}
+	yes("child-status", slurp(path, text, sizeof text) > 0 && number(text, "Pid") == child && number(text, "PPid") == getpid());
+	yes("child-sleeps", value(text, "State", v, sizeof v) && v[0] == 'S');
+	snprintf(want, sizeof want, "%d", child);
+	yes("child-listed", listed("/proc", want));
+	pthread_t th;
+	if (pthread_create(&th, NULL, thread, NULL) != 0) return 1;
+	while (!ready) usleep(1000);
+	snprintf(want, sizeof want, "%ld", tid);
+	yes("thread-listed-in-task", listed("/proc/self/task", want));
+	yes("thread-not-listed", !listed("/proc", want));
+	snprintf(path, sizeof path, "/proc/self/task/%ld/status", tid);
+	yes("thread-status", slurp(path, text, sizeof text) > 0 && number(text, "Pid") == tid && number(text, "Tgid") == getpid());
+	snprintf(path, sizeof path, "/proc/%ld/status", tid);
+	yes("thread-by-number", slurp(path, text, sizeof text) > 0 && number(text, "Pid") == tid && number(text, "Tgid") == getpid());
+	snprintf(path, sizeof path, "/proc/%d/task/%ld/status", child, tid);
+	opn("thread-of-another", path, O_RDONLY, 0);
+	snprintf(path, sizeof path, "/proc/%d/status", getpid());
+	yes("threads-count", slurp(path, text, sizeof text) > 0 && number(text, "Threads") == 2);
+	release = 1;
+	pthread_join(th, NULL);
+	close(hold[1]);
+	int status;
+	yes("child-reaped", waitpid(child, &status, 0) == child);
+	snprintf(path, sizeof path, "/proc/%d/status", child);
+	opn("child-gone", path, O_RDONLY, 0);
+	return 0;
+}

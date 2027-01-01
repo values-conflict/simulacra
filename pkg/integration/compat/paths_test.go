@@ -114,13 +114,6 @@ func TestPathsOpenat2(t *testing.T) {
 	compare(t, "paths_openat2", program, simulacraCommand(t, dir), "")
 }
 
-func init() {
-	// the VFS does not give /proc a mount of its own, so a name that leads into it does not cross from one
-	const proc = "RESOLVE_NO_XDEV does not refuse a name that leads into /proc, which the VFS does not take for another mount than the root's (/dev, which it does, is refused)"
-	procs := map[string]string{"no-xdev-into-proc": proc, "no-xdev-proc-root": proc}
-	knownDifferences["paths_openat2"] = map[string]map[string]string{"in-memory": procs, "directory-layer": procs, "bare": procs}
-}
-
 //go:embed testdata/paths_lower.c
 var pathsLowerSource string
 
