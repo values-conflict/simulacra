@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"github.com/values-conflict/simulacra/pkg/supervisor"
 )
@@ -29,16 +28,45 @@ func captureLog(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
+// unknownCall is a call that nothing classifies yet (getrandom) and that the kernel answers, so that a run that refuses it is seen from the guest's own status.  It stands for the calls that the census of the supervisor has not reached; the guest is static, so that its own start and the loader's are not what is looked at.
+const unknownCallGuest = `
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int unclassified(void) {
+	char buf[8];
+	return syscall(SYS_getrandom, buf, sizeof buf, 0) == (long)sizeof buf ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+	prctl(PR_SET_NAME, "named-parent");
+	int status = unclassified();
+	if (argc > 1) { /* a child of another name, which ends before its parent does */
+		pid_t child = fork();
+		if (child == 0) {
+			prctl(PR_SET_NAME, "named-child");
+			_exit(unclassified());
+		}
+		int st;
+		waitpid(child, &st, 0);
+	}
+	return status;
+}
+`
+
 // a virtual PID means little once its process has exited, so each line names the program as well
 func TestUnknownSyscallsNameTheProgram(t *testing.T) {
-	supervisable.Require(t, "/bin/sh")
+	binary := compileCGuest(t, unknownCallGuest, "-static")
 	logged := captureLog(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	rt := newRT()
+	rt := supervisor.New(simulation.Config{ReadOnly: true, UnknownSyscall: simulation.UnknownSyscallPassthroughLog})
 	defer rt.Close()
-	// the trailing command keeps the shell from replacing itself with the first
-	result, err := rt.Run(ctx, "/bin/sh", "-c", "/bin/true; :")
+	result, err := rt.Run(ctx, binary, "with-a-child")
 	if err != nil || result.ExitCode != 0 {
 		t.Fatalf("Run = %+v, %v", result, err)
 	}
@@ -51,8 +79,14 @@ func TestUnknownSyscallsNameTheProgram(t *testing.T) {
 		name, _, _ := strings.Cut(after, " ")
 		lines[name]++
 	}
-	if len(lines) != 2 || lines["sh"] == 0 || lines["true"] == 0 {
-		t.Errorf("lines by program = %v, want some for sh and for true and none for any other:\n%s", lines, logged)
+	// the program is "guest" until it names itself, and a line of a task that has no name of its own is the kernel's
+	for name := range lines {
+		if name != "guest" && name != "named-parent" && name != "named-child" {
+			t.Errorf("a line names %q, which is no program that ran:\n%s", name, logged)
+		}
+	}
+	if lines["named-parent"] == 0 || lines["named-child"] == 0 {
+		t.Errorf("lines by program = %v, want some for the parent and for the child:\n%s", lines, logged)
 	}
 }
 
@@ -69,16 +103,15 @@ func TestUnknownSyscallPolicy(t *testing.T) {
 		{"enosys", simulation.UnknownSyscallEnosys, true, false},
 		{"passthrough", simulation.UnknownSyscallPassthrough, false, false},
 	}
+	binary := compileCGuest(t, unknownCallGuest, "-static")
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			supervisable.Require(t, "/bin/true")
 			logged := captureLog(t)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			rt := supervisor.New(simulation.Config{ReadOnly: true, UnknownSyscall: tt.policy})
 			defer rt.Close()
-			// a dynamically linked program, whose loader needs syscalls nothing has classified yet
-			result, err := rt.Run(ctx, "/bin/true")
+			result, err := rt.Run(ctx, binary)
 			if err != nil {
 				t.Fatal(err)
 			}

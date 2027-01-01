@@ -200,7 +200,7 @@ type runFlags struct {
 // register declares the run subcommand's flags, bound to f.
 func (f *runFlags) register(flags *pflag.FlagSet) {
 	flags.StringVar(&f.unknownSyscall, "unknown-syscall", "passthrough+log",
-		"policy for unhandled syscalls: passthrough+log|enosys+log|enosys|passthrough (the enosys forms wait for the census of Phase 5: until then even read is unclassified, and a dynamic program does not start under them)")
+		"policy for unhandled syscalls: passthrough+log|enosys+log|enosys|passthrough (the enosys forms wait for the census of Phase 5: until then plain calls such as pread64 are unclassified, and a dynamic program does not start under them)")
 
 	flags.Var(envFlag{&f.env, envs.ParseSet}, "env", "set a guest environment variable, or copy it from simulacra's environment (repeatable)")
 	flags.Var(envFlag{&f.env, envs.ParseUnset}, "env-unset", "remove a guest environment variable (repeatable)")
