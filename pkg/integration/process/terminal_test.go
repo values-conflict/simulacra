@@ -109,10 +109,12 @@ func TestTerminalProcessGroupsAreTheGuests(t *testing.T) {
 	output, exit := runWithTerminal(t, "TestTerminalProcessGroupsAreTheGuests", `
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -126,6 +128,15 @@ int main(void) {
 	CHECK(1, tcgetpgrp(0) == getpgrp());
 	CHECK(2, ioctl(0, TIOCGSID, &sid) == 0 && sid == getsid(0));
 	CHECK(3, getpgrp() == 1 && getsid(0) == 1);
+
+	/* the terminal that it was started in has a name in /dev/pts, which the guest may look at and open, as ttyname and tty do */
+	char name[64];
+	struct stat sb;
+	CHECK(20, isatty(0) && ttyname_r(0, name, sizeof name) == 0 && !strncmp(name, "/dev/pts/", 9));
+	CHECK(21, stat(name, &sb) == 0 && S_ISCHR(sb.st_mode));
+	int again = open(name, O_RDWR | O_NOCTTY);
+	CHECK(22, again >= 0);
+	close(again);
 
 	/* a job: a child in a group of its own, which the terminal is given to and takes back from */
 	int hold[2];

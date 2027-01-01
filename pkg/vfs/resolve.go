@@ -329,6 +329,14 @@ func (v *VirtualFS) resolveDev(m *Mount, p string) (*Resolved, string, error) {
 	if e.Kind != DevDir { // links were returned by the walk above
 		if hp := defaultHostPath(name); hp != "" {
 			r.HostPath = hp
+		} else if _, ok := ptsNumber(name); ok && e.Major == ptyMajor { // a slave of a terminal that the guest may use: the host's
+			r.HostPath = "/dev/pts/" + strconv.Itoa(int(e.Minor))
+			// ISOLATION: stat of a slave of the host's devpts that a guest holds or may open.
+			// Checked against: the supervisor file access rule -- the number is one of a terminal that a guest holds (see PtySlave), and the path is built from it.
+			// Safe because: only metadata is read, and it is the metadata of a terminal that the guest has already.
+			if info, err := os.Lstat(r.HostPath); err == nil { // the device and inode that a descriptor of the terminal says, which a guest compares (ttyname does)
+				r.Info = info
+			}
 		} else if e.Kind == DevChar { // a node the guest made is the host's device of those numbers, if the host has one to give
 			r.HostPath, _ = DeviceHostPath(e.Major, e.Minor)
 		}

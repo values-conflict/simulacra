@@ -329,6 +329,7 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 	s.doneCh.Store(hostPID, doneC)
 
 	s.initHostPID = hostPID
+	s.sim.VFS.SetPtySlaves(s.ptySlaves)           // /dev/pts has the terminals that the guests hold
 	s.wantSubreaper = !s.sim.RootPIDNS.Identity() // under --pid=host the guest keeps the host's reaping
 	s.wantNoNewPrivs = s.sim.NoNewPrivileges
 

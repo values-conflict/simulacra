@@ -451,3 +451,42 @@ func TestProcLinkNames(t *testing.T) {
 		t.Errorf("procNSLink of pid_for_children = %s, %d", kind, ino)
 	}
 }
+
+// /dev/pts has the slaves of the source it is given, as character devices of the terminals' major number that their owner and the tty group read and write, which the host's own /dev/pts/N is opened for; another number is not there, and neither is any when there is no source.
+func TestPtsHasTheSlavesOfItsSource(t *testing.T) {
+	v := buildTestVFS(t, t.TempDir(), "", nil, nil).V
+	t.Cleanup(func() { v.Close() }) //nolint:errcheck // test teardown
+	if _, err := v.Resolve("/dev/pts/3", ResolveOpts{Follow: true}); err != syscall.ENOENT {
+		t.Errorf("/dev/pts/3 with no source = %v, want ENOENT", err)
+	}
+	v.SetPtySlaves(func() []PtySlave { return []PtySlave{{N: 3, UID: 7, GID: 5}, {N: 12, UID: 8, GID: 5}} })
+	r, err := v.Resolve("/dev/pts/3", ResolveOpts{Follow: true})
+	if err != nil || !r.Synthetic || r.Mode != syscall.S_IFCHR|0o620 || r.UID != 7 || r.GID != 5 || r.RdevMajor() != 136 || r.RdevMinor() != 3 || r.HostPath != "/dev/pts/3" {
+		t.Errorf("/dev/pts/3 = %+v, %v, want the terminal's slave", r, err)
+	}
+	for _, name := range []string{"/dev/pts/4", "/dev/pts/03", "/dev/pts/-3", "/dev/pts/x", "/dev/pts/3/x"} {
+		if _, err := v.Resolve(name, ResolveOpts{Follow: true}); err == nil {
+			t.Errorf("%s is there", name)
+		}
+	}
+	entries, err := v.ReadDirMerged("/dev/pts", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name)
+	}
+	if !slices.Equal(names, []string{"12", "3"}) { // by name
+		t.Errorf("/dev/pts lists %v, want the two slaves", names)
+	}
+	// a name that the guest has hidden stays hidden, and a node that it made is its own
+	for _, m := range v.Mounts() {
+		if m.DevFS != nil {
+			m.DevFS.Unlink("pts/3")
+		}
+	}
+	if _, err := v.Resolve("/dev/pts/3", ResolveOpts{Follow: true}); err != syscall.ENOENT {
+		t.Errorf("/dev/pts/3 after the guest removed it = %v, want ENOENT", err)
+	}
+}

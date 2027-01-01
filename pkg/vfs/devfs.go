@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -47,6 +48,58 @@ type DevEntry struct {
 type DevFS struct {
 	mu      sync.RWMutex
 	entries map[string]DevEntry // key = path relative to /dev/, e.g. "mydev" or "snd/pcm0"
+	slaves  func() []PtySlave   // the pseudo-terminal slaves that /dev/pts has; nil for none
+}
+
+// PtySlave is a slave of a pseudo-terminal of the host's that a guest may open as /dev/pts/N: one whose master a guest holds, or that a guest holds already.  UID and GID own it as the guest sees it.
+type PtySlave struct {
+	N        int
+	UID, GID uint32
+}
+
+// ptyMajor is the major number of the slaves of a pseudo-terminal, which every devpts has.
+const ptyMajor = 136
+
+// ptsNumber is the number that a name below /dev spells as a slave in /dev/pts ("pts/3"), as the kernel spells one.
+func ptsNumber(name string) (int, bool) {
+	rest, ok := strings.CutPrefix(name, "pts/")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(rest)
+	return n, err == nil && n >= 0 && strconv.Itoa(n) == rest
+}
+
+// slave is the slave N, if /dev/pts has it.
+func (d *DevFS) slave(n int) (DevEntry, bool) {
+	d.mu.RLock()
+	f := d.slaves
+	d.mu.RUnlock()
+	if f == nil {
+		return DevEntry{}, false
+	}
+	for _, s := range f() {
+		if s.N == n {
+			return s.entry(), true
+		}
+	}
+	return DevEntry{}, false
+}
+
+// entry is the slave as /dev/pts has it: a character device of the terminals' major number, which its owner and the group of the terminals read and write.
+func (s PtySlave) entry() DevEntry {
+	return DevEntry{Kind: DevChar, Mode: unix.S_IFCHR | 0o620, UID: s.UID, GID: s.GID, Major: ptyMajor, Minor: uint32(s.N)}
+}
+
+// SetPtySlaves says where /dev/pts gets the slaves that it has: a guest is shown the terminals that it may use, and not the host's.
+func (v *VirtualFS) SetPtySlaves(slaves func() []PtySlave) {
+	for _, m := range v.Mounts() {
+		if m.DevFS != nil {
+			m.DevFS.mu.Lock()
+			m.DevFS.slaves = slaves
+			m.DevFS.mu.Unlock()
+		}
+	}
 }
 
 // NewDevFS returns an empty devtmpfs state (the synthetic defaults remain visible below it).
@@ -104,6 +157,11 @@ func (d *DevFS) lookup(name string) (DevEntry, bool) {
 		return e, true
 	}
 	d.mu.RUnlock()
+	if n, ok := ptsNumber(name); ok {
+		if e, ok := d.slave(n); ok {
+			return e, true
+		}
+	}
 	if def, ok := devDefaults[name]; ok {
 		switch def.kind {
 		case DevSymlink:
@@ -208,6 +266,11 @@ func (d *DevFS) list(dir string) []devListEntry {
 			merged[name] = acc{DevEntry{Kind: DevDir, Mode: def.mode, UID: 0, GID: 0}, true}
 		default:
 			merged[name] = acc{DevEntry{Kind: def.kind, Mode: def.mode, UID: 0, GID: 0, Major: def.major, Minor: def.minor}, true}
+		}
+	}
+	if dir == "pts" && d.slaves != nil {
+		for _, s := range d.slaves() {
+			merged[strconv.Itoa(s.N)] = acc{s.entry(), true}
 		}
 	}
 	for name, e := range d.entries {

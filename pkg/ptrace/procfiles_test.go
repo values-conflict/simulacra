@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -208,6 +209,69 @@ func TestMountNames(t *testing.T) {
 			if fsType, source := mountNames(m); fsType != "unknown" || source != "none" {
 				t.Errorf("a filesystem that is not in the table = %s from %s, want unknown", fsType, source)
 			}
+		}
+	}
+}
+
+// A terminal that a process holds, by its master or by its slave, is one that /dev/pts has for the guests; the host's others, which this test process holds none of, are not; and one that is let go of is not, so that its number, which the host may give to another process, is not left open.
+func TestPtySlaves(t *testing.T) {
+	sim, _ := newTestProc(t, os.Getpid())
+	s := &supervisor{sim: sim}
+	before := len(s.ptySlaves())
+
+	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_NOCTTY, 0)
+	if err != nil {
+		t.Skip("no pseudo-terminals:", err)
+	}
+	n, err := unix.IoctlGetInt(int(master.Fd()), unix.TIOCGPTN)
+	if err != nil {
+		t.Skip("cannot number a pseudo-terminal:", err)
+	}
+	find := func(number int) (vfs.PtySlave, bool) {
+		for _, slave := range s.ptySlaves() {
+			if slave.N == number {
+				return slave, true
+			}
+		}
+		return vfs.PtySlave{}, false
+	}
+	slave, ok := find(n)
+	if !ok || slave.GID != 5 || slave.UID != 0 { // the process is a root, as newTestProc has it
+		t.Fatalf("the terminal of a master that is held = %+v, %v, want it, owned by the holder's user and the tty group", slave, ok)
+	}
+	if got := len(s.ptySlaves()); got != before+1 {
+		t.Errorf("slaves listed = %d, want %d", got, before+1)
+	}
+
+	// each descriptor of it says whose it is: the master by what the kernel says of it, the slave by its name
+	if err := unix.IoctlSetPointerInt(int(master.Fd()), unix.TIOCSPTLCK, 0); err != nil {
+		t.Skip("cannot unlock:", err)
+	}
+	opened, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), os.O_RDWR|unix.O_NOCTTY, 0)
+	if err != nil {
+		t.Skip("cannot open the slave:", err)
+	}
+	for name, file := range map[string]*os.File{"master": master, "slave": opened} {
+		if got, ok := terminalOf(os.Getpid(), strconv.Itoa(int(file.Fd()))); !ok || got != n {
+			t.Errorf("the %s of terminal %d is terminal %d, %v", name, n, got, ok)
+		}
+	}
+	// a terminal whose master is gone is on its way to being given to another process, and is not one to open
+	master.Close()
+	if _, ok := find(n); ok {
+		t.Errorf("terminal %d, whose master is closed, is listed", n)
+	}
+	if got, ok := terminalOf(os.Getpid(), strconv.Itoa(int(opened.Fd()))); ok {
+		t.Errorf("the slave of a terminal whose master is closed is terminal %d", got)
+	}
+	opened.Close()
+	// what is no terminal, or is not a number of one, is none
+	if _, ok := terminalOf(os.Getpid(), "0"); ok && os.Getenv("NOT_A_TERMINAL") != "" {
+		t.Error("a standard descriptor is not a terminal here")
+	}
+	for _, fd := range []string{"no-such-fd", "", "-1"} {
+		if n, ok := terminalOf(os.Getpid(), fd); ok {
+			t.Errorf("descriptor %q is terminal %d", fd, n)
 		}
 	}
 }

@@ -30,6 +30,11 @@ func (r *Resolved) StatT() (*syscall.Stat_t, error) {
 			Blksize: 4096,
 			Blocks:  0,
 		}
+		if r.Info != nil { // a terminal of the host's: its device, inode and times are those that a descriptor of it says
+			if host, ok := r.Info.Sys().(*syscall.Stat_t); ok {
+				st.Dev, st.Ino, st.Atim, st.Mtim, st.Ctim, st.Blksize = host.Dev, host.Ino, host.Atim, host.Mtim, host.Ctim, host.Blksize
+			}
+		}
 		return st, nil
 	}
 	st, ok := r.Info.Sys().(*syscall.Stat_t)

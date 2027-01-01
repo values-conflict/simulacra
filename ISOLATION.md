@@ -2,7 +2,7 @@
 
 Every place where the supervisor uses a resource of the host that guests share, or that a guest's choice could reach, carries an `// ISOLATION:` comment next to it, which says what it uses, which invariant of [DESIGN.md](DESIGN.md)'s "The Isolation Invariant" it was checked against, and why it is safe.  This file is generated from those comments by `go generate` (`gen_isolation.go`): do not edit it, change the comment.  A comment that is missing a part, or cites an invariant that DESIGN.md does not have, makes the generation fail.
 
-70 places.
+72 places.
 
 ## the isolation invariant
 
@@ -260,6 +260,10 @@ Every place where the supervisor uses a resource of the host that guests share, 
   - Checked: the path is built from the ID of a stopped tracee, not from guest input.
   - Safe because: nothing is modified, and what is read, a name the guest may choose, goes only to the log.
 
+- `pkg/ptrace/pty_linux.go`, `supervisor.ptySlaves`: read of the host's /proc for the descriptors of one supervised process.
+  - Checked: the path is built from the ID of a supervised process, not from guest input.
+  - Safe because: nothing is modified, and what is read decides only which terminals /dev/pts lists, of those the guest holds.
+
 - `pkg/ptrace/scratch_linux.go`, `newScratchArena`: open of a guest descriptor through the host's /proc.
   - Checked: the path is built from a supervised PID and the descriptor an injected memfd_create just returned, not from guest input.
   - Safe because: the file is the anonymous memfd the supervisor itself created.
@@ -279,6 +283,10 @@ Every place where the supervisor uses a resource of the host that guests share, 
 - `pkg/vfs/dirstore.go`, `dirStore.xattrState`: query of an extended attribute of the host file a layer holds.
   - Checked: the path is what the VFS resolved.
   - Safe because: the call only asks whether the attribute is there, and does not follow a final symbolic link.
+
+- `pkg/vfs/resolve.go`, `VirtualFS.resolveDev`: stat of a slave of the host's devpts that a guest holds or may open.
+  - Checked: the number is one of a terminal that a guest holds (see PtySlave), and the path is built from it.
+  - Safe because: only metadata is read, and it is the metadata of a terminal that the guest has already.
 
 - `pkg/vfs/resolve.go`, `followByKernel`: stat of a host /proc path that traverses a magic link.
   - Checked: reached only through a mount that exposes the host's /proc, which is passed through until it is synthesized (phase 6).
