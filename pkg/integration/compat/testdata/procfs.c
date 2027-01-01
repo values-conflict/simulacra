@@ -157,6 +157,22 @@ int main(int argc, char **argv) {
 	yes("fd-link-is-the-number", held >= 0 && (n = readlink(path, link, sizeof link - 1)) > 0 && (link[n] = 0, !strcmp(link, want)));
 	close(held);
 
+	/* the namespaces: a link says the kind and a number, which a stat of it says as its inode, and the namespaces of a task and of the child it made are the same where the child made none */
+	{
+		static const char *kinds[] = {"uts", "pid", "mnt", "net", "ipc", "user", "cgroup"};
+		for (int i = 0; i < 7; i++) {
+			char label[32], kind[16] = "";
+			unsigned long ino = 0;
+			snprintf(path, sizeof path, "/proc/self/ns/%s", kinds[i]);
+			n = readlink(path, link, sizeof link - 1);
+			if (n > 0) link[n] = 0;
+			snprintf(label, sizeof label, "ns-%s-link", kinds[i]);
+			yes(label, n > 0 && sscanf(link, "%15[a-z_]:[%lu]", kind, &ino) == 2 && !strcmp(kind, kinds[i]));
+			snprintf(label, sizeof label, "ns-%s-stat", kinds[i]);
+			yes(label, stat(path, &sb) == 0 && sb.st_ino == ino);
+		}
+	}
+
 	/* the numbers that lead nowhere */
 	opn("no-task", "/proc/0/status", O_RDONLY, 0);
 	opn("no-task-leading-zero", "/proc/0001/status", O_RDONLY, 0);

@@ -68,6 +68,21 @@ func (v procView) Link(id int, name string) string {
 	return ""
 }
 
+// NS is the number that the namespace of the task has in its link of that name (/proc/PID/ns/uts, pid and pid_for_children), and zero for a namespace that is the host's, which the host's link says.
+func (v procView) NS(id int, name string) uint64 {
+	p, ok := v.ns.Lookup(VirtualPID(id))
+	if !ok {
+		return 0
+	}
+	switch name {
+	case "uts":
+		return p.UTS().Inode()
+	case "pid", "pid_for_children":
+		return v.ns.VirtualNSInode
+	}
+	return 0
+}
+
 // FD is the path that the task's descriptor was opened by.
 func (v procView) FD(id, fd int) string {
 	p, ok := v.ns.Lookup(VirtualPID(id))

@@ -3,7 +3,16 @@ package simulation
 import (
 	"os"
 	"sync"
+	"sync/atomic"
 )
+
+// firstNSInode is where the inode numbers of the namespaces that the guests are told of begin: as the kernel's do, high in the range of 32 bits, so that a program that is built without large files can stat them.
+const firstNSInode = 4026532000
+
+var nsInodes atomic.Uint64
+
+// nextNSInode is an inode number that no other namespace of this process has had.
+func nextNSInode() uint64 { return firstNSInode + nsInodes.Add(1) }
 
 // cloneNewUTS is the guest's clone(2) and unshare(2) flag for a UTS namespace: the Linux ABI value, whatever the host.
 const cloneNewUTS = 0x04000000 // CLONE_NEWUTS
@@ -20,14 +29,19 @@ const noDomain = "(none)"
 type UTSNamespace struct {
 	parent *UTSNamespace // nil for the root of a simulation
 
+	inode uint64 // the number that /proc/PID/ns/uts says of it
+
 	mu         sync.RWMutex
 	hostname   string
 	domainname string
 }
 
+// Inode is the number that the namespace has in the link of /proc/PID/ns/uts.
+func (n *UTSNamespace) Inode() uint64 { return n.inode }
+
 // newUTSNamespace makes a namespace that has set nothing, inside parent.
 func newUTSNamespace(parent *UTSNamespace) *UTSNamespace {
-	return &UTSNamespace{parent: parent}
+	return &UTSNamespace{parent: parent, inode: nextNSInode()}
 }
 
 // hostHostname is the host's own name for itself, which an unset root reports; a test replaces it.
@@ -91,6 +105,13 @@ func inheritUTS(parent *Process, cloneFlags uint64) *UTSNamespace {
 		return newUTSNamespace(ns)
 	}
 	return ns
+}
+
+// SetUTS puts p, and only p, in the namespace ns, which is what a setns into one does.
+func (p *Process) SetUTS(ns *UTSNamespace) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.uts = ns
 }
 
 // unshareUTS puts p, and only p (a thread that has unshared leaves the others of its process where they are), in a namespace of its own.

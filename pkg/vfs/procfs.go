@@ -30,6 +30,8 @@ type ProcView interface {
 	Threads(group int) []int
 	// Link is where the link of the task that is named "exe", "cwd" or "root" leads in the guest's view, or "" where the host's is right.
 	Link(id int, name string) string
+	// NS is the number that the namespace of the task named by a link of ns/ has, or zero if it is the host's.
+	NS(id int, name string) uint64
 	// FD is the path that the task's descriptor was opened by, or "" if the supervisor has none for it (a pipe, a socket, a descriptor that it did not see opened), which the host's link says what it is.
 	FD(id, fd int) string
 }
@@ -124,6 +126,16 @@ func procLink(view ProcView, names []string, task *ProcTask) string {
 		return view.Link(task.ID, tail[0])
 	}
 	return ""
+}
+
+// procNSLink is the kind and number of the namespace that the names lead to as a link of ns/ of the task, and zero for a link that is not one, or of a namespace that is the host's.
+func procNSLink(view ProcView, names []string, task *ProcTask) (kind string, ino uint64) {
+	tail := procTail(names)
+	if len(tail) != 2 || tail[0] != "ns" {
+		return "", 0
+	}
+	ino = view.NS(task.ID, tail[1])
+	return strings.TrimSuffix(tail[1], "_for_children"), ino
 }
 
 // procFDLink is the name that the task opened the descriptor by, for the names that lead to one of its links in fd/, or "" for any other.

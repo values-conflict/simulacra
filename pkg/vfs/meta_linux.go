@@ -37,6 +37,9 @@ func (r *Resolved) StatT() (*syscall.Stat_t, error) {
 		return nil, syscall.EIO
 	}
 	out := *st
+	if r.NSIno != 0 { // a namespace file: the number of the namespace that the guest has for it
+		out.Ino = r.NSIno
+	}
 	out.Mode = r.Mode
 	out.Uid = r.UID
 	out.Gid = r.GID

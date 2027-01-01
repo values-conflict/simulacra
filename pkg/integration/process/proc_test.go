@@ -549,3 +549,90 @@ int main(void) {
 }
 `)
 }
+
+// The namespaces of a task are the guest's: the number that its link of ns/uts says is its UTS namespace's (which a stat says as well), one that another task made is not the same, the others are the host's, and a guest that is root joins another's UTS namespace by a descriptor of the link, as nsenter does, and one that is not root does not.
+func TestProcNamespaceLinksAndSetns(t *testing.T) {
+	program := procHelpers + `
+#include <sched.h>
+#include <sys/utsname.h>
+
+static int ns_of(const char *path, char *kind, unsigned long *ino) {
+	char link[128];
+	ssize_t n = readlink(path, link, sizeof link - 1);
+	if (n <= 0) return 0;
+	link[n] = 0;
+	return sscanf(link, "%15[a-z_]:[%lu]", kind, ino) == 2;
+}
+
+int main(void) {
+	char kind[16], path[96], name[64];
+	unsigned long mine, yours, stat_ino;
+	struct stat sb;
+	int pipes[2], hold[2];
+
+	CHECK(1, ns_of("/proc/self/ns/uts", kind, &mine) && !strcmp(kind, "uts"));
+	CHECK(2, stat("/proc/self/ns/uts", &sb) == 0 && sb.st_ino == mine);
+	CHECK(3, ns_of("/proc/self/ns/pid", kind, &yours) && !strcmp(kind, "pid") && yours != mine);
+	unsigned long pid_ns = yours;
+	CHECK(4, ns_of("/proc/self/ns/pid_for_children", kind, &yours) && !strcmp(kind, "pid") && yours == pid_ns);
+	CHECK(5, ns_of("/proc/self/ns/mnt", kind, &yours) && !strcmp(kind, "mnt"));
+
+	/* a child makes a namespace of its own, and is in it */
+	CHECK(6, pipe(pipes) == 0 && pipe(hold) == 0);
+	pid_t child = fork();
+	if (child == 0) {
+		char b;
+		close(hold[1]);
+		if (unshare(CLONE_NEWUTS) != 0 || sethostname("inner", 5) != 0) _exit(10);
+		write(pipes[1], "x", 1);
+		read(hold[0], &b, 1);
+		_exit(0);
+	}
+	char b;
+	CHECK(7, read(pipes[0], &b, 1) == 1);
+	snprintf(path, sizeof path, "/proc/%d/ns/uts", child);
+	CHECK(8, ns_of(path, kind, &yours) && yours != mine);
+	snprintf(path, sizeof path, "/proc/%d/ns/pid", child);
+	CHECK(9, ns_of(path, kind, &yours) && yours == pid_ns); /* but the same PID namespace */
+
+	/* joined by a descriptor of the link: the names are its names, and the link says its number */
+	snprintf(path, sizeof path, "/proc/%d/ns/uts", child);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	CHECK(10, fd >= 0);
+	snprintf(path, sizeof path, "/proc/%d/ns/uts", child);
+	ns_of(path, kind, &yours);
+	FAILS(11, setns(fd, CLONE_NEWNET), EINVAL);
+	CHECK(12, gethostname(name, sizeof name) == 0 && strcmp(name, "inner") != 0); /* nothing has changed */
+	CHECK(13, setns(fd, CLONE_NEWUTS) == 0);
+	CHECK(14, gethostname(name, sizeof name) == 0 && !strcmp(name, "inner"));
+	CHECK(15, ns_of("/proc/self/ns/uts", kind, &mine) && mine == yours);
+	CHECK(16, slurp("/proc/sys/kernel/hostname", name, sizeof name) > 0 && !strcmp(name, "inner\n")); /* the file of it says so too */
+	CHECK(17, setns(fd, 0) == 0);
+
+	/* what is not a namespace of the guest's is not joined */
+	int other = open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC);
+	CHECK(18, other >= 0);
+	FAILS(19, setns(other, 0), EPERM);
+	FAILS(20, setns(-1, 0), EPERM);
+	close(other);
+	close(fd);
+	close(hold[1]);
+	int status;
+	CHECK(21, waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	return 0;
+}
+`
+	runCGuestIn(t, simulation.Config{VirtualUID: 0, VirtualGID: 0, Hostname: "outer"}, program)
+
+	// a guest that has not CAP_SYS_ADMIN may not join one, whoever's it is
+	runCGuestIn(t, simulation.Config{VirtualUID: 1000, VirtualGID: 1000, Hostname: "outer"}, procHelpers+`
+#include <sched.h>
+int main(void) {
+	int fd = open("/proc/self/ns/uts", O_RDONLY | O_CLOEXEC);
+	CHECK(1, fd >= 0);
+	FAILS(2, setns(fd, CLONE_NEWUTS), EPERM);
+	FAILS(3, setns(fd, CLONE_NEWNET), EINVAL);
+	return 0;
+}
+`)
+}

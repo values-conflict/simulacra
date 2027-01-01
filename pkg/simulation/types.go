@@ -51,6 +51,8 @@ type FDEntry struct {
 	Hold *MemHold
 	// PathOnly is that the descriptor was opened with O_PATH, which names a file and is no handle to read, write or change it: the calls that change a file through a descriptor are EBADF for it.
 	PathOnly bool
+	// UTS is the UTS namespace that the descriptor names, when it is one opened from /proc/PID/ns/uts, which setns takes it to join.
+	UTS *UTSNamespace
 }
 
 // NewPassthroughFDEntry constructs the fd-table entry for a passthrough open (VirtualFD == guest kernel fd): the VFS-resolved path for fstat re-resolution and, when the directory needs a merged or synthetic listing, its cursor key.
@@ -254,12 +256,13 @@ type PIDNamespace struct {
 // newPIDNamespace creates a root PID namespace (nextPID starts at 1).
 func newPIDNamespace(id uint64) *PIDNamespace {
 	return &PIDNamespace{
-		id:            id,
-		procs:         make(map[VirtualPID]*Process),
-		nextPID:       1,
-		seen:          make(map[int]VirtualPID),
-		waitByHost:    make(map[int]waitableChild),
-		waitByVirtual: make(map[VirtualPID]int),
+		VirtualNSInode: nextNSInode(),
+		id:             id,
+		procs:          make(map[VirtualPID]*Process),
+		nextPID:        1,
+		seen:           make(map[int]VirtualPID),
+		waitByHost:     make(map[int]waitableChild),
+		waitByVirtual:  make(map[VirtualPID]int),
 	}
 }
 
@@ -414,6 +417,9 @@ type TracedThread struct {
 	// PendingRecv lists the guest msghdr addresses of a receive in flight, whose credential messages are translated at the exit stop.
 	PendingRecv []uintptr
 
+	// PendingOpenUTS is the UTS namespace that the open in flight is of, when it is of /proc/PID/ns/uts: the descriptor that it makes names it.
+	PendingOpenUTS *UTSNamespace
+
 	// PendingUnshare holds the flags of an unshare in flight, to be mirrored if the kernel carries it out (zero otherwise).
 	PendingUnshare uint64
 
@@ -436,6 +442,7 @@ func (t *TracedThread) ClearPendingOpenState() {
 	t.PendingOpenVFSPath = ""
 	t.PendingOpenDirCursor = 0
 	t.PendingOpenPathOnly = false
+	t.PendingOpenUTS = nil
 	t.PendingOpenHold.Release()
 	t.PendingOpenHold = nil
 }

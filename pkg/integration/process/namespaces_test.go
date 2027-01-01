@@ -32,21 +32,32 @@ var fnNamespaces = supervisor.RegisterFunc("proc/namespaces", func() error {
 	}
 	check("unshare(CLONE_NEWUSER)", unshare(unix.CLONE_NEWUSER|unix.CLONE_NEWNS), syscall.EINVAL)
 
+	// a namespace of the guest's own kind (UTS) is joined (TestProcNamespaceLinksAndSetns has the rest of it); any other is the host's, and is not
 	self, err := os.Open("/proc/self/ns/uts")
 	if err != nil {
 		return err
 	}
 	defer self.Close()
-	setns := func(nstype uintptr) syscall.Errno {
-		_, _, errno := syscall.RawSyscall(unix.SYS_SETNS, self.Fd(), nstype, 0)
+	net, err := os.Open("/proc/self/ns/net")
+	if err != nil {
+		return err
+	}
+	defer net.Close()
+	setns := func(f *os.File, nstype uintptr) syscall.Errno {
+		_, _, errno := syscall.RawSyscall(unix.SYS_SETNS, f.Fd(), nstype, 0)
 		return errno
 	}
-	check("setns(CLONE_NEWUTS)", setns(unix.CLONE_NEWUTS), syscall.EPERM)
-	check("setns(any type)", setns(0), syscall.EPERM)
-	check("setns(CLONE_NEWUSER)", setns(unix.CLONE_NEWUSER), syscall.EINVAL)
+	check("setns(uts, CLONE_NEWUTS)", setns(self, unix.CLONE_NEWUTS), 0)
+	check("setns(uts, any type)", setns(self, 0), 0)
+	check("setns(uts, CLONE_NEWNET)", setns(self, unix.CLONE_NEWNET), syscall.EINVAL)
+	check("setns(uts, CLONE_NEWUSER)", setns(self, unix.CLONE_NEWUSER), syscall.EINVAL)
+	check("setns(net, CLONE_NEWNET)", setns(net, unix.CLONE_NEWNET), syscall.EPERM)
+	check("setns(net, any type)", setns(net, 0), syscall.EPERM)
+	check("setns(net, CLONE_NEWUSER)", setns(net, unix.CLONE_NEWUSER), syscall.EINVAL)
 	return errors.Join(errs...)
 })
 
+// The namespaces that the guest cannot make are refused, whatever the call: creating one is ENOSYS, and joining one of the host's is EPERM; a UTS namespace is the guest's, and is joined.
 func TestNamespaceSyscallsRefused(t *testing.T) {
 	rt := supervisor.New(simulation.Config{ReadOnly: true, UnknownSyscall: simulation.UnknownSyscallPassthrough})
 	defer rt.Close()

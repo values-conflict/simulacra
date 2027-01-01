@@ -79,6 +79,9 @@ type Resolved struct {
 	Proc     *ProcTask
 	ProcFile *ProcFile
 	ProcList bool
+	// NSKind and NSIno say that the path is a link of ns/ of a task whose namespace the guest has a number for: the kind ("uts", "pid"), and the number that its inode is to say.
+	NSKind string
+	NSIno  uint64
 }
 
 // RdevMajor returns the device major (Residual DevType or real st_rdev).
@@ -380,12 +383,13 @@ func (v *VirtualFS) resolveLayers(m *Mount, rel, p string, opts ResolveOpts) (*R
 				host = joinHostPath(dir, curRel)
 			}
 			own := opts.Self.link(host)
-			fdText := ""
+			fdText, nsKind, nsIno := "", "", uint64(0)
 			if guestProc && task != nil && opts.Self.Procs != nil { // the links of a task that is no one's own to the reader
 				if own == "" {
 					own = procLink(opts.Self.Procs, names[:i+1], task)
 				}
 				fdText = procFDLink(opts.Self.Procs, names[:i+1], task)
+				nsKind, nsIno = procNSLink(opts.Self.Procs, names[:i+1], task)
 			}
 			followed := !isFinal || opts.Follow
 			if followed && (own != "" || procMagicLink.MatchString(host)) {
@@ -395,6 +399,9 @@ func (v *VirtualFS) resolveLayers(m *Mount, rel, p string, opts ResolveOpts) (*R
 			}
 			if own == "" && followed && procMagicLink.MatchString(host) {
 				r, err := followByKernel(m, p, host+rem)
+				if err == nil && nsIno != 0 { // what the kernel leads to is the host's namespace, of which the guest is told the number of its own
+					r.Proc, r.NSKind, r.NSIno = task, nsKind, nsIno
+				}
 				return r, "", err
 			}
 			// finalize under the symlink's OWN virtual path (joinSymlinkTarget bases relative targets on it)
@@ -409,6 +416,9 @@ func (v *VirtualFS) resolveLayers(m *Mount, rel, p string, opts ResolveOpts) (*R
 				case "/proc/thread-self":
 					r.SymlinkTarget = opts.Self.selfTarget(true)
 				}
+			}
+			if nsIno != 0 {
+				r.SymlinkTarget = fmt.Sprintf("%s:[%d]", nsKind, nsIno)
 			}
 			if fdText != "" { // read and not followed: what the kernel leads to is the supervisor's to open, and a guest is told the name it opened it by
 				r.SymlinkTarget = fdText

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -44,6 +45,16 @@ func (v testView) Link(id int, name string) string {
 		return "/"
 	}
 	return ""
+}
+
+func (v testView) NS(id int, name string) uint64 {
+	switch {
+	case (id == 5 || id == 6) && name == "uts":
+		return 4026532111
+	case id == 5 && (name == "pid" || name == "pid_for_children"):
+		return 4026531836
+	}
+	return 0
 }
 
 func (v testView) FD(id, fd int) string {
@@ -371,5 +382,72 @@ func TestProcLinksOfAnotherTask(t *testing.T) {
 	// a descriptor is opened by the kernel: followed, it is a link of the host's, and is a magic one
 	if r, err := v.Resolve("/proc/5/fd/0", opts); err != nil || !r.Magic || r.HostPath != fmt.Sprintf("/proc/%d/fd/0", host) {
 		t.Errorf("/proc/5/fd/0 followed = %+v, %v, want the host's link of the descriptor, for the kernel to follow", r, err)
+	}
+}
+
+// A link of ns/ that the guest has a number for says it: the kind of the namespace and its number, the number that a stat of it says (which the host's would not), and the number that a pid_for_children link says with the name of the kind of the namespace; one that it has none for is the host's.
+func TestProcNamespaceLinks(t *testing.T) {
+	v, opts, host := procVFS(t)
+	noFollow := opts
+	noFollow.Follow = false
+	for name, want := range map[string]string{
+		"/proc/5/ns/uts":              "uts:[4026532111]",
+		"/proc/5/ns/pid":              "pid:[4026531836]",
+		"/proc/5/ns/pid_for_children": "pid:[4026531836]",
+		"/proc/self/ns/uts":           "uts:[4026532111]",
+		"/proc/5/task/6/ns/uts":       "uts:[4026532111]",
+	} {
+		r, err := v.Resolve(name, noFollow)
+		if err != nil || !r.IsSymlink || r.SymlinkTarget != want {
+			t.Errorf("%s = %q, %v, want %s", name, r.SymlinkTarget, err, want)
+		}
+	}
+	if r, err := v.Resolve("/proc/5/ns/mnt", noFollow); err != nil || !strings.HasPrefix(r.SymlinkTarget, "mnt:[") || r.NSIno != 0 {
+		t.Errorf("/proc/5/ns/mnt = %q, %v, want the host's", r.SymlinkTarget, err)
+	}
+	r, err := v.Resolve("/proc/5/ns/uts", opts)
+	if err != nil || !r.Magic || r.NSKind != "uts" || r.NSIno != 4026532111 || r.Proc == nil || r.Proc.ID != 5 || r.HostPath != fmt.Sprintf("/proc/%d/ns/uts", host) {
+		t.Fatalf("/proc/5/ns/uts followed = %+v, %v, want the host's file of the namespace, for the kernel to open, with the guest's number", r, err)
+	}
+	if st, err := r.StatT(); err != nil || st.Ino != 4026532111 {
+		t.Errorf("stat of the namespace file says inode %v, %v, want the guest's number", st, err)
+	}
+	if r, err := v.Resolve("/proc/5/ns/mnt", opts); err != nil || r.NSKind != "" || r.NSIno != 0 {
+		t.Errorf("/proc/5/ns/mnt followed = %+v, %v, want no number of the guest's", r, err)
+	}
+}
+
+// The names below a task's directory that lead to a link of it are told from those that do not: a link that is none of the guest's to say (anything but exe, cwd, root, a numbered one of fd/, and the namespaces with numbers) is left to the host, and so is a name that is too short to be one.
+func TestProcLinkNames(t *testing.T) {
+	view := testView{}
+	task := &ProcTask{ID: 5}
+	for name, want := range map[string]string{"exe": "/bin/prog"} {
+		if got := procLink(view, []string{"123", name}, task); got != want {
+			t.Errorf("procLink(%s) = %q, want %q", name, got, want)
+		}
+	}
+	for _, names := range [][]string{{"123"}, {"123", "task"}, {"123", "task", "5"}, {"123", "fd", "3"}, {"123", "status"}, {"123", "ns", "uts"}, {"123", "task", "5", "comm"}} {
+		if got := procLink(view, names, task); got != "" {
+			t.Errorf("procLink(%v) = %q, want none", names, got)
+		}
+	}
+	for _, names := range [][]string{{"123"}, {"123", "exe"}, {"123", "fd"}, {"123", "fd", "x"}, {"123", "fd", "01"}, {"123", "fd", "-1"}, {"123", "fd", "99999999999999999999"}, {"123", "ns", "3"}} {
+		if got := procFDLink(view, names, task); got != "" {
+			t.Errorf("procFDLink(%v) = %q, want none", names, got)
+		}
+	}
+	if got := procFDLink(view, []string{"123", "fd", "0"}, task); got != "/bin/prog" {
+		t.Errorf("procFDLink of fd 0 = %q, want the path it was opened by", got)
+	}
+	if got := procFDLink(view, []string{"123", "task", "5", "fd", "0"}, &ProcTask{ID: 5}); got != "/bin/prog" {
+		t.Errorf("procFDLink of a thread's fd 0 = %q", got)
+	}
+	for _, names := range [][]string{{"123"}, {"123", "ns"}, {"123", "fd", "0"}, {"123", "ns", "mnt"}} {
+		if kind, ino := procNSLink(view, names, task); ino != 0 {
+			t.Errorf("procNSLink(%v) = %s, %d, want none", names, kind, ino)
+		}
+	}
+	if kind, ino := procNSLink(view, []string{"123", "ns", "pid_for_children"}, task); kind != "pid" || ino != 4026531836 {
+		t.Errorf("procNSLink of pid_for_children = %s, %d", kind, ino)
 	}
 }

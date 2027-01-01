@@ -446,6 +446,11 @@ func (s *supervisor) openPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, vpat
 	ctx.Thread.PendingOpenRecord = true
 	ctx.Thread.PendingOpenDirCursor = cursor
 	ctx.Thread.PendingOpenPathOnly = pathOnly
+	if r.NSKind == "uts" && r.Proc != nil { // the descriptor names the namespace of that task, for a setns to join
+		if t, ok := ctx.Process.PIDNamespace().Lookup(simulation.VirtualPID(r.Proc.ID)); ok {
+			ctx.Thread.PendingOpenUTS = t.UTS()
+		}
+	}
 	if !r.Magic {
 		ctx.Thread.PendingOpenVFSPath = r.VPath
 	} else if fd, ok := ownDescriptor(ctx.Process, r.HostPath); ok { // reopening keeps what the descriptor was

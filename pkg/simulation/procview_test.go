@@ -231,3 +231,41 @@ func TestSeenFromRoot(t *testing.T) {
 		}
 	}
 }
+
+// Each namespace has a number of its own, the UTS namespace of a task is the one that it was put in, and the view says the numbers of the two kinds that the guest has and none for the rest.
+func TestNamespaceNumbers(t *testing.T) {
+	init, _, child, _ := procTree(t)
+	view := init.ProcView()
+	first := view.NS(1, "uts")
+	if first == 0 || first < firstNSInode {
+		t.Fatalf("uts number = %d, want one of the range the kernel's are in", first)
+	}
+	if got := view.NS(3, "uts"); got != first { // a child shares its parent's until it makes its own
+		t.Errorf("a child's uts number = %d, want its parent's %d", got, first)
+	}
+	child.unshareUTS()
+	second := view.NS(3, "uts")
+	if second == 0 || second == first || view.NS(1, "uts") != first {
+		t.Errorf("uts numbers after an unshare = %d and %d, want two that differ", first, second)
+	}
+	pid := view.NS(1, "pid")
+	if pid == 0 || pid == first || view.NS(3, "pid") != pid || view.NS(1, "pid_for_children") != pid || pid != init.PIDNamespace().VirtualNSInode {
+		t.Errorf("pid numbers = %d, %d, %d, want one for the namespace", pid, view.NS(3, "pid"), view.NS(1, "pid_for_children"))
+	}
+	for _, name := range []string{"mnt", "net", "ipc", "user", "cgroup", "time", "nothing"} {
+		if got := view.NS(1, name); got != 0 {
+			t.Errorf("number of %s = %d, want none: it is the host's", name, got)
+		}
+	}
+	if got := view.NS(99, "uts"); got != 0 {
+		t.Errorf("number of a task that is not there = %d", got)
+	}
+	// joining a namespace puts the task in it, and no other
+	init.SetUTS(child.UTS())
+	if view.NS(1, "uts") != second || view.NS(3, "uts") != second {
+		t.Errorf("after the join, uts numbers = %d and %d, want both %d", view.NS(1, "uts"), view.NS(3, "uts"), second)
+	}
+	if view.NS(2, "uts") != first { // the thread of it that did not
+		t.Errorf("a thread that did not join has %d, want %d", view.NS(2, "uts"), first)
+	}
+}
