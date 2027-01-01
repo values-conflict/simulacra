@@ -38,6 +38,14 @@ int main(void) {
 	if (fcntl(fds[0], F_GETOWN_EX, &got) || got.pid != self) return fail("F_GETOWN_EX", got.pid);
 	if (!fcntl(fds[0], F_SETOWN, -self) || errno != EPERM) return fail("process group owner", 0);
 	if (!fcntl(fds[0], F_SETOWN, 99999) || errno != ESRCH) return fail("owner that is no process", 0);
+	/* an owner that is none is the kernel's to take (the caller), and a structure that runs off the end of the memory is its to refuse */
+	struct f_owner_ex nobody = { F_OWNER_TID, 0 };
+	if (fcntl(fds[0], F_SETOWN_EX, &nobody)) return fail("F_SETOWN_EX with no owner", -1);
+	long page = sysconf(_SC_PAGESIZE);
+	char *map = mmap(0, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (map == MAP_FAILED || munmap(map + page, page)) return fail("mmap", -1);
+	*(int *)(map + page - 4) = F_OWNER_TID;
+	if (!fcntl(fds[0], F_SETOWN_EX, map + page - 4) || errno != EFAULT) return fail("F_SETOWN_EX at the edge of the memory", 0);
 
 	/* a lock holder is reported by its virtual PID */
 	int file = memfd_create("locked", 0); /* lockable without a writable filesystem */

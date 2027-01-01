@@ -257,3 +257,77 @@ int main(void) {
 		runCGuestIn(t, simulation.Config{}, strings.ReplaceAll(program, "WANT", `"0"`))
 	})
 }
+
+// A header that is valid for its version and runs off the end of the guest's memory is a fault, for the task that it names as for the call, and the capabilities of another task are that task's own, as the kernel reads them: a child that has lowered its own set is not the parent that has not.
+func TestCapgetOfAnotherTaskAndAHeaderAtTheEdge(t *testing.T) {
+	runCGuestIn(t, simulation.Config{}, capHelpers+capChecksHelpers+`
+#include <sys/mman.h>
+
+int main(void) {
+	/* a header whose version is at the end of a page, and whose task is in the page that is not there */
+	long page = sysconf(_SC_PAGESIZE);
+	char *map = mmap(0, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(1, map != MAP_FAILED && munmap(map + page, page) == 0);
+	*(unsigned *)(map + page - 4) = _LINUX_CAPABILITY_VERSION_3;
+	data_t d[2];
+	FAILS(2, capget_((header_t *)(map + page - 4), d), EFAULT);
+	FAILS(3, capset_((header_t *)(map + page - 4), d), EFAULT);
+
+	/* a child that has lowered its own set, asked for by its number */
+	int ready[2], done[2];
+	CHECK(4, pipe(ready) == 0 && pipe(done) == 0);
+	pid_t child = fork();
+	if (child == 0) {
+		if (set_effective(ALL & ~(1ULL << CAP_KILL)) != 0) _exit(10);
+		if (write(ready[1], "x", 1) != 1) _exit(11);
+		char c;
+		_exit(read(done[0], &c, 1) == 1 ? 0 : 12);
+	}
+	char c;
+	CHECK(5, read(ready[0], &c, 1) == 1);
+	header_t h = { _LINUX_CAPABILITY_VERSION_3, child };
+	CHECK(6, capget_(&h, d) == 0 && !(d[0].effective & (1u << CAP_KILL)) && (d[0].permitted & (1u << CAP_KILL)));
+	header_t self = { _LINUX_CAPABILITY_VERSION_3, 0 };
+	CHECK(7, capget_(&self, d) == 0 && (d[0].effective & (1u << CAP_KILL)));
+	CHECK(8, write(done[1], "x", 1) == 1);
+	int status;
+	CHECK(9, waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	return 0;
+}
+`)
+}
+
+// Under the host's own IDs the task that the header names may be outside the simulation, and the kernel answers for it.
+func TestCapgetOfATaskOutsideTheSimulation(t *testing.T) {
+	runCGuestIn(t, simulation.Config{PIDHost: true}, capHelpers+`
+int main(void) {
+	header_t h = { _LINUX_CAPABILITY_VERSION_3, getppid() };
+	data_t d[2];
+	CHECK(1, capget_(&h, d) == 0);
+	h.pid = getpid();
+	CHECK(2, capget_(&h, d) == 0);
+	return 0;
+}
+`)
+}
+
+// The attributes that carry file capabilities, and those of the kind for root, need the capabilities that the kernel gives them: CAP_SETFCAP for the first and CAP_SYS_ADMIN for the others.
+func TestCapabilitiesOfTheExtendedAttributesThatAreRoots(t *testing.T) {
+	runCGuestIn(t, simulation.Config{InMemory: true}, capHelpers+capChecksHelpers+`
+#include <sys/xattr.h>
+
+int main(void) {
+	int fd;
+	CHECK(1, (fd = open("/tmp/f", O_CREAT | O_WRONLY, 0644)) >= 0 && close(fd) == 0);
+	CHECK(2, setxattr("/tmp/f", "security.capability", "x", 1, 0) == 0);
+	CHECK(3, setxattr("/tmp/f", "trusted.name", "x", 1, 0) == 0);
+	CHECK(4, set_effective(ALL & ~(1ULL << CAP_SETFCAP)) == 0);
+	FAILS(5, setxattr("/tmp/f", "security.capability", "x", 1, 0), EPERM);
+	CHECK(6, setxattr("/tmp/f", "trusted.other", "x", 1, 0) == 0);
+	CHECK(7, set_effective(ALL & ~(1ULL << CAP_SYS_ADMIN)) == 0);
+	FAILS(8, setxattr("/tmp/f", "trusted.third", "x", 1, 0), EPERM);
+	FAILS(9, setxattr("/tmp/f", "security.other", "x", 1, 0), EPERM);
+	return 0;
+}
+`)
+}

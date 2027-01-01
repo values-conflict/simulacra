@@ -62,11 +62,11 @@ type Capabilities struct {
 
 // CapabilitiesFor resolves the flags that change a simulation's initial capabilities: a root starts with every capability effective, permitted and bounding, and any other user with none but a full bounding set, and what is added or dropped is added to or dropped from the effective, permitted, inheritable and bounding sets (the ambient set is not configurable: it holds what a process raises there itself).  An unknown name, and flags that contradict each other or say what another has said, are errors.
 func CapabilitiesFor(root bool, add, drop []string) (Capabilities, error) {
-	adds, addAll, err := parseCapFlags("--cap-add", add)
+	adds, addAll, firstAdd, err := parseCapFlags("--cap-add", add)
 	if err != nil {
 		return Capabilities{}, err
 	}
-	drops, dropAll, err := parseCapFlags("--cap-drop", drop)
+	drops, dropAll, firstDrop, err := parseCapFlags("--cap-drop", drop)
 	if err != nil {
 		return Capabilities{}, err
 	}
@@ -74,9 +74,9 @@ func CapabilitiesFor(root bool, add, drop []string) (Capabilities, error) {
 	case addAll && dropAll:
 		return Capabilities{}, fmt.Errorf("conflicting capability flags: `--cap-drop ALL` and `--cap-add ALL` cannot both be set")
 	case dropAll && drops != 0:
-		return Capabilities{}, fmt.Errorf("redundant capability flag: `--cap-drop %s` is already implied by `--cap-drop ALL`", firstCapName(drop))
+		return Capabilities{}, fmt.Errorf("redundant capability flag: `--cap-drop %s` is already implied by `--cap-drop ALL`", firstDrop)
 	case addAll && adds != 0:
-		return Capabilities{}, fmt.Errorf("redundant capability flag: `--cap-add %s` is already implied by `--cap-add ALL`", firstCapName(add))
+		return Capabilities{}, fmt.Errorf("redundant capability flag: `--cap-add %s` is already implied by `--cap-add ALL`", firstAdd)
 	case adds&drops != 0:
 		name := CapName(bits.TrailingZeros64(uint64(adds & drops)))
 		return Capabilities{}, fmt.Errorf("conflicting capability flags: `--cap-drop %s` and `--cap-add %s` cannot both be set; to drop all then restore specific ones, use `--cap-drop ALL --cap-add %s`", name, name, name)
@@ -104,8 +104,8 @@ func CapabilitiesFor(root bool, add, drop []string) (Capabilities, error) {
 	}, nil
 }
 
-// parseCapFlags reads the capability names that one flag was given: the set that the names make, and whether ALL was one of them.
-func parseCapFlags(flag string, names []string) (set CapSet, all bool, err error) {
+// parseCapFlags reads the capability names that one flag was given: the set that the names make, whether ALL was one of them, and the first name that was not (as it was given), which an error that ALL says it already names.
+func parseCapFlags(flag string, names []string) (set CapSet, all bool, first string, err error) {
 	for _, name := range names {
 		if strings.EqualFold(name, "ALL") {
 			all = true
@@ -113,21 +113,14 @@ func parseCapFlags(flag string, names []string) (set CapSet, all bool, err error
 		}
 		c, err := ParseCapability(name)
 		if err != nil {
-			return 0, false, fmt.Errorf("%s: %w", flag, err)
+			return 0, false, "", fmt.Errorf("%s: %w", flag, err)
 		}
 		set |= 1 << uint(c)
-	}
-	return set, all, nil
-}
-
-// firstCapName is the first of the names that is not ALL, as the flag was given.
-func firstCapName(names []string) string {
-	for _, n := range names {
-		if !strings.EqualFold(n, "ALL") {
-			return n
+		if first == "" {
+			first = name
 		}
 	}
-	return ""
+	return set, all, first, nil
 }
 
 // Capabilities is the process's capability sets as they are now.
