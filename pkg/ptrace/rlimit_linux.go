@@ -124,6 +124,9 @@ func (s *supervisor) handlePrlimit64(ctx *simulation.SyscallCtx, regs *ptraceReg
 	target := ctx.Process
 	if vpid != 0 {
 		t, ok := ctx.Sim.RootPIDNS.Lookup(vpid)
+		if ok && t.Ended() { // its parent has been told, and the tables have not caught up: what the kernel says of one that is gone
+			ok = false
+		}
 		if !ok {
 			if ctx.Sim.RootPIDNS.Identity() {
 				return // a host process outside the simulation, named by its real PID: the kernel decides

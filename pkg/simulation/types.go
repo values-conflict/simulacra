@@ -689,12 +689,20 @@ func (p *Process) ExeFile() (dev, ino uint64, ok bool) {
 	return l.exeDev, l.exeIno, l.exeFile && !l.ended
 }
 
-// MarkEnded records that the host kernel has reported the end of p's process: it runs no file from then on, though it stays in the tables until its goroutine has retired it (see [Simulation.RemoveProcess]), and its parent, which the kernel wakes at that report, may ask about the file in between.
+// MarkEnded records that the host kernel has reported the end of p's process: it runs no file from then on, though it stays in the tables until its goroutine has retired it (see [Simulation.RemoveProcess]), and its parent, which the kernel wakes at that report, may ask about it in between.  A lookup in the tables that is answered from them alone, as the kernel would answer for a process that is gone, is to treat it as gone ([Process.Ended]).
 func (p *Process) MarkEnded() {
 	l := p.Leader()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.ended = true
+}
+
+// Ended reports whether the end of p's process has been reported by the host kernel, which is before the process is retired from the tables.
+func (p *Process) Ended() bool {
+	l := p.Leader()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.ended
 }
 
 // SetExeFile records [Process.ExeFile] for p's process; ok is false for none.
