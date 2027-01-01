@@ -492,9 +492,10 @@ func (s *supervisor) ptraceGetSiginfo(pid int) (unix.Siginfo, error) {
 // dispatchStop routes a wait4 event to the appropriate B_pid channel.
 func (s *supervisor) dispatchStop(ev stop) {
 	if ev.wstatus.Exited() || ev.wstatus.Signaled() {
-		// The kernel wakes a process's parent when this report is read, and the stops that come after it are dispatched after it, so the parent's next call can be handled before the task's own goroutine has retired it: here is the one place where its end is known in the order that the guest can see it.
+		// The kernel wakes a process's parent when this report is read, and the stops that come after it are dispatched after it, so the parent's next call can be handled before the task's own goroutine has retired it: here is the one place where its end is known in the order that the guest can see it.  A parent that has waited for the child, and not reaped it, looks at /proc next: it is there as a zombie from here, and not in the while that the goroutine takes to get to it.
 		if p, ok := s.sim.LoadProcess(ev.pid); ok {
 			p.MarkEnded()
+			s.keepZombie(ev.pid, p)
 		}
 	}
 	e := ptraceEvent(ev)

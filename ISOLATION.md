@@ -76,7 +76,7 @@ Every place where the supervisor uses a resource of the host that guests share, 
 
 - `pkg/ptrace/process_linux.go`, `supervisor.keepZombie`: native kill(pid, 0) existence probe.
   - Checked: signal 0 delivers nothing and modifies nothing.
-  - Safe because: hostPID is the kernel's ID of a task that this supervisor traced and has just retired.
+  - Safe because: hostPID is the kernel's ID of a task that this supervisor traced and has just read the end of.
 
 - `pkg/ptrace/process_linux.go`, `supervisor.killGuest`: native SIGKILL from the supervisor.
   - Checked: only supervised processes are signalled.

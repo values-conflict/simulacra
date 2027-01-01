@@ -316,3 +316,30 @@ func TestCgroupOfATask(t *testing.T) {
 		t.Errorf("cgroup = %q, %d, want the root of the unified hierarchy", got, errno)
 	}
 }
+
+// A process whose end has been read is a zombie of /proc from that moment, if the kernel still has it, and is none if the kernel does not: the parent that the report woke may look at /proc before the goroutine of the task has retired it, and must find what the kernel would have shown, and not a gap.
+func TestReadingTheEndOfAProcessKeepsItAsAZombie(t *testing.T) {
+	sim, parent := newTestProc(t, os.Getpid())
+	s := &supervisor{sim: sim}
+	ns := sim.RootPIDNS
+	end := func(hostPID int) simulation.VirtualPID {
+		t.Helper()
+		vpid, _ := ns.Assign(hostPID)
+		child := simulation.NewChildProcess(hostPID, parent, vpid, 0)
+		sim.AddProcess(hostPID, child)
+		if p, zombie, ok := ns.ProcessOrZombie(vpid); !ok || zombie || p != child {
+			t.Fatalf("a child that runs = %v, zombie %v, in the view %v", p, zombie, ok)
+		}
+		s.dispatchStop(stop{pid: hostPID, wstatus: syscall.WaitStatus(0)}) // its goroutine has not seen the report: it is not for any of them here
+		return vpid
+	}
+
+	kept := end(socksLive(t))
+	if p, zombie, ok := ns.ProcessOrZombie(kept); !ok || !zombie || p.VirtualPID() != kept {
+		t.Errorf("a process that the kernel has, when its end is read = %v, zombie %v, in the view %v, want a zombie", p, zombie, ok)
+	}
+	gone := end(socksGone(t))
+	if p, zombie, ok := ns.ProcessOrZombie(gone); ok {
+		t.Errorf("a process that the kernel no longer has, when its end is read = %v, zombie %v: it is not in /proc", p, zombie)
+	}
+}

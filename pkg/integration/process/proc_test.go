@@ -227,19 +227,27 @@ int main(void) {
 	char b;
 	CHECK(3, read(pipes[0], &b, 1) == 1);
 	snprintf(path, sizeof path, "/proc/%d/status", child);
-	for (int i = 0; i < 400; i++) { /* it is asleep once it is in its read, which takes as long as the machine takes to get it there */
-		if (slurp(path, text, sizeof text) > 0 && value(text, "State", v, sizeof v) && v[0] == 'S') break;
+	int read_status = 0;
+	for (int i = 0; i < 400; i++) { /* it is asleep once it is in its read, which takes as long as the machine takes to get it there; the file that says so is the one that is looked at, since a task that is traced is asleep as it stops at each call, and awake as it goes on to the next */
+		read_status = slurp(path, text, sizeof text) > 0;
+		if (read_status && value(text, "State", v, sizeof v) && v[0] == 'S') break;
 		usleep(5000);
 	}
-	CHECK(4, slurp(path, text, sizeof text) > 0);
+	CHECK(4, read_status);
 	CHECK(5, number(text, "Pid") == child && number(text, "Tgid") == child && number(text, "PPid") == getpid());
 	CHECK(6, number(text, "NSpid") == child && number(text, "NSpgid") == getpgrp() && number(text, "NSsid") == getsid(0));
 	CHECK(7, value(text, "State", v, sizeof v) && v[0] == 'S');
 	snprintf(path, sizeof path, "/proc/%d/stat", child);
-	CHECK(8, slurp(path, text, sizeof text) > 0);
-	long pid, ppid, pgrp;
-	char state;
-	CHECK(9, sscanf(text, "%ld (%*[^)]) %c %ld %ld", &pid, &state, &ppid, &pgrp) == 4 && pid == child && state == 'S' && ppid == getpid() && pgrp == getpgrp());
+	long pid = 0, ppid = 0, pgrp = 0;
+	char state = 0;
+	int read_stat = 0;
+	for (int i = 0; i < 400; i++) { /* as for the status above: the stat that says asleep is the one that is looked at */
+		read_stat = slurp(path, text, sizeof text) > 0;
+		if (read_stat && sscanf(text, "%ld (%*[^)]) %c %ld %ld", &pid, &state, &ppid, &pgrp) == 4 && state == 'S') break;
+		usleep(5000);
+	}
+	CHECK(8, read_stat);
+	CHECK(9, pid == child && state == 'S' && ppid == getpid() && pgrp == getpgrp());
 	snprintf(path, sizeof path, "/proc/%d", child);
 	char dirname[16];
 	snprintf(dirname, sizeof dirname, "%d", child);

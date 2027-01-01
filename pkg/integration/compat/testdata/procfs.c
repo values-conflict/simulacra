@@ -273,22 +273,30 @@ int main(int argc, char **argv) {
 	}
 
 	/* a child, and a thread: named by the number that the calls give them */
-	int hold[2];
-	if (pipe(hold) != 0) return 1;
+	int hold[2], chdone[2];
+	if (pipe(hold) != 0 || pipe(chdone) != 0) return 1;
 	pid_t child = fork();
 	if (child == 0) {
 		char c;
 		close(hold[1]);
+		close(chdone[0]);
 		if (chdir("/proc") != 0) _exit(1);
+		write(chdone[1], "x", 1);
 		read(hold[0], &c, 1);
 		_exit(0);
 	}
+	close(chdone[1]);
+	char said;
+	yes("child-chdir", read(chdone[0], &said, 1) == 1); /* it has changed its directory: its being asleep says no more than that it is at a call, which is where a task that is traced stops */
+	close(chdone[0]);
 	snprintf(path, sizeof path, "/proc/%d/status", child);
-	for (int i = 0; i < 400; i++) { /* it is asleep once it is in its read, which takes as long as the machine takes to get it there */
-		if (slurp(path, text, sizeof text) > 0 && value(text, "State", v, sizeof v) && v[0] == 'S') break;
+	int read_status = 0;
+	for (int i = 0; i < 400; i++) { /* it is asleep once it is in its read, which takes as long as the machine takes to get it there; the file that says so is the one that is looked at, since a task that another is tracing is asleep as it stops at each call, and awake as it goes on to the next */
+		read_status = slurp(path, text, sizeof text) > 0;
+		if (read_status && value(text, "State", v, sizeof v) && v[0] == 'S') break;
 		usleep(5000);
 	}
-	yes("child-status", slurp(path, text, sizeof text) > 0 && number(text, "Pid") == child && number(text, "PPid") == getpid());
+	yes("child-status", read_status && number(text, "Pid") == child && number(text, "PPid") == getpid());
 	yes("child-sleeps", value(text, "State", v, sizeof v) && v[0] == 'S');
 	snprintf(want, sizeof want, "%d", child);
 	yes("child-listed", listed("/proc", want));
