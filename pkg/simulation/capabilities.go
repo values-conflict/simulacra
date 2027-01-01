@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // The virtual capabilities of a process: what it may do that the kernel keeps for the privileged.  They are the simulation's alone and the host's never change: the supervisor's own are what it has, and what a guest has of its own is a matter of the simulation's checks.
@@ -184,4 +186,51 @@ func (c *SharedCreds) CapbsetDrop(capability int) syscall.Errno {
 	}
 	c.VirtualCaps.Bounding &^= 1 << uint(capability)
 	return 0
+}
+
+// fsCaps are the capabilities that follow the file-system user ID: a process that has it set to 0 has them, and one that does not have it so has them not (whatever its other IDs say), which is how a process that acts for a user to read its files gives up what root can do to files.
+const fsCaps = CapSet(1)<<unix.CAP_CHOWN | 1<<unix.CAP_MKNOD | 1<<unix.CAP_DAC_OVERRIDE | 1<<unix.CAP_DAC_READ_SEARCH | 1<<unix.CAP_FOWNER | 1<<unix.CAP_FSETID | 1<<unix.CAP_MAC_OVERRIDE
+
+// afterSetxuid is what a change of the user IDs does to the capability sets, as the kernel's rules for it do (cap_emulate_setxuid): a process that has none of the three IDs left at 0 has no permitted, effective or ambient capabilities, one whose effective ID leaves 0 has no effective ones, and one whose effective ID comes to 0 has its permitted ones effective.  oldReal, oldEffective and oldSaved are the IDs before the change.  The locks are held.  (The keep-capabilities bit and the securebits, which turn this off, are not the process's yet.)
+func (c *SharedCreds) afterSetxuid(oldReal, oldEffective, oldSaved uint32) {
+	caps := &c.VirtualCaps
+	wasRoot := oldReal == 0 || oldEffective == 0 || oldSaved == 0
+	isRoot := c.VirtualRUID == 0 || c.VirtualEUID == 0 || c.VirtualSUID == 0
+	if wasRoot && !isRoot {
+		caps.Permitted, caps.Effective, caps.Ambient = 0, 0, 0
+	}
+	if oldEffective == 0 && c.VirtualEUID != 0 {
+		caps.Effective = 0
+	}
+	if oldEffective != 0 && c.VirtualEUID == 0 {
+		caps.Effective = caps.Permitted
+	}
+}
+
+// afterSetfsuid is what a change of the file-system user ID does to the effective set: the file-system capabilities leave it when the ID leaves 0, and come back from the permitted set when it returns.  was is the ID before the change.  The locks are held.
+func (c *SharedCreds) afterSetfsuid(was uint32) {
+	caps := &c.VirtualCaps
+	if was == 0 && c.VirtualFsUID != 0 {
+		caps.Effective &^= fsCaps
+	}
+	if was != 0 && c.VirtualFsUID == 0 {
+		caps.Effective |= caps.Permitted & fsCaps
+	}
+}
+
+// afterExec is what an exec does to the capability sets of a process that runs a program with no file capabilities, as the kernel's does: a process that has its real or effective user ID at 0 has as its permitted set the bounding and inheritable sets, and its effective set is that if the effective ID is 0 too; any other has none but the ambient ones, which an exec that changes the identity takes away.  The IDs are already those of the new image.  The locks are held.
+func (c *SharedCreds) afterExec() {
+	caps := &c.VirtualCaps
+	if c.VirtualEUID != c.VirtualRUID || c.VirtualEGID != c.VirtualRGID { // the kernel's is-setid: the effective IDs are not the real ones
+		caps.Ambient = 0
+	}
+	var permitted CapSet
+	if c.VirtualEUID == 0 || c.VirtualRUID == 0 {
+		permitted = caps.Bounding | caps.Inheritable
+	}
+	caps.Permitted = permitted | caps.Ambient
+	caps.Effective = caps.Ambient
+	if c.VirtualEUID == 0 {
+		caps.Effective = caps.Permitted
+	}
 }

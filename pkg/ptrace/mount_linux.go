@@ -14,8 +14,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// mayMount is whether a guest may change the mount table: what CAP_SYS_ADMIN allows, which here is virtual root, the only privilege a guest has.  It is the one place that is decided, as the access checks are.
-func mayMount(c *simulation.SharedCreds) bool { return c.Snapshot().Privileged() }
+// mayMount is whether a guest may change the mount table: what CAP_SYS_ADMIN allows.  It is the one place that is decided, as the access checks are.
+func mayMount(c *simulation.SharedCreds) bool { return c.Snapshot().Capable(unix.CAP_SYS_ADMIN) }
 
 // the flags of mount(2) that make a mount something other than a new one of a tmpfs
 const mountOther = unix.MS_BIND | unix.MS_MOVE | unix.MS_SHARED | unix.MS_PRIVATE | unix.MS_SLAVE | unix.MS_UNBINDABLE

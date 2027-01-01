@@ -88,7 +88,7 @@ func (s *supervisor) inDirLayer(pinned string) bool {
 type namelessFile struct {
 	pin        int
 	proc       string // the pinned file, as the supervisor names it
-	privileged bool   // the guest is virtual root, which may give the file to anyone: it cannot be told so, since the host's file is its host user's
+	privileged bool   // the guest has CAP_CHOWN, which may give the file to anyone: it cannot be told so, since the host's file is its host user's
 }
 
 // namelessFileOf pins the file that the task's descriptor fd holds, if it is a file of a directory layer (nil if it is not, or cannot be pinned), and says what it is.
@@ -100,7 +100,7 @@ func (s *supervisor) namelessFileOf(ctx *simulation.SyscallCtx, fd uintptr, cred
 	if err != nil {
 		return nil, nil
 	}
-	f := &namelessFile{pin: pin, proc: fmt.Sprintf("/proc/self/fd/%d", pin), privileged: creds.Privileged()}
+	f := &namelessFile{pin: pin, proc: fmt.Sprintf("/proc/self/fd/%d", pin), privileged: creds.Capable(unix.CAP_CHOWN)}
 	var st unix.Stat_t
 	if unix.Fstat(pin, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || !s.inDirLayer(f.proc) {
 		f.close()

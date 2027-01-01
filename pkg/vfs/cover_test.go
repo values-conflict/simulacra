@@ -389,7 +389,7 @@ func TestNobodyMayExecute(t *testing.T) {
 // TestHasAccessPermMethod covers the Resolved method wrapper over hasAccessPermFor.
 func TestHasAccessPermMethod(t *testing.T) {
 	r := &Resolved{Mode: unix.S_IFREG | 0o640, UID: 1000, GID: 1000}
-	if !r.HasAccessPerm(&Creds{EUID: 0}, 0o222) {
+	if !r.HasAccessPerm(&Creds{EUID: 0, Caps: allCaps}, 0o222) {
 		t.Error("virtual root must bypass the check")
 	}
 	if !r.HasAccessPerm(&Creds{EUID: 1000}, 0o444|0o222) {

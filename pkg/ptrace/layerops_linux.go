@@ -110,7 +110,7 @@ func setIDBits(mode uint32) uint32 {
 // dropSetID takes the setuid and setgid bits from the regular file r, which a task that may not keep them opens to write: the kernel does it at the write, which the supervisor does not see (the guest's own kernel does the writes, on a descriptor it holds), so it is done at the open.  A program that opens a file to write and never does loses the bits it should have kept, which none does that is known.  Nothing is done for a file that is not in a layer that guests change, which the open is refused for.
 func dropSetID(v *vfs.VirtualFS, opts vfs.ResolveOpts, r *vfs.Resolved) {
 	kill := setIDBits(r.Mode)
-	if kill == 0 || r.Mode&unix.S_IFMT != unix.S_IFREG || opts.Creds.Privileged() {
+	if kill == 0 || r.Mode&unix.S_IFMT != unix.S_IFREG || opts.Creds.Capable(unix.CAP_FSETID) {
 		return
 	}
 	opts.Follow = true
@@ -188,7 +188,7 @@ func (t pathTarget) Setxattr(name string, v []byte, f int) error {
 
 // changeAttributes does the op that changes what a file is (its mode, owner, times, size or extended attributes) as the rules say it may be, for a guest with credentials creds: r says what the file is now, t is where the change is made, and own makes the file the layer's own first, if it is one of a layer's below (nothing to do for a file a handle holds), where metadataOnly says that what changes is only what a directory layer keeps in its Residual.  handled is false for an op that is not one of those.
 func changeAttributes(creds *vfs.Creds, r *vfs.Resolved, t attributeTarget, own func(metadataOnly bool) syscall.Errno, op layerOp) (errno syscall.Errno, handled bool) {
-	owner := creds.Privileged() || creds.EUID == r.UID
+	owner := creds.Capable(unix.CAP_FOWNER) || creds.EUID == r.UID
 	switch op.kind {
 	case opChmod:
 		if !owner {
@@ -198,7 +198,7 @@ func changeAttributes(creds *vfs.Creds, r *vfs.Resolved, t attributeTarget, own 
 			return syscall.EOPNOTSUPP, true
 		}
 		mode := op.mode & 0o7777
-		if !creds.Privileged() && creds.EGID != r.GID && !inGroups(creds, r.GID) {
+		if !creds.Capable(unix.CAP_FSETID) && creds.EGID != r.GID && !inGroups(creds, r.GID) {
 			mode &^= unix.S_ISGID // a group the caller is not in does not get its bit
 		}
 		if errno := own(true); errno != 0 {
@@ -259,7 +259,7 @@ func changeAttributes(creds *vfs.Creds, r *vfs.Resolved, t attributeTarget, own 
 		if err := t.Truncate(op.length); err != nil {
 			return errnoOf(err), true
 		}
-		if kill := setIDBits(r.Mode); kill != 0 && !creds.Privileged() { // as a write does, a truncate takes the bits from one who may not keep them
+		if kill := setIDBits(r.Mode); kill != 0 && !creds.Capable(unix.CAP_FSETID) { // as a write does, a truncate takes the bits from one who may not keep them
 			return errnoOf(t.Chmod(r.Mode & 0o7777 &^ kill)), true
 		}
 		return 0, true
@@ -303,12 +303,12 @@ func mayChangeDirectory(creds *vfs.Creds, dir *vfs.Resolved) bool {
 
 // maySticky is whether creds may remove or replace the entry in the directory dir: where dir is sticky, only its owner, the entry's, and root may.
 func maySticky(creds *vfs.Creds, dir, entry *vfs.Resolved) bool {
-	return dir.Mode&unix.S_ISVTX == 0 || creds.Privileged() || creds.EUID == dir.UID || creds.EUID == entry.UID
+	return dir.Mode&unix.S_ISVTX == 0 || creds.Capable(unix.CAP_FOWNER) || creds.EUID == dir.UID || creds.EUID == entry.UID
 }
 
 // mayChown is why creds may not give r the owner uid and the group gid (^0 for no change), if they may not: only root changes the owner, and the owner changes the group to one of its own.
 func mayChown(creds *vfs.Creds, r *vfs.Resolved, uid, gid uint32) syscall.Errno {
-	if creds.Privileged() {
+	if creds.Capable(unix.CAP_CHOWN) {
 		return 0
 	}
 	switch {
@@ -335,8 +335,13 @@ func mayChangeXattr(creds *vfs.Creds, r *vfs.Resolved, name string) syscall.Errn
 			return syscall.EACCES
 		}
 		return 0
+	case name == "security.capability": // the file capabilities, which CAP_SETFCAP gives
+		if !creds.Capable(unix.CAP_SETFCAP) {
+			return syscall.EPERM
+		}
+		return 0
 	case strings.HasPrefix(name, "security."), strings.HasPrefix(name, "trusted."):
-		if !creds.Privileged() {
+		if !creds.Capable(unix.CAP_SYS_ADMIN) {
 			return syscall.EPERM
 		}
 		return 0
@@ -409,7 +414,7 @@ func makeEntry(v *vfs.VirtualFS, opts vfs.ResolveOpts, umask uint32, op layerOp)
 		}
 		return true, errnoOf(err)
 	case unix.S_IFCHR, unix.S_IFBLK:
-		if !creds.Privileged() {
+		if !creds.Capable(unix.CAP_MKNOD) {
 			return true, syscall.EPERM
 		}
 	case unix.S_IFIFO, unix.S_IFSOCK:
@@ -620,7 +625,7 @@ func (s *supervisor) memXattr(ctx *simulation.SyscallCtx, regs *ptraceRegs, r *v
 	creds := toVFSCreds(ctx.Process.Creds())
 	fail := func(errno syscall.Errno) { s.intercept(ctx.Thread, regs, negErrno(errno)) }
 	visible := func(name string) bool {
-		return strings.HasPrefix(name, "user.") && r.HasAccessPerm(creds, 0o444) || creds.Privileged()
+		return strings.HasPrefix(name, "user.") && r.HasAccessPerm(creds, 0o444) || creds.Capable(unix.CAP_SYS_ADMIN)
 	}
 	if c.list {
 		names, err := list()

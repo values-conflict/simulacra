@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/values-conflict/simulacra/pkg/simulation"
 )
 
@@ -69,7 +71,7 @@ func (s *supervisor) setUTSName(ctx *simulation.SyscallCtx, regs *ptraceRegs, se
 	var name []byte
 	var errno syscall.Errno
 	switch {
-	case !ctx.Process.Creds().Snapshot().Privileged():
+	case !ctx.Process.Creds().Snapshot().Capable(unix.CAP_SYS_ADMIN):
 		errno = syscall.EPERM
 	case length < 0 || length > simulation.UTSNameMax:
 		errno = syscall.EINVAL
@@ -87,9 +89,9 @@ func (s *supervisor) setUTSName(ctx *simulation.SyscallCtx, regs *ptraceRegs, se
 	s.intercept(ctx.Thread, regs, 0)
 }
 
-// refuseNewUTS reports whether a call that asks for a UTS namespace is refused, and refuses it if so: the caller must be privileged, as the kernel asks for CAP_SYS_ADMIN.
+// refuseNewUTS reports whether a call that asks for a UTS namespace is refused, and refuses it if so: the caller must have CAP_SYS_ADMIN.
 func (s *supervisor) refuseNewUTS(ctx *simulation.SyscallCtx, regs *ptraceRegs) bool {
-	if ctx.Process.Creds().Snapshot().Privileged() {
+	if ctx.Process.Creds().Snapshot().Capable(unix.CAP_SYS_ADMIN) {
 		return false
 	}
 	s.intercept(ctx.Thread, regs, negErrno(syscall.EPERM))

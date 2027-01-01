@@ -15,7 +15,7 @@ const defaultPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bi
 
 // planCommand decides how to run the guest command name as the initial program.
 func (s *supervisor) planCommand(name, cwd string) (execPlan, error) {
-	creds := &vfs.Creds{RUID: s.sim.VirtualUID, EUID: s.sim.VirtualUID, RGID: s.sim.VirtualGID, EGID: s.sim.VirtualGID, Groups: s.sim.SupplementaryGroups}
+	creds := &vfs.Creds{RUID: s.sim.VirtualUID, EUID: s.sim.VirtualUID, RGID: s.sim.VirtualGID, EGID: s.sim.VirtualGID, Groups: s.sim.SupplementaryGroups, Caps: uint64(s.sim.InitialCaps.Effective)}
 	opts := vfs.ResolveOpts{Follow: true, Creds: creds}
 	found, vpath, err := s.lookCommand(name, cwd, opts)
 	if err != nil {

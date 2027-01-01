@@ -15,8 +15,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// creds is the identity uid and gid, with the capabilities of a root for uid 0 and none for any other.
 func creds(uid, gid uint32, groups ...uint32) vfs.ResolveOpts {
-	return vfs.ResolveOpts{Creds: &vfs.Creds{RUID: uid, EUID: uid, RGID: gid, EGID: gid, Groups: groups}}
+	c := &vfs.Creds{RUID: uid, EUID: uid, RGID: gid, EGID: gid, Groups: groups}
+	if uid == 0 {
+		c.Caps = uint64(simulation.AllCaps)
+	}
+	return vfs.ResolveOpts{Creds: c}
 }
 
 var root = creds(0, 0)

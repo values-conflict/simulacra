@@ -21,7 +21,7 @@ func newTestProc(t *testing.T, hostPID int) (*simulation.Simulation, *simulation
 		t.Fatal(err)
 	}
 	rlimits := &simulation.SharedRlimits{}
-	creds := &simulation.SharedCreds{}
+	creds := &simulation.SharedCreds{VirtualCaps: simulation.Capabilities{Effective: simulation.AllCaps, Permitted: simulation.AllCaps, Bounding: simulation.AllCaps}} // a root, as its identity says
 	proc := simulation.NewProcess(hostPID, hostPID, 1, sim.RootPIDNS, rlimits, creds)
 	sim.AddProcess(hostPID, proc)
 	return sim, proc

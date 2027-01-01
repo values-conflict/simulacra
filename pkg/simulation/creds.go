@@ -3,9 +3,11 @@ package simulation
 import (
 	"slices"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
-// The identity of a process, and how setuid(2) and its relatives change it.  The kernel's own credentials are never touched (the supervisor's user is the only one the host knows): what changes is the virtual identity, by the rules of kernel/sys.c.  The privileged case of each rule is that of CAP_SETUID and CAP_SETGID, which until capabilities are virtualized (phase 6) virtual root has and nobody else does.
+// The identity of a process, and how setuid(2) and its relatives change it.  The kernel's own credentials are never touched (the supervisor's user is the only one the host knows): what changes is the virtual identity, by the rules of kernel/sys.c.  The privileged case of each rule is that of CAP_SETUID and CAP_SETGID, which the process's effective set says, and a change of the user IDs changes the sets as the kernel's does (capabilities.go).
 
 // KeepID, as an argument to setreuid(2), setresuid(2) and their group counterparts, leaves an ID as it is.
 const KeepID = ^uint32(0)
@@ -33,8 +35,8 @@ func (c *SharedCreds) Snapshot() Credentials {
 	}
 }
 
-// Privileged reports whether the identity may change those of the system: virtual root.
-func (c Credentials) Privileged() bool { return c.EUID == 0 }
+// Capable reports whether the identity has capability c in its effective set, which is what a check of the kernel's for a capability asks.
+func (c Credentials) Capable(capability int) bool { return c.Caps.Effective.Has(capability) }
 
 // Setuid is setuid(2): a privileged process sets all three IDs, and any other only the effective one, to its real or saved ID.
 func (c *SharedCreds) Setuid(uid uint32) syscall.Errno {
@@ -43,13 +45,15 @@ func (c *SharedCreds) Setuid(uid uint32) syscall.Errno {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	oldReal, oldEffective, oldSaved := c.VirtualRUID, c.VirtualEUID, c.VirtualSUID
 	switch {
-	case c.VirtualEUID == 0:
+	case c.VirtualCaps.Effective.Has(unix.CAP_SETUID):
 		c.VirtualRUID, c.VirtualSUID = uid, uid
 	case uid != c.VirtualRUID && uid != c.VirtualSUID:
 		return syscall.EPERM
 	}
 	c.VirtualEUID, c.VirtualFsUID = uid, uid
+	c.afterSetxuid(oldReal, oldEffective, oldSaved)
 	return 0
 }
 
@@ -61,7 +65,7 @@ func (c *SharedCreds) Setgid(gid uint32) syscall.Errno {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch {
-	case c.VirtualEUID == 0:
+	case c.VirtualCaps.Effective.Has(unix.CAP_SETGID):
 		c.VirtualRGID, c.VirtualSGID = gid, gid
 	case gid != c.VirtualRGID && gid != c.VirtualSGID:
 		return syscall.EPERM
@@ -96,14 +100,19 @@ func setre(r, e uint32, real, effective, saved *uint32, fs *uint32, privileged b
 func (c *SharedCreds) Setreuid(r, e uint32) syscall.Errno {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return setre(r, e, &c.VirtualRUID, &c.VirtualEUID, &c.VirtualSUID, &c.VirtualFsUID, c.VirtualEUID == 0)
+	oldReal, oldEffective, oldSaved := c.VirtualRUID, c.VirtualEUID, c.VirtualSUID
+	errno := setre(r, e, &c.VirtualRUID, &c.VirtualEUID, &c.VirtualSUID, &c.VirtualFsUID, c.VirtualCaps.Effective.Has(unix.CAP_SETUID))
+	if errno == 0 {
+		c.afterSetxuid(oldReal, oldEffective, oldSaved)
+	}
+	return errno
 }
 
 // Setregid is setregid(2).
 func (c *SharedCreds) Setregid(r, e uint32) syscall.Errno {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return setre(r, e, &c.VirtualRGID, &c.VirtualEGID, &c.VirtualSGID, &c.VirtualFsGID, c.VirtualEUID == 0)
+	return setre(r, e, &c.VirtualRGID, &c.VirtualEGID, &c.VirtualSGID, &c.VirtualFsGID, c.VirtualCaps.Effective.Has(unix.CAP_SETGID))
 }
 
 // setres is setresuid(2) and setresgid(2): each ID that is given is set, and the unprivileged may only name one they have.
@@ -132,14 +141,19 @@ func setres(r, e, s uint32, real, effective, saved, fs *uint32, privileged bool)
 func (c *SharedCreds) Setresuid(r, e, s uint32) syscall.Errno {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return setres(r, e, s, &c.VirtualRUID, &c.VirtualEUID, &c.VirtualSUID, &c.VirtualFsUID, c.VirtualEUID == 0)
+	oldReal, oldEffective, oldSaved := c.VirtualRUID, c.VirtualEUID, c.VirtualSUID
+	errno := setres(r, e, s, &c.VirtualRUID, &c.VirtualEUID, &c.VirtualSUID, &c.VirtualFsUID, c.VirtualCaps.Effective.Has(unix.CAP_SETUID))
+	if errno == 0 {
+		c.afterSetxuid(oldReal, oldEffective, oldSaved)
+	}
+	return errno
 }
 
 // Setresgid is setresgid(2).
 func (c *SharedCreds) Setresgid(r, e, s uint32) syscall.Errno {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return setres(r, e, s, &c.VirtualRGID, &c.VirtualEGID, &c.VirtualSGID, &c.VirtualFsGID, c.VirtualEUID == 0)
+	return setres(r, e, s, &c.VirtualRGID, &c.VirtualEGID, &c.VirtualSGID, &c.VirtualFsGID, c.VirtualCaps.Effective.Has(unix.CAP_SETGID))
 }
 
 // Setfsuid is setfsuid(2): it sets the ID that files are checked by if it is one the process has, or it is privileged, and says what the ID was in either case.
@@ -147,8 +161,9 @@ func (c *SharedCreds) Setfsuid(uid uint32) (was uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	was = c.VirtualFsUID
-	if uid != KeepID && (c.VirtualEUID == 0 || uid == c.VirtualRUID || uid == c.VirtualEUID || uid == c.VirtualSUID || uid == c.VirtualFsUID) {
+	if uid != KeepID && (c.VirtualCaps.Effective.Has(unix.CAP_SETUID) || uid == c.VirtualRUID || uid == c.VirtualEUID || uid == c.VirtualSUID || uid == c.VirtualFsUID) {
 		c.VirtualFsUID = uid
+		c.afterSetfsuid(was)
 	}
 	return was
 }
@@ -158,7 +173,7 @@ func (c *SharedCreds) Setfsgid(gid uint32) (was uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	was = c.VirtualFsGID
-	if gid != KeepID && (c.VirtualEUID == 0 || gid == c.VirtualRGID || gid == c.VirtualEGID || gid == c.VirtualSGID || gid == c.VirtualFsGID) {
+	if gid != KeepID && (c.VirtualCaps.Effective.Has(unix.CAP_SETGID) || gid == c.VirtualRGID || gid == c.VirtualEGID || gid == c.VirtualSGID || gid == c.VirtualFsGID) {
 		c.VirtualFsGID = gid
 	}
 	return was
@@ -169,7 +184,7 @@ func (c *SharedCreds) Setgroups(list []uint32) syscall.Errno {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch {
-	case c.VirtualEUID != 0:
+	case !c.VirtualCaps.Effective.Has(unix.CAP_SETGID):
 		return syscall.EPERM
 	case len(list) > ngroupsMax:
 		return syscall.EINVAL
@@ -178,8 +193,8 @@ func (c *SharedCreds) Setgroups(list []uint32) syscall.Errno {
 	return 0
 }
 
-// MaySetGroups reports whether the process may call setgroups(2) at all, which is for the privileged.
-func (c *SharedCreds) MaySetGroups() bool { return c.Snapshot().Privileged() }
+// MaySetGroups reports whether the process may call setgroups(2) at all, which takes CAP_SETGID.
+func (c *SharedCreds) MaySetGroups() bool { return c.Snapshot().Capable(unix.CAP_SETGID) }
 
 // Groups returns a copy of the supplementary group list (the caller may mutate it).
 func (c *SharedCreds) Groups() []uint32 {
@@ -188,8 +203,17 @@ func (c *SharedCreds) Groups() []uint32 {
 	return slices.Clone(c.VirtualGroups)
 }
 
-// Exec is what execve(2) does to the identity of a process that runs a program whose file is owned by uid and gid, and has the set-user-ID bit if setuid, the set-group-ID bit if setgid: the saved and file-system IDs become the effective ones, which the bits of the file first set to the file's.  It reports whether the effective IDs are other than they were, which the new image is not dumpable for.
+// Exec is what execve(2) does to the identity of a process that runs a program whose file is owned by uid and gid, and has the set-user-ID bit if setuid, the set-group-ID bit if setgid: the saved and file-system IDs become the effective ones, which the bits of the file first set to the file's, and the capability sets become what the kernel makes of them for a program that has no file capabilities.  It reports whether the effective IDs are other than they were, which the new image is not dumpable for.
 func (c *SharedCreds) Exec(uid, gid uint32, setuid, setgid bool) (changed bool) {
+	return c.exec(uid, gid, setuid, setgid, false)
+}
+
+// ExecAtStart is [SharedCreds.Exec] for the first program of a simulation, whose capability sets are what the flags made them: a program that the set-ID bits of its file change the identity of has the sets that an exec makes of that, and any other is the start of the process, which is not an exec of one that had them before.
+func (c *SharedCreds) ExecAtStart(uid, gid uint32, setuid, setgid bool) (changed bool) {
+	return c.exec(uid, gid, setuid, setgid, true)
+}
+
+func (c *SharedCreds) exec(uid, gid uint32, setuid, setgid, atStart bool) (changed bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if setuid {
@@ -202,5 +226,8 @@ func (c *SharedCreds) Exec(uid, gid uint32, setuid, setgid bool) (changed bool) 
 	}
 	c.VirtualSUID, c.VirtualFsUID = c.VirtualEUID, c.VirtualEUID
 	c.VirtualSGID, c.VirtualFsGID = c.VirtualEGID, c.VirtualEGID
+	if !atStart || changed {
+		c.afterExec()
+	}
 	return changed
 }

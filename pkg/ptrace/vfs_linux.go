@@ -65,7 +65,7 @@ func (s *supervisor) guestPath(ctx *simulation.SyscallCtx, regs *ptraceRegs, add
 // toVFSCreds translates a process's virtual credentials into the VFS permission-check context.  Files are checked by the IDs the kernel checks them by, the file-system ones, which are the effective IDs unless setfsuid(2) or setfsgid(2) has made them other; access(2) is by the real ones, and says so itself.
 func toVFSCreds(c *simulation.SharedCreds) *vfs.Creds {
 	s := c.Snapshot()
-	return &vfs.Creds{RUID: s.RUID, EUID: s.FsUID, RGID: s.RGID, EGID: s.FsGID, Groups: s.Groups}
+	return &vfs.Creds{RUID: s.RUID, EUID: s.FsUID, RGID: s.RGID, EGID: s.FsGID, Groups: s.Groups, Caps: uint64(s.Caps.Effective)}
 }
 
 // statTBytes serializes a syscall.Stat_t into the wire layout of the struct stat the guest's ABI has: for the native one, its size and layout are the architecture's, 144 bytes on x86-64 and 128 on arm64, and Go's Stat_t matches the kernel field-for-field; a 32-bit ABI's is its struct stat64.

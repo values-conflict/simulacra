@@ -28,7 +28,7 @@ func (s *supervisor) handleChroot(ctx *simulation.SyscallCtx, regs *ptraceRegs) 
 		errno = syscall.ENOTDIR
 	case !r.HasAccessPerm(opts.Creds, 0o111):
 		errno = syscall.EACCES
-	case !opts.Creds.Privileged():
+	case !opts.Creds.Capable(unix.CAP_SYS_CHROOT):
 		errno = syscall.EPERM
 	}
 	if errno != 0 {

@@ -31,6 +31,13 @@ type Creds struct {
 	EGID uint32
 	// Groups: supplementary GIDs (permission checks consult RUID/EUID/RGID/EGID + Groups, per the mode-bit rules)
 	Groups []uint32
+	// Caps is the effective capability set, bit n for capability n as the kernel numbers them: what a check of the rules below that the kernel gives to a capability asks ([Creds.Capable]).
+	Caps uint64
+}
+
+// Capable reports whether the credentials have capability c (CAP_CHOWN and the like of golang.org/x/sys/unix) in their effective set.
+func (c *Creds) Capable(capability int) bool {
+	return capability >= 0 && capability < 64 && c.Caps&(1<<uint(capability)) != 0
 }
 
 // Resolved is the outcome of path resolution: which layer (or synthetic mount) owns the final path component, the real host location for a passthrough open, and the Residual-overlaid metadata.

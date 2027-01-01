@@ -158,9 +158,12 @@ func itoaJSON(v int) string {
 	return s
 }
 
+// allCaps is the effective set of a root: every capability there is.
+const allCaps = uint64(1)<<41 - 1
+
 // rootCreds / userCreds are the two standard permission-check contexts.
 var (
-	rootCreds = &Creds{RUID: 0, EUID: 0, RGID: 0, EGID: 0}
+	rootCreds = &Creds{RUID: 0, EUID: 0, RGID: 0, EGID: 0, Caps: allCaps}
 	userCreds = &Creds{RUID: 1000, EUID: 1000, RGID: 1000, EGID: 1000, Groups: []uint32{5}}
 )
 

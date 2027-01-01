@@ -1,4 +1,4 @@
-// Package decisions holds the check that who may do what is decided in the places that decide it.  A credential compared with 0 is a power given to root, and a test that is written where it is wanted is a power given to root by a rule of its own: the write side of the filesystem, and the identity calls, are where such bypasses would multiply, so each is a call of Privileged on the credentials (pkg/vfs/meta.go, pkg/simulation/creds.go), or inside the rules of the setuid family, and anywhere else this test fails.
+// Package decisions holds the check that who may do what is decided in the places that decide it.  A credential compared with 0 is a power given to root, and a test that is written where it is wanted is a power given to root by a rule of its own: the write side of the filesystem, and the identity calls, are where such bypasses would multiply, so each asks a capability of the credentials (Capable, in pkg/vfs and pkg/simulation), and a change of the user IDs changes the capabilities in the rules of pkg/simulation/capabilities.go, and anywhere else this test fails.
 package decisions
 
 import (
@@ -20,8 +20,7 @@ var credential = map[string]bool{
 
 // decides are the functions that may compare a credential with 0, by file.
 var decides = map[string][]string{
-	"pkg/vfs/meta.go":         {"Privileged"},
-	"pkg/simulation/creds.go": {"Privileged", "Setuid", "Setgid", "Setreuid", "Setregid", "Setresuid", "Setresgid", "Setfsuid", "Setfsgid", "Setgroups"},
+	"pkg/simulation/capabilities.go": {"afterSetxuid", "afterSetfsuid", "afterExec"},
 }
 
 func TestAPrivilegeIsDecidedWhereItIsDecided(t *testing.T) {
@@ -47,7 +46,7 @@ func TestAPrivilegeIsDecidedWhereItIsDecided(t *testing.T) {
 			}
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				if b, ok := n.(*ast.BinaryExpr); ok && (b.Op == token.EQL || b.Op == token.NEQ) && !allowed && (comparesCredentialWithZero(b.X, b.Y) || comparesCredentialWithZero(b.Y, b.X)) {
-					t.Errorf("%s: %s compares a credential with 0: ask what the credentials may do (vfs.Creds.Privileged, simulation.Credentials.Privileged), or put the rule in pkg/simulation/creds.go", fset.Position(b.Pos()), fn.Name.Name)
+					t.Errorf("%s: %s compares a credential with 0: ask what the credentials may do (vfs.Creds.Capable, simulation.Credentials.Capable), or put the rule in pkg/simulation/capabilities.go", fset.Position(b.Pos()), fn.Name.Name)
 				}
 				return true
 			})

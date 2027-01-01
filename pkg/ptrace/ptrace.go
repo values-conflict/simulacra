@@ -313,7 +313,7 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 	proc := simulation.NewProcess(hostPID, hostPID, vpid, s.sim.RootPIDNS, initRlimits, initCreds)
 	proc.SetCWD(virtualCWD)
 	proc.SetExe(image.exec.Exe)
-	s.applyExecTransition(proc, image.exec.Path) // the initial program's SUID/SGID bits count like any other's
+	s.applyExecTransition(proc, image.exec.Path, true) // the initial program's SUID/SGID bits count like any other's
 	if image.exec.Comm != "" {
 		s.comms.Store(hostPID, image.exec.Comm)
 	}
@@ -726,7 +726,7 @@ func (s *supervisor) handlePtraceEvent(ctx context.Context, hostPID int, proc *s
 		s.execFDs(hostPID, proc)
 		image := thread.Exec
 		thread.Exec = simulation.PendingExec{}
-		s.applyExecTransition(proc, image.Path) // SUID/SGID fakeroot credential transition
+		s.applyExecTransition(proc, image.Path, false) // SUID/SGID fakeroot credential transition
 		proc.SetExe(image.Exe)
 		if image.Comm != "" {
 			s.comms.Store(hostPID, image.Comm)

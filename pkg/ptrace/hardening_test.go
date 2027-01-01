@@ -89,7 +89,11 @@ func TestRaisingAHardLimitNeedsVirtualRoot(t *testing.T) {
 			t.Fatal(err)
 		}
 		process := func(euid uint32) *simulation.Process {
-			return simulation.NewProcess(0x3ffffff0, 0x3ffffff0, 1, sim.RootPIDNS, &simulation.SharedRlimits{}, &simulation.SharedCreds{VirtualEUID: euid})
+			c := &simulation.SharedCreds{VirtualEUID: euid}
+			if euid == 0 {
+				c.VirtualCaps = simulation.Capabilities{Effective: simulation.AllCaps, Permitted: simulation.AllCaps, Bounding: simulation.AllCaps}
+			}
+			return simulation.NewProcess(0x3ffffff0, 0x3ffffff0, 1, sim.RootPIDNS, &simulation.SharedRlimits{}, c)
 		}
 		if got := applyRlimit(process(tt.caller), process(tt.target), unix.RLIMIT_NOFILE, unix.Rlimit{Cur: 1, Max: 1}); got != tt.want {
 			t.Errorf("%s: applyRlimit = %v, want %v", name, got, tt.want)

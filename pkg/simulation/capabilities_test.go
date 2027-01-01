@@ -198,3 +198,113 @@ func TestCapabilitiesAreCopiedToAChild(t *testing.T) {
 		t.Error("a thread does not share the process's capability sets")
 	}
 }
+
+// A change of the user IDs changes the capability sets as the kernel's rules do: no ID left at 0 takes the permitted, effective and ambient sets away, an effective ID that leaves 0 takes the effective set away, and one that comes back to 0 takes the permitted set for it; the file-system ID carries the capabilities that concern files, and the bounding set stays as it is.
+func TestCapabilitiesFollowTheUserIDs(t *testing.T) {
+	const kill, chown = CapSet(1) << 5, CapSet(1) << 0 // CAP_KILL, and CAP_CHOWN which is one of the file ones
+	start := func() *SharedCreds {
+		c := userCreds(ids{0, 0, 0, 0})
+		c.VirtualCaps.Ambient = kill
+		return c
+	}
+
+	t.Run("setuid away from root", func(t *testing.T) {
+		c := start()
+		if errno := c.Setuid(1000); errno != 0 {
+			t.Fatal(errno)
+		}
+		if got := c.Capabilities(); got != (Capabilities{Bounding: AllCaps}) {
+			t.Errorf("sets = %+v, want none but the bounding set", got)
+		}
+	})
+	t.Run("setreuid away from root", func(t *testing.T) {
+		c := start()
+		if errno := c.Setreuid(1000, 1000); errno != 0 {
+			t.Fatal(errno)
+		}
+		if got := c.Capabilities(); got != (Capabilities{Bounding: AllCaps}) {
+			t.Errorf("sets = %+v, want none but the bounding set", got)
+		}
+	})
+	t.Run("the effective ID alone leaves and comes back", func(t *testing.T) {
+		c := start()
+		if errno := c.Setresuid(KeepID, 1000, KeepID); errno != 0 {
+			t.Fatal(errno)
+		}
+		if got := c.Capabilities(); got.Effective != 0 || got.Permitted != AllCaps || got.Ambient != kill {
+			t.Errorf("after setresuid(-1, 1000, -1): %+v, want the permitted set and the ambient one kept and nothing effective", got)
+		}
+		if errno := c.Setresuid(KeepID, 0, KeepID); errno != 0 {
+			t.Fatal(errno)
+		}
+		if got := c.Capabilities(); got.Effective != AllCaps {
+			t.Errorf("after coming back to 0: effective %#x, want the permitted set", got.Effective)
+		}
+	})
+	t.Run("a change that is refused changes nothing", func(t *testing.T) {
+		c := userCreds(ids{1000, 1000, 1000, 1000})
+		c.VirtualCaps.Permitted, c.VirtualCaps.Effective = kill, kill
+		if errno := c.Setuid(0); errno == 0 {
+			t.Fatal("setuid(0) by an unprivileged process was taken")
+		}
+		if got := c.Capabilities(); got.Permitted != kill || got.Effective != kill {
+			t.Errorf("sets = %+v after a refusal", got)
+		}
+	})
+	t.Run("the file-system ID carries the capabilities of files", func(t *testing.T) {
+		c := start()
+		const setuid = CapSet(1) << 7 // CAP_SETUID, which the call itself takes
+		c.VirtualCaps.Effective = kill | chown | setuid
+		if was := c.Setfsuid(1000); was != 0 {
+			t.Fatalf("the file-system ID was %d", was)
+		}
+		if got := c.Capabilities(); got.Effective != kill|setuid {
+			t.Errorf("effective set = %#x, want only the capabilities that are not about files", got.Effective)
+		}
+		c.Setfsuid(0)
+		if got := c.Capabilities(); got.Effective != kill|setuid|fsCaps {
+			t.Errorf("effective set = %#x after the ID came back, want every one about files, from the permitted set", got.Effective)
+		}
+	})
+}
+
+// An exec gives a process that has its real or effective ID at 0 the bounding and inheritable sets as its permitted set, and every other none but what is ambient; one that the identity of the file changes has no ambient set either.  The first program of a simulation is not such an exec unless it changes the identity.
+func TestCapabilitiesOfAnExec(t *testing.T) {
+	const kill, inheritable = CapSet(1) << 5, CapSet(1) << 13
+
+	root := func() *SharedCreds {
+		c := userCreds(ids{0, 0, 0, 0})
+		c.VirtualCaps.Bounding = AllCaps &^ inheritable // one that the bounding set has lost
+		return c
+	}
+	c := root()
+	c.Exec(0, 0, false, false)
+	if got := c.Capabilities(); got.Permitted != AllCaps&^inheritable || got.Effective != got.Permitted {
+		t.Errorf("a root's exec: %+v, want the bounding set, and all of it effective", got)
+	}
+
+	user := userCreds(ids{1000, 1000, 1000, 1000})
+	user.VirtualCaps = Capabilities{Effective: kill | inheritable, Permitted: kill | inheritable, Inheritable: inheritable, Ambient: kill, Bounding: AllCaps}
+	user.Exec(0, 0, false, false)
+	if got := user.Capabilities(); got.Permitted != kill || got.Effective != kill || got.Ambient != kill || got.Inheritable != inheritable {
+		t.Errorf("a user's exec: %+v, want the ambient capability alone", got)
+	}
+
+	setuid := userCreds(ids{1000, 1000, 1000, 1000})
+	setuid.VirtualCaps = Capabilities{Ambient: kill, Bounding: AllCaps, Inheritable: inheritable}
+	setuid.Exec(0, 0, true, false) // a set-user-ID file of root's
+	if got := setuid.Capabilities(); got.Permitted != AllCaps || got.Effective != AllCaps || got.Ambient != 0 {
+		t.Errorf("a set-user-ID root file: %+v, want every capability, and no ambient set", got)
+	}
+
+	start := userCreds(ids{1000, 1000, 1000, 1000})
+	start.VirtualCaps = Capabilities{Effective: kill, Permitted: kill, Inheritable: kill, Bounding: AllCaps}
+	start.ExecAtStart(1000, 1000, false, false)
+	if got := start.Capabilities(); got.Effective != kill || got.Permitted != kill {
+		t.Errorf("the first program of a simulation lost what the flags gave: %+v", got)
+	}
+	start.ExecAtStart(0, 0, true, false)
+	if got := start.Capabilities(); got.Effective != AllCaps {
+		t.Errorf("a first program that is set-user-ID root has %+v, want the exec's sets", got)
+	}
+}

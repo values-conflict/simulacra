@@ -24,7 +24,11 @@ import (
 // execsCreds is the identity of the user running the test, which the files it makes are the owner's of.
 func execsCreds() *vfs.Creds {
 	uid, gid := uint32(os.Geteuid()), uint32(os.Getegid())
-	return &vfs.Creds{RUID: uid, EUID: uid, RGID: gid, EGID: gid}
+	c := &vfs.Creds{RUID: uid, EUID: uid, RGID: gid, EGID: gid}
+	if uid == 0 {
+		c.Caps = uint64(simulation.AllCaps)
+	}
+	return c
 }
 
 // execsTree is an in-memory tree with the file name in it (of mode 0755, holding data), which the supervisor can run a program from.

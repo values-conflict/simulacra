@@ -221,7 +221,7 @@ func (s *supervisor) userPriority(ctx *simulation.SyscallCtx, regs *ptraceRegs, 
 			}
 			errno = 0
 		case io:
-			if target.RUID != caller.EUID && target.RUID != caller.RUID && !caller.Privileged() {
+			if target.RUID != caller.EUID && target.RUID != caller.RUID && !caller.Capable(unix.CAP_SYS_NICE) {
 				errno = syscall.EPERM
 				continue
 			}
@@ -234,9 +234,9 @@ func (s *supervisor) userPriority(ctx *simulation.SyscallCtx, regs *ptraceRegs, 
 			nice := int(int32(ctx.Args[2]))
 			nice = max(-20, min(19, nice))
 			switch {
-			case target.RUID != caller.EUID && target.EUID != caller.EUID && !caller.Privileged():
+			case target.RUID != caller.EUID && target.EUID != caller.EUID && !caller.Capable(unix.CAP_SYS_NICE):
 				errno = syscall.EPERM
-			case !caller.Privileged() && !niceWithinLimit(nice, p.GetRlimit(unix.RLIMIT_NICE).Cur) && nice < niceOf(call, tid):
+			case !caller.Capable(unix.CAP_SYS_NICE) && !niceWithinLimit(nice, p.GetRlimit(unix.RLIMIT_NICE).Cur) && nice < niceOf(call, tid):
 				errno = syscall.EACCES // a higher priority than the limit allows, to one that has not got it already
 			default:
 				if _, e := call(nr, tid, uintptr(nice)); e != 0 {

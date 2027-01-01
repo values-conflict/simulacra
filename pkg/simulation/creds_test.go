@@ -12,8 +12,19 @@ const keep = KeepID
 // ids is the three IDs of a user or group, and the file-system one.
 type ids struct{ real, effective, saved, fs uint32 }
 
+// rootSet is what a root has of the capabilities: every one, effective, permitted and bounding.
+var rootSet = Capabilities{Effective: AllCaps, Permitted: AllCaps, Bounding: AllCaps}
+
+// userCreds is a process with the IDs u has, and the capabilities that the kernel gives for them: the permitted set of every one that has an ID at 0, and the effective set of one that has its effective ID there.
 func userCreds(u ids) *SharedCreds {
-	return &SharedCreds{VirtualRUID: u.real, VirtualEUID: u.effective, VirtualSUID: u.saved, VirtualFsUID: u.fs}
+	c := &SharedCreds{VirtualRUID: u.real, VirtualEUID: u.effective, VirtualSUID: u.saved, VirtualFsUID: u.fs, VirtualCaps: Capabilities{Bounding: AllCaps}}
+	if u.real == 0 || u.effective == 0 || u.saved == 0 {
+		c.VirtualCaps.Permitted = AllCaps
+	}
+	if u.effective == 0 {
+		c.VirtualCaps.Effective = AllCaps
+	}
+	return c
 }
 
 func (c *SharedCreds) users() ids {
@@ -86,7 +97,7 @@ func TestSetUID(t *testing.T) {
 
 func TestSetGID(t *testing.T) {
 	// the group calls are the user ones of the same rules, privileged by the effective user ID: a process that is root may set any group
-	c := &SharedCreds{VirtualEUID: 0, VirtualRGID: 5, VirtualEGID: 5, VirtualSGID: 5, VirtualFsGID: 5}
+	c := &SharedCreds{VirtualEUID: 0, VirtualRGID: 5, VirtualEGID: 5, VirtualSGID: 5, VirtualFsGID: 5, VirtualCaps: rootSet}
 	if errno := c.Setgid(6); errno != 0 || c.groupIDs() != (ids{6, 6, 6, 6}) {
 		t.Errorf("Setgid by root = %v, %+v, want all four set", errno, c.groupIDs())
 	}
@@ -127,7 +138,7 @@ func TestSetGID(t *testing.T) {
 }
 
 func TestSetgroups(t *testing.T) {
-	c := &SharedCreds{VirtualGroups: []uint32{4, 20}}
+	c := &SharedCreds{VirtualGroups: []uint32{4, 20}, VirtualCaps: rootSet}
 	if errno := c.Setgroups([]uint32{9}); errno != 0 {
 		t.Errorf("Setgroups by root = %v", errno)
 	}
@@ -166,7 +177,7 @@ func TestExecTransition(t *testing.T) {
 	if changed := c.Exec(0, 0, true, false); changed { // what it already is
 		t.Error("Exec of a set-user-ID program by its owner says the identity changed")
 	}
-	g := &SharedCreds{VirtualRGID: 5, VirtualEGID: 5, VirtualSGID: 5, VirtualFsGID: 5}
+	g := &SharedCreds{VirtualRGID: 5, VirtualEGID: 5, VirtualSGID: 5, VirtualFsGID: 5, VirtualCaps: rootSet}
 	if changed := g.Exec(0, 7, false, true); !changed || g.groupIDs() != (ids{5, 7, 7, 7}) {
 		t.Errorf("Exec of a set-group-ID program = %v, %+v", changed, g.groupIDs())
 	}

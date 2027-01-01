@@ -236,7 +236,7 @@ func (s *supervisor) heldForLink(ctx *simulation.SyscallCtx, regs *ptraceRegs, n
 		if errno != 0 || old != "" {
 			return layerOp{}, argsUnserved // the read fails, or it is a name, for the usual path to say
 		}
-		if !resolveOpts(ctx.Process, true).Creds.Privileged() {
+		if !resolveOpts(ctx.Process, true).Creds.Capable(unix.CAP_DAC_READ_SEARCH) {
 			s.intercept(ctx.Thread, regs, negErrno(syscall.ENOENT))
 			return layerOp{}, argsFailed
 		}

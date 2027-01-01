@@ -529,8 +529,8 @@ func (s *supervisor) layoutArgv(ctx *simulation.SyscallCtx, i int, head []execAr
 	return addr, 0, true
 }
 
-// applyExecTransition applies what execve does to a process's identity for the program at the virtual path name ("" if it has none): SUID sets euid = file uid; SGID on a regular file sets egid = file gid; and the saved and file-system IDs become the effective ones, whatever the file is.  nosuid mounts suppress the bits.  The new image is dumpable unless its identity changed.
-func (s *supervisor) applyExecTransition(proc *simulation.Process, name string) {
+// applyExecTransition applies what execve does to a process's identity for the program at the virtual path name ("" if it has none): SUID sets euid = file uid; SGID on a regular file sets egid = file gid; and the saved and file-system IDs become the effective ones, whatever the file is, with the capability sets that an exec gives (which the first program of a simulation, atStart, has only if the bits of its file changed the identity: it has the sets that the flags made).  nosuid mounts suppress the bits.  The new image is dumpable unless its identity changed.
+func (s *supervisor) applyExecTransition(proc *simulation.Process, name string, atStart bool) {
 	var uid, gid uint32
 	var setuid, setgid bool
 	proc.SetExeFile(0, 0, false)
@@ -546,7 +546,11 @@ func (s *supervisor) applyExecTransition(proc *simulation.Process, name string) 
 		}
 	}
 	dumpable := 1
-	if proc.Creds().Exec(uid, gid, setuid, setgid) {
+	exec := proc.Creds().Exec
+	if atStart {
+		exec = proc.Creds().ExecAtStart
+	}
+	if exec(uid, gid, setuid, setgid) {
 		dumpable = 0
 	}
 	proc.SetDumpable(dumpable)
