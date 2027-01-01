@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -42,6 +45,7 @@ func excusedBlocks(runsH int) string {
 		x + "13.2,13.12 1 0\n"
 }
 
+// What the comments say is in the report, which is written, with the profile, before the command fails for the comments that are out of date.
 func TestReportSaysWhatTheCommentsExcuse(t *testing.T) {
 	profiles, src := t.TempDir(), t.TempDir()
 	write(t, profiles, "coverage-a.out", excusedBlocks(1))
@@ -51,8 +55,12 @@ func TestReportSaysWhatTheCommentsExcuse(t *testing.T) {
 	write(t, src, "e.go", "package m\n")
 
 	var out bytes.Buffer
-	if err := run(&out, "", src, 15, nil, []string{profiles}); err != nil {
-		t.Fatal(err)
+	merged := filepath.Join(t.TempDir(), "merged.out")
+	if err := run(&out, merged, src, 15, nil, []string{profiles}); !errors.Is(err, errOutOfDate) || !strings.Contains(err.Error(), "2 of them") {
+		t.Errorf("two comments are out of date: %v", err)
+	}
+	if _, err := os.Stat(merged); err != nil {
+		t.Errorf("the profile is written whether comments are out of date or not: %v", err)
 	}
 	// 26 statements, 23 run (the 20 that they share, and the one before the if, and the two that a runs); of the 3 left, the body of the if and the body of the case are excused, and the last return is not
 	for _, want := range []string{
@@ -104,7 +112,45 @@ func TestExcusesNeedTheSources(t *testing.T) {
 		t.Error("a source that does not parse: no error")
 	}
 	write(t, src, "x.go", "package m // coverage exception: not where one goes\n")
-	if err := run(&out, "", src, 15, nil, []string{profiles}); err != nil || !strings.Contains(out.String(), "- `x.go:1`") {
+	if err := run(&out, "", src, 15, nil, []string{profiles}); !errors.Is(err, errOutOfDate) || !strings.Contains(out.String(), "- `x.go:1`") {
 		t.Errorf("a comment that is on no statement: %v\n%s", err, out.String())
+	}
+}
+
+// A comment that says that a race reaches the code is not out of date when a leg ran it, and is when it is on no statement; the same comment on code that no leg ran excuses it as any does; and the command fails for the others, and for nothing else.
+func TestTimingExcuses(t *testing.T) {
+	profiles, src := t.TempDir(), t.TempDir()
+	write(t, profiles, "coverage-a.out", excusedBlocks(1))
+	write(t, profiles, "coverage-b.out", excusedBlocks(0))
+	write(t, src, "go.mod", "module example.com/m\n\ngo 1.26\n")
+	write(t, src, "e.go", "package m\n")
+
+	// the comment on h, which a leg ran, and the one on the if, which none did, are for races; the one with no statement is prose
+	timed := strings.NewReplacer(
+		"h() // coverage exception: it is a stub", "h() // coverage exception (timing): a race runs it now and then",
+		"err != nil { // coverage exception: g does not fail", "err != nil { // coverage exception (timing): g fails if a task is killed",
+		"// coverage exception: there is no block for it", "// there is no block for it",
+	).Replace(excusedSource)
+	write(t, src, "x.go", timed)
+	var out bytes.Buffer
+	if err := run(&out, "", src, 15, nil, []string{profiles}); err != nil {
+		t.Errorf("no comment is out of date: %v", err)
+	}
+	for _, want := range []string{"Excused by a `coverage exception` comment, which says why no test is to run them: 2.  Open: 1 (3.85%)."} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the report does not say %q:\n%s", want, out.String())
+		}
+	}
+	for _, not := range []string{"x.go:4`", "x.go:7`", "out of date", "so the excuse can go", "excuse nothing"} {
+		if strings.Contains(out.String(), not) {
+			t.Errorf("the report lists %s, which is not out of date:\n%s", not, out.String())
+		}
+	}
+
+	// it is the code that a comment is about that makes it of use, whatever the comment says
+	out.Reset()
+	write(t, src, "x.go", strings.Replace(timed, "// there is no block for it", "// coverage exception (timing): there is no block for it", 1))
+	if err := run(&out, "", src, 15, nil, []string{profiles}); !errors.Is(err, errOutOfDate) || !strings.Contains(err.Error(), "1 of them") || !strings.Contains(out.String(), "- `x.go:16`") {
+		t.Errorf("a timing comment on no statement: %v\n%s", err, out.String())
 	}
 }

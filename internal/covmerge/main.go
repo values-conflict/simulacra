@@ -4,9 +4,9 @@
 //
 //	covmerge [-o merged.out] [-src DIR] [-top N] [-leg GLOB]... DIRECTORY-OR-FILE...
 //
-// It reads each file that it is given, and every `*.out` below each directory, of the legs that match a `-leg` (all of them, if there is none), writes a report in Markdown to its output, and fails if it finds no profile or one that it cannot read.
+// It reads each file that it is given, and every `*.out` below each directory, of the legs that match a `-leg` (all of them, if there is none), writes a report in Markdown to its output, and fails if it finds no profile or one that it cannot read, or if a comment is out of date (after it has written the report and the profile).
 //
-// Not every statement that no leg runs is a gap that a test is to fill: the branch for a call that has no reason to fail, failing, is one that no test is to arrange, and the code says so with a comment at the end of its line (`if err != nil { // coverage exception: the descriptor was opened a moment ago`).  The report reads those comments from the sources in `-src` (the module's directory, the current one if it is not given) and tells the statements that a comment excuses from the ones that are open, where the figures stay what the legs ran: an excuse does not count as a run, and the profile that `-o` writes has none.  A comment that excuses statements that a leg ran, or that is on no statement that the profiles have, is listed, since it is out of date.
+// Not every statement that no leg runs is a gap that a test is to fill: the branch for a call that has no reason to fail, failing, is one that no test is to arrange, and the code says so with a comment at the end of its line (`if err != nil { // coverage exception: the descriptor was opened a moment ago`).  The report reads those comments from the sources in `-src` (the module's directory, the current one if it is not given) and tells the statements that a comment excuses from the ones that are open, where the figures stay what the legs ran: an excuse does not count as a run, and the profile that `-o` writes has none.  A comment that excuses statements that a leg ran, or that is on no statement that the profiles have, is listed, since it is out of date, and the command fails for it, so that an excuse that a test has made unneeded is taken out.  A statement that only a race reaches may be reached by a run that is lucky, which says nothing of the comment: `coverage exception (timing)` is for it, and is not out of date for code that a leg ran.
 package main
 
 import (
@@ -64,10 +64,20 @@ func run(w io.Writer, out, src string, top int, legs, paths []string) error {
 	}
 	fmt.Fprint(w, "## What the legs cover together\n\n")
 	s.report(w, module, top)
-	if out == "" {
-		return nil
+	if out != "" {
+		if err := s.writeProfileTo(out); err != nil {
+			return err
+		}
 	}
-	f, err := os.Create(out)
+	if stale, unheld := s.outOfDate(); len(stale)+len(unheld) > 0 {
+		return fmt.Errorf("%w: %d of them, listed in the report", errOutOfDate, len(stale)+len(unheld))
+	}
+	return nil
+}
+
+// writeProfileTo writes the profile to the file at path.
+func (s *set) writeProfileTo(path string) error {
+	f, err := os.Create(path)
 	if err != nil {
 		return err
 	}
@@ -77,6 +87,9 @@ func run(w io.Writer, out, src string, top int, legs, paths []string) error {
 	}
 	return f.Close()
 }
+
+// errOutOfDate is what the command fails with when a comment is no use, after it has written what it was asked to.
+var errOutOfDate = errors.New("a `coverage exception` comment is out of date")
 
 // A block is a run of statements that Go counts together, named by where it is.  The count of its statements is part of what it is, so that two profiles that cut a file differently never agree on one.
 type block struct {

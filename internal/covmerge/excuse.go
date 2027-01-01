@@ -17,12 +17,17 @@ import (
 // excuseMarker is what a comment says to be an excuse: `if err != nil { // coverage exception: the kernel is out of descriptors`.  The statements that no test runs are, for the most part, the ones that run when a call that has no reason to fail fails, and a comment on the line says so.
 const excuseMarker = "coverage exception"
 
+// timingMarker is what a comment says to be an excuse for code that runs only when tasks race, so that an ordinary run reaches it by chance now and then: `default: // coverage exception (timing): a signal reaches the task before its first trap`.  Whether a leg ran such a statement says nothing about the comment, so it is never listed as out of date for that; it is one for code that no test is to arrange, and the runs that reach it are the ones that were lucky.  It is for the statements that a run has been seen to reach, and not for every one that a race could: the job's list says which one has, and the marker goes on it.
+const timingMarker = excuseMarker + " (timing)"
+
 // An excuse is one such comment, and the block that it is about, if the profiles have one.
 type excuse struct {
 	file string // as the profiles name it
 	line int
 	blk  block
 	held bool // whether blk is the block that the comment is about
+
+	timing bool // the comment is a timingMarker
 }
 
 // moduleAt is the module that the go.mod of the directory names.
@@ -144,7 +149,7 @@ func (s *set) excuse(src, module string) error {
 				if empty {
 					continue
 				}
-				e := excuse{file: file, line: at.Line}
+				e := excuse{file: file, line: at.Line, timing: strings.Contains(c.Text, timingMarker)}
 				if found {
 					e.blk, e.held = innermost(byFile[file], fset.Position(pos))
 				}
@@ -159,17 +164,22 @@ func (s *set) excuse(src, module string) error {
 	return nil
 }
 
-// reportExcuses says which excuses are of no use: the comment is on code that a leg ran, so that it can go, or on none that the profiles have, so that it is not where the code is.
-func (s *set) reportExcuses(w io.Writer, module string) {
-	var stale, unheld []excuse
+// outOfDate is the excuses that are of no use: the comment is on code that a leg ran, so that it can go (unless it is a timing excuse, whose code runs in some runs and not in others), or on none that the profiles have, so that it is not where the code is.
+func (s *set) outOfDate() (stale, unheld []excuse) {
 	for _, e := range s.excuses {
 		switch {
 		case !e.held:
 			unheld = append(unheld, e)
-		case len(s.blocks[e.blk].ran) > 0:
+		case len(s.blocks[e.blk].ran) > 0 && !e.timing:
 			stale = append(stale, e)
 		}
 	}
+	return stale, unheld
+}
+
+// reportExcuses lists the excuses that are out of date.
+func (s *set) reportExcuses(w io.Writer, module string) {
+	stale, unheld := s.outOfDate()
 	if len(stale) > 0 {
 		fmt.Fprint(w, "These comments excuse statements that a leg ran, so the excuse can go:\n\n| Comment | Ran on |\n|---|---|\n")
 		for _, e := range stale {

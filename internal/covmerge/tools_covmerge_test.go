@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -190,8 +191,8 @@ func f(c chan int) {
 }
 `)
 	out.Reset()
-	if err := run(&out, "", src, 15, nil, []string{profiles}); err != nil {
-		t.Fatal(err)
+	if err := run(&out, "", src, 15, nil, []string{profiles}); !errors.Is(err, errOutOfDate) { // the second comment is on a statement that the leg ran
+		t.Fatalf("an excuse for a statement that a leg ran: %v", err)
 	}
 	for _, want := range []string{
 		"Statements that no leg ran: 1 (50.00%).  Excused by a `coverage exception` comment, which says why no test is to run them: 1.  Open: 0 (0.00%).",

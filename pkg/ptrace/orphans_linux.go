@@ -75,7 +75,7 @@ func (s *supervisor) adoptOrphans(parentTID int) {
 	// Checked against: the supervisor file access rule -- the path is built from a task ID that a ptrace event gave.
 	// Safe because: nothing is modified, and the names listed are only looked at as task IDs, each of them checked to be a task of ours.
 	entries, err := os.ReadDir("/proc/" + strconv.Itoa(tgid) + "/task")
-	if err != nil { // coverage exception: the status of the process was read a moment ago, so its tasks are gone only if it was reaped in between
+	if err != nil { // coverage exception (timing): the status of the process was read a moment ago, so its tasks are gone only if it was reaped in between
 		return
 	}
 	for _, entry := range entries {
@@ -86,7 +86,7 @@ func (s *supervisor) adoptOrphans(parentTID int) {
 		if _, known := s.dispatchCh.Load(tid); known {
 			continue
 		}
-		if _, adopted := s.orphans.Load(tid); adopted { // coverage exception: a thread that is adopted is adopted once, and the group has no second lost event to look for it again
+		if _, adopted := s.orphans.Load(tid); adopted { // coverage exception (timing): a thread that is adopted is adopted once, and the group has no second lost event to look for it again
 			continue
 		}
 		if g, tracer, ok := taskStatus(tid); !ok || g != tgid || !tracedByUs(tid) || tracer == 0 {
