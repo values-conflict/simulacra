@@ -144,3 +144,60 @@ func (s *supervisor) ptraceSetSiginfo(pid int, info *unix.Siginfo) error {
 		resultCh: make(chan error, 1),
 	})
 }
+
+// signalfdInfoSize is the size of a record that a read of a descriptor made by signalfd gives, and the offsets in it of the signal, the code and the ID of the sender.
+const (
+	signalfdInfoSize = 128
+	ssiSigno         = 0
+	ssiCode          = 8
+	ssiPID           = 12
+)
+
+// handleSignalfd notes the descriptor that signalfd makes (or changes the mask of), so that what is read from it can be made the guest's.
+func (s *supervisor) handleSignalfd(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	given := int32(ctx.Args[0])
+	ctx.Thread.OnExit = func(result int64) {
+		if result < 0 {
+			return
+		}
+		fd := simulation.VirtualFD(int32(result))
+		entry, _ := ctx.Process.GetFD(fd)
+		if given != -1 { // the mask of one that there is: it is what it was
+			fd = simulation.VirtualFD(given)
+			entry, _ = ctx.Process.GetFD(fd)
+		}
+		entry.HostFD, entry.Signalfd = int(fd), true
+		ctx.Process.SetFD(fd, entry)
+	}
+}
+
+// handleSignalfdRead makes what a read of a descriptor made by signalfd gives the guest's: the host's ID of the task that sent a signal (which the kernel writes, as it does for siginfo) is the virtual one.  Any other read is the kernel's, and is not looked at: the descriptor is checked to be one, since a table that does not see every close may have an entry for a number that is another thing now.
+func (s *supervisor) handleSignalfdRead(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
+	fd := int32(ctx.Args[0])
+	entry, ok := ctx.Process.GetFD(simulation.VirtualFD(fd))
+	if !ok || !entry.Signalfd || descriptorLink(ctx.HostPID, uintptr(fd)) != "anon_inode:[signalfd]" {
+		return
+	}
+	buf := ctx.Args[1]
+	ctx.Thread.OnExit = func(result int64) {
+		if result < signalfdInfoSize {
+			return
+		}
+		data := make([]byte, result-result%signalfdInfoSize)
+		if ctx.ReadMem(buf, data) != nil {
+			return
+		}
+		changed := false
+		for off := 0; off+signalfdInfoSize <= len(data); off += signalfdInfoSize {
+			rec := data[off : off+signalfdInfoSize]
+			sig := syscall.Signal(binary.LittleEndian.Uint32(rec[ssiSigno:]))
+			code := int32(binary.LittleEndian.Uint32(rec[ssiCode:]))
+			if s.rewriteSender(ctx.Process, sig, code, rec[ssiPID:ssiPID+4]) {
+				changed = true
+			}
+		}
+		if changed {
+			ctx.WriteMem(buf, data) //nolint:errcheck // the guest's buffer was read a moment ago
+		}
+	}
+}

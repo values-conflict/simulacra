@@ -2497,7 +2497,7 @@ All of the following are intercepted via PTRACE_SYSEMU and handled in our virtua
 - A signal to one task (`kill` with a positive PID, `tkill`, `tgkill`, `rt_sigqueueinfo`) passes through with the target translated, which keeps the kernel's permission checks, zombie behaviour, and synchronous self-delivery.
 - `kill()` with pid 0, -1, or -pgrp is expanded by the supervisor over supervised processes only; the host's groups reach outside the Simulation.  Process group IDs are not virtualized yet.
 - `SIGCHLD` and parent-death signals come from the kernel.  The supervisor synthesizes neither.
-- Sender PIDs are made virtual at the signal-delivery stop, and for `rt_sigtimedwait` in the returned `siginfo_t`.  A sender outside the Simulation reads as PID 0.  `signalfd` reads are not yet translated.
+- Sender PIDs are made virtual at the signal-delivery stop, and for `rt_sigtimedwait` in the returned `siginfo_t`.  A sender outside the Simulation reads as PID 0.  A `read` of a `signalfd` is translated the same way, record by record (the descriptor table says which descriptors `signalfd4` made, and the descriptor is checked to be one before a read is looked at, since a table that does not see every close may have an entry for a number that is another thing now); a `readv` of one, and the sender's user, are the kernel's as they are.
 
 Signals between guest processes must be translated through the virtual PID table.  `kill()` IS in the interception set -- when a guest calls `kill(virtual_pid, sig)`, simulacra:
 

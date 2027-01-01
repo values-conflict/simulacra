@@ -212,6 +212,8 @@ func init() {
 	}, sysCreat)
 
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) { s.handleClose(ctx) }, unix.SYS_CLOSE)
+	serve(allABIs, (*supervisor).handleSignalfd, unix.SYS_SIGNALFD4) // the descriptor, which a read of is of the signals that tasks sent
+	serve(allABIs, (*supervisor).handleSignalfdRead, unix.SYS_READ)
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) { s.handleCloseRange(ctx) }, unix.SYS_CLOSE_RANGE)
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) { s.handleDup(ctx) }, unix.SYS_DUP, sysDup2, unix.SYS_DUP3)
 	serve(allABIs, (*supervisor).handleFcntl, unix.SYS_FCNTL) // but not the lock queries, which report a task in a structure the ABI lays out

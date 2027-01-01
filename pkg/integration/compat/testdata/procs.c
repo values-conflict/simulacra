@@ -4,6 +4,7 @@
 #include <signal.h>
 #include <netinet/in.h>
 #include <sys/prctl.h>
+#include <sys/signalfd.h>
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/socket.h>
@@ -317,6 +318,24 @@ int main(int argc, char **argv) {
 		nanosleep(&ts, 0);
 		clock_gettime(CLOCK_MONOTONIC, &b);
 		yes("time-moves-on", (b.tv_sec - a.tv_sec) * 1000000000L + (b.tv_nsec - a.tv_nsec) >= 20000000);
+
+		/* a signalfd says who sent the signals: the child that killed, and the child that ended */
+		sigset_t sfd_mask;
+		sigemptyset(&sfd_mask);
+		sigaddset(&sfd_mask, SIGUSR1);
+		sigaddset(&sfd_mask, SIGCHLD);
+		sigprocmask(SIG_BLOCK, &sfd_mask, NULL);
+		int sfd = signalfd(-1, &sfd_mask, 0);
+		struct signalfd_siginfo ssi;
+		pid_t sender = fork();
+		if (sender == 0) {
+			kill(getppid(), SIGUSR1);
+			_exit(0);
+		}
+		yes("signalfd-kill", sfd >= 0 && read(sfd, &ssi, sizeof ssi) == sizeof ssi && ssi.ssi_signo == SIGUSR1 && ssi.ssi_pid == (unsigned)sender);
+		yes("signalfd-child-ended", read(sfd, &ssi, sizeof ssi) == sizeof ssi && ssi.ssi_signo == SIGCHLD && ssi.ssi_pid == (unsigned)sender);
+		waitpid(sender, NULL, 0);
+		close(sfd);
 	}
 	return 0;
 }

@@ -51,6 +51,8 @@ type FDEntry struct {
 	Hold *MemHold
 	// PathOnly is that the descriptor was opened with O_PATH, which names a file and is no handle to read, write or change it: the calls that change a file through a descriptor are EBADF for it.
 	PathOnly bool
+	// Signalfd is that the descriptor was made by signalfd, whose reads report the host's IDs of the tasks that sent the signals.
+	Signalfd bool
 	// UTS is the UTS namespace that the descriptor names, when it is one opened from /proc/PID/ns/uts, which setns takes it to join.
 	UTS *UTSNamespace
 }
