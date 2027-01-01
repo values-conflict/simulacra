@@ -199,6 +199,7 @@ int main(int argc, char **argv) {
 		return geteuid() == 1000 && e == 0 && p == 0 ? 0 : 2;
 	}
 	CHECK(1, prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == WANT);
+	FAILS(10, prctl(PR_GET_NO_NEW_PRIVS, 1, 0, 0, 0), EINVAL); /* the kernel takes no argument of it */
 	if (!WANT) {
 		FAILS(2, prctl(PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0), EINVAL);
 		CHECK(3, prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1);
