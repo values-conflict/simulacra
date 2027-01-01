@@ -7,32 +7,49 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 
+	"github.com/values-conflict/simulacra/pkg/integration/supervisable"
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"github.com/values-conflict/simulacra/pkg/supervisor"
 )
 
-// terminalGuestEnv names the program that the helper process, which has a terminal, runs as a guest.
-const terminalGuestEnv = "SIMULACRA_TEST_TERMINAL_GUEST"
+// terminalGuestEnv names the program that the helper process, which has a terminal, runs as a guest, and terminalArgsEnv its arguments, which have no spaces in them.
+const (
+	terminalGuestEnv = "SIMULACRA_TEST_TERMINAL_GUEST"
+	terminalArgsEnv  = "SIMULACRA_TEST_TERMINAL_ARGS"
+)
 
-// runWithTerminal runs the guest program under a supervisor that is the leader of a session with a pseudo-terminal of its own, as a user's shell starts one in a terminal, and returns what the guest wrote to it.  The supervisor is a process of its own, since a process has one controlling terminal, which the test's is not.
-func runWithTerminal(t *testing.T, test, program string) (output string, exit int) {
+// terminal is a pseudo-terminal with a supervisor in a session of its own, as a user's shell starts one in a terminal, and the guest that it runs.  The supervisor is a process of its own, since a process has one controlling terminal, which the test's is not.
+type terminal struct {
+	t      *testing.T
+	master *os.File
+	cmd    *exec.Cmd
+	done   chan error
+
+	mu   sync.Mutex
+	all  bytes.Buffer // everything that the guest has written
+	seen string       // what of it has not been matched by expect
+	more chan struct{}
+}
+
+// startTerminal starts the helper process (the test itself, told to run as the helper), which runs the program binary with args under the supervisor, in a terminal that the test holds the master of.
+func startTerminal(t *testing.T, test, binary string, args ...string) *terminal {
 	t.Helper()
-	binary := compileCGuest(t, program)
 	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_NOCTTY, 0)
 	if err != nil {
 		t.Skip("no pseudo-terminals:", err)
 	}
-	defer master.Close()
+	t.Cleanup(func() { master.Close() }) //nolint:errcheck // test teardown
 	var unlock int
 	if err := unix.IoctlSetPointerInt(int(master.Fd()), unix.TIOCSPTLCK, unlock); err != nil {
 		t.Skip("cannot unlock a pseudo-terminal:", err)
@@ -47,52 +64,132 @@ func runWithTerminal(t *testing.T, test, program string) (output string, exit in
 	}
 	defer slave.Close()
 
-	args := []string{"-test.run=^" + test + "$", "-test.timeout=60s"}
+	flags := []string{"-test.run=^" + test + "$", "-test.timeout=120s"}
 	if f := flag.Lookup("test.gocoverdir"); f != nil && f.Value.String() != "" {
-		args = append(args, "-test.gocoverdir="+f.Value.String()) // the helper's counters are part of the coverage of the run
+		flags = append(flags, "-test.gocoverdir="+f.Value.String()) // the helper's counters are part of the coverage of the run
 	}
-	cmd := exec.Command(os.Args[0], args...)
-	cmd.Env = append(os.Environ(), terminalGuestEnv+"="+binary)
+	cmd := exec.Command(os.Args[0], flags...)
+	cmd.Env = append(os.Environ(), terminalGuestEnv+"="+binary, terminalArgsEnv+"="+strings.Join(args, " "))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	if err := cmd.Start(); err != nil {
 		t.Skip("cannot start a session with a terminal:", err)
 	}
-	slave.Close() //nolint:errcheck // the child has it
-	var out bytes.Buffer
-	copied := make(chan struct{})
+	tm := &terminal{t: t, master: master, cmd: cmd, done: make(chan error, 1), more: make(chan struct{}, 1)}
+	t.Cleanup(func() { cmd.Process.Kill() }) //nolint:errcheck // a helper that is already gone
 	go func() {
-		io.Copy(&out, master) //nolint:errcheck // the terminal says EIO when the last process with it is gone
-		close(copied)
+		buf := make([]byte, 4096)
+		for {
+			n, err := master.Read(buf)
+			if n > 0 {
+				tm.mu.Lock()
+				tm.all.Write(buf[:n])
+				tm.seen += string(buf[:n])
+				tm.mu.Unlock()
+				select {
+				case tm.more <- struct{}{}:
+				default:
+				}
+			}
+			if err != nil { // the terminal says EIO when the last process with it is gone
+				return
+			}
+		}
 	}()
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	go func() { tm.done <- cmd.Wait() }()
+	return tm
+}
+
+// wait waits until the guest has written text, and takes what it has written up to the end of it; it says so, or that the time ran out.
+func (tm *terminal) wait(text string, within time.Duration) bool {
+	deadline := time.After(within)
+	for {
+		tm.mu.Lock()
+		if i := strings.Index(tm.seen, text); i >= 0 {
+			tm.seen = tm.seen[i+len(text):]
+			tm.mu.Unlock()
+			return true
+		}
+		tm.mu.Unlock()
+		select {
+		case <-tm.more:
+		case <-deadline:
+			return false
+		}
+	}
+}
+
+// expect waits for the guest to have written text, and fails the test if it does not.
+func (tm *terminal) expect(text string) {
+	tm.t.Helper()
+	if tm.wait(text, 30*time.Second) {
+		return
+	}
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	ended := "is still running"
 	select {
-	case err := <-done:
+	case err := <-tm.done:
+		ended = fmt.Sprintf("has ended: %v", err)
+	default:
+	}
+	tm.t.Fatalf("the guest did not say %q, and the supervisor %s; it has said:\n%s", text, ended, tm.all.String())
+}
+
+// sendUntil types key at the terminal until the guest has said text, as a user presses a key again that the shell was not yet ready for: the stop key does nothing to a shell that has not yet given the terminal to its job.
+func (tm *terminal) sendUntil(key, text string) {
+	tm.t.Helper()
+	for range 60 {
+		tm.send(key)
+		if tm.wait(text, 500*time.Millisecond) {
+			return
+		}
+	}
+	tm.expect(text) // says what has been said instead
+}
+
+// send types text at the terminal.
+func (tm *terminal) send(text string) {
+	tm.t.Helper()
+	if _, err := tm.master.WriteString(text); err != nil {
+		tm.t.Fatalf("typing at the terminal: %v", err)
+	}
+}
+
+// finish waits for the guest to end, and returns all it wrote, and its status.
+func (tm *terminal) finish() (output string, exit int) {
+	tm.t.Helper()
+	select {
+	case err := <-tm.done:
 		if ee, ok := err.(*exec.ExitError); ok {
 			exit = ee.ExitCode()
 		} else if err != nil {
-			t.Fatal(err)
+			tm.t.Fatal(err)
 		}
 	case <-time.After(90 * time.Second):
-		cmd.Process.Kill() //nolint:errcheck
-		t.Fatal("the supervisor with a terminal did not finish")
+		tm.cmd.Process.Kill() //nolint:errcheck
+		tm.t.Fatal("the supervisor with a terminal did not finish")
 	}
-	select {
-	case <-copied:
-	case <-time.After(5 * time.Second):
-	}
-	return out.String(), exit
+	time.Sleep(200 * time.Millisecond) // for the last of what it wrote to be read
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	return tm.all.String(), exit
 }
 
-// helperExit is the status that this process is to end with, if it is the helper of runWithTerminal (negative if it is not): TestMain ends with it when the tests are done, which is after the counters of the coverage of what the supervisor did have been written.
+// runWithTerminal runs the C guest program in a terminal, and returns what it wrote and its status.
+func runWithTerminal(t *testing.T, test, program string) (output string, exit int) {
+	t.Helper()
+	return startTerminal(t, test, compileCGuest(t, program)).finish()
+}
+
+// helperExit is the status that this process is to end with, if it is the helper of startTerminal (negative if it is not): TestMain ends with it when the tests are done, which is after the counters of the coverage of what the supervisor did have been written.
 var helperExit = -1
 
 // runTerminalGuest is the helper process's part: it runs the guest that it was given, with the terminal that it has, and says the status that this process is to end with, which is the guest's.
 func runTerminalGuest(binary string) int {
-	rt := supervisor.New(simulation.Config{ReadOnly: true, VirtualUID: 0, VirtualGID: 0})
+	rt := supervisor.New(simulation.Config{ReadOnly: true, VirtualUID: 0, VirtualGID: 0, UnknownSyscall: simulation.UnknownSyscallPassthrough}) // a shell makes calls that the tables do not list
 	defer rt.Close()
-	result, err := rt.Run(context.Background(), binary)
+	result, err := rt.Run(context.Background(), binary, strings.Fields(os.Getenv(terminalArgsEnv))...)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "run:", err)
 		return 125
@@ -187,5 +284,47 @@ int main(void) {
 `)
 	if exit != 0 || !strings.Contains(output, "ok\r\n") {
 		t.Errorf("the guest with a terminal ended %d, and said:\n%s", exit, output)
+	}
+}
+
+// An interactive shell in a terminal has job control, which is what its terminal's process groups are for: it makes a job in the background, brings it to the foreground, stops it by the terminal's stop key (which the terminal sends to the group that is in the foreground, and only if the shell gave the terminal to the job by the guest's number for the group), puts it back in the background, and ends it; and it does not say that it has none.
+func TestInteractiveBashHasJobControl(t *testing.T) {
+	if binary := os.Getenv(terminalGuestEnv); binary != "" { // the helper: this process has the terminal, and runs the shell
+		helperExit = runTerminalGuest(binary)
+		return
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	bash, _ = filepath.EvalSymlinks(bash)
+	supervisable.Require(t, bash)
+	tm := startTerminal(t, "TestInteractiveBashHasJobControl", bash, "--norc", "--noprofile", "-i")
+	tm.expect("# ")                    // the prompt that a shell of a root has, whichever version it is
+	tm.send("PS1='READY$((1+1))> '\n") // the same prompt, in a form that its own echo is not
+	tm.expect("READY2> ")
+	tm.send("sleep 60 &\n")
+	tm.expect("[1] ")
+	tm.expect("READY2> ")
+	tm.send("jobs\n")
+	tm.expect("Running")
+	tm.expect("READY2> ")
+	tm.send("fg\n")
+	tm.expect("sleep 60")
+	tm.sendUntil("\x1a", "Stopped") // the stop key, which the terminal turns into SIGTSTP for the group in the foreground
+	tm.expect("READY2> ")
+	tm.send("bg\n")
+	tm.expect("sleep 60 &")
+	tm.expect("READY2> ")
+	tm.send("kill %1\n")
+	tm.expect("Terminated")
+	tm.expect("READY2> ")
+	tm.send("exit\n")
+	output, exit := tm.finish()
+	if exit != 0 {
+		t.Errorf("the shell ended %d, and said:\n%s", exit, output)
+	}
+	if strings.Contains(output, "no job control") {
+		t.Errorf("the shell says it has no job control:\n%s", output)
 	}
 }
