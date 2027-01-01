@@ -140,6 +140,10 @@ int main(void) {
 	FAILS(39, open("/proc/1/task/2/status", O_RDONLY), ENOENT);
 	FAILS(40, open("/proc/SUPERVISOR", O_RDONLY | O_DIRECTORY), ENOENT);
 
+	/* the groups of the host are no groups of the guest's: it is at the root of the only hierarchy */
+	CHECK(47, slurp("/proc/self/cgroup", st, sizeof st) > 0 && !strcmp(st, "0::/\n"));
+	CHECK(48, slurp("/proc/1/task/1/cgroup", st, sizeof st) > 0 && !strcmp(st, "0::/\n"));
+
 	/* owned by the task's effective identity, read-only */
 	CHECK(41, stat("/proc/1", &sb) == 0 && S_ISDIR(sb.st_mode) && sb.st_uid == geteuid() && sb.st_gid == getegid());
 	CHECK(42, stat("/proc/self/status", &sb) == 0 && S_ISREG(sb.st_mode) && (sb.st_mode & 0777) == 0444 && sb.st_uid == geteuid());

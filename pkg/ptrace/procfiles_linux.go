@@ -58,6 +58,8 @@ func (s *supervisor) procFileData(ctx *simulation.SyscallCtx, f *vfs.ProcFile) (
 	task := target.ProcTask()
 	task.Running = target == ctx.Process // the reader is running, whatever the host says of a task that the supervisor has stopped to answer
 	switch f.Name {                      // the mounts are the simulation's, and nothing of the host's
+	case "cgroup":
+		return proc.Cgroup(), 0
 	case "mounts":
 		return proc.Mounts(s.mountTable(ctx.Sim, target)), 0
 	case "mountinfo":

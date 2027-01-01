@@ -305,3 +305,14 @@ func TestMapPath(t *testing.T) {
 		}
 	}
 }
+
+// The cgroup of a task is at the root of the one hierarchy, whatever the host's says, and is made without reading the host's file.
+func TestCgroupOfATask(t *testing.T) {
+	sim, parent := newTestProc(t, os.Getpid())
+	s := &supervisor{sim: sim}
+	ctx := socksCtx(sim, parent, 0)
+	f := &vfs.ProcFile{Name: "cgroup", Path: "/proc/0/cgroup", Task: vfs.ProcTask{ID: int(parent.VirtualTID())}} // a path that the host has no file at
+	if got, errno := s.procFileData(ctx, f); errno != 0 || string(got) != "0::/\n" {
+		t.Errorf("cgroup = %q, %d, want the root of the unified hierarchy", got, errno)
+	}
+}

@@ -169,6 +169,9 @@ func buildVFS(cfg Config, caps RuntimeCaps, host backendHost) (*vfs.VirtualFS, e
 	for _, pm := range procMounts {
 		for _, name := range vfs.ProcReadOnly {
 			src := "/proc/" + name
+			if _, ok := byDst[pm.Target+"/"+name]; ok { // the user mounted something there, which is theirs
+				continue
+			}
 			if _, err := os.Stat(src); err != nil { // coverage exception: a host that has not got one of these directories is none that a test can make
 				continue
 			}

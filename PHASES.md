@@ -381,8 +381,8 @@ Implementation -- see DESIGN.md for full specification:
 - PTY allocation (per-devpts-instance counter, `posix_openpt`, routing via devpts mount scan): §/sys and /dev Virtualization
 - `/proc/self/status`, `/proc/self/mountinfo`, `/proc/PID/maps` path-rewriting: §/proc Virtualization
 - Until `/proc` is synthesized, exposing the host's inside a private root is not confinement: its magic links (`/proc/self/root`, and any process's `root`, `cwd`, and `fd`) lead back to the host.  Also owed here: `/proc/PID/exe` of other processes, `/proc/self/cwd` after a `chdir`, `cmdline` of a program run through a guest loader, and the host path in `AT_EXECFN`: §/proc Virtualization
-- Refusing user mounts at `/proc` and `/sys` once simulacra's own filesystems are there (until then, binding the host's `/proc` is the only way to have one in a private root): §Virtual Filesystem
-- `/proc/self/cgroup` placeholder (Phase 6: return minimal cgroup stub; full paths Phase 7): §Cgroup Virtualization.  cgroupV1HierarchyIDs canonical table MUST be consistent between `/proc/self/cgroup` and `/proc/self/mountinfo`.
+- When a guest's own binds are served, keeping a bind over the supervisor's `/proc` or `/sys` refused to it (the operator's `--mount` there is the operator's, and is not refused): §Virtual Filesystem
+- `/proc/self/cgroup` placeholder (built: `0::/`; full paths Phase 7): §Cgroup Virtualization.  cgroupV1HierarchyIDs canonical table MUST be consistent between `/proc/self/cgroup` and `/proc/self/mountinfo`.
 - `gethostname()`/`sethostname()`: §Kernel Version Virtualization
 
 **Test coverage targets:**

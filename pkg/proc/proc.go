@@ -256,3 +256,6 @@ func Maps(host []byte, translate func(path string) string) []byte {
 	}
 	return out
 }
+
+// Cgroup is the file `cgroup` of a task: the one hierarchy of the unified kind, at its root.  The host's says where in the host's tree the supervisor runs, which is no tree of the guest's; the groups that a guest can make are another phase's.
+func Cgroup() []byte { return []byte("0::/\n") }

@@ -225,3 +225,9 @@ func TestMaps(t *testing.T) {
 		t.Error("an empty file is empty")
 	}
 }
+
+func TestCgroup(t *testing.T) {
+	if got := string(Cgroup()); got != "0::/\n" {
+		t.Errorf("cgroup = %q", got)
+	}
+}

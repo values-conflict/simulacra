@@ -113,16 +113,6 @@ func TestProcIsAMountOfTheHostsUnlessTheUserMadeOne(t *testing.T) {
 		t.Errorf("mount of /proc = %+v, want the supervisor's", m)
 	}
 
-	mine := t.TempDir()
-	v2, err := BuildVFS(asHost(Config{Mounts: []MountSpec{BindMount(mine, "/proc")}}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer v2.Close() //nolint:errcheck
-	if m := v2.MountForPath("/proc/x"); m == nil || m.FSType != vfs.FSTypeBind {
-		t.Errorf("mount of /proc that the user made = %+v, want theirs", m)
-	}
-
 	v3, err := BuildVFS(asHost(Config{Mounts: []MountSpec{BindMount("/proc", "/proc").RO()}}))
 	if err != nil {
 		t.Fatal(err)
@@ -177,13 +167,71 @@ func TestProcHasTheReadOnlyMountsOfAContainer(t *testing.T) {
 		}
 	}
 
-	other, err := BuildVFS(asHost(Config{Mounts: []MountSpec{BindMount(t.TempDir(), "/proc")}}))
+}
+
+// The user's own mounts at /proc and below it are theirs: a directory at /proc is the whole of it (and has none of the supervisor's read-only mounts below it, which are for the host's /proc), a tmpfs or a directory below it is an ordinary mount, and one at a directory that would have a read-only mount of the supervisor's instead of it is the user's and not the supervisor's, while its neighbours have theirs.
+func TestMountsAtAndBelowProcAreTheUsers(t *testing.T) {
+	dir := t.TempDir()
+
+	v, err := BuildVFS(asHost(Config{Mounts: []MountSpec{BindMount(dir, "/proc")}}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer other.Close() //nolint:errcheck
-	if m := other.MountForPath("/proc/sys/x"); m == nil || m.Target != "/proc" || m.FSType != vfs.FSTypeBind {
-		t.Errorf("mount below a /proc of the user's = %+v, want the user's own", m)
+	defer v.Close() //nolint:errcheck
+	if m := v.MountForPath("/proc/sys/kernel"); m == nil || m.Target != "/proc" || m.FSType != vfs.FSTypeBind {
+		t.Errorf("mount of /proc that the user made = %+v, want theirs alone", m)
+	}
+
+	below, err := BuildVFS(asHost(Config{Mounts: []MountSpec{TmpfsMount("/proc/acpi"), BindMount(dir, "/proc/extra"), BindMount(dir, "/proc/sys").RW()}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer below.Close() //nolint:errcheck
+	if m := below.MountForPath("/proc/acpi/x"); m == nil || m.Target != "/proc/acpi" || m.FSType != vfs.FSTypeTmpfs {
+		t.Errorf("tmpfs at /proc/acpi = %+v", m)
+	}
+	if m := below.MountForPath("/proc/extra/x"); m == nil || m.Target != "/proc/extra" || m.FSType != vfs.FSTypeBind {
+		t.Errorf("directory at /proc/extra = %+v", m)
+	}
+	if m := below.MountForPath("/proc/sys/kernel/hostname"); m == nil || m.Target != "/proc/sys" || m.FSType != vfs.FSTypeBind || m.ProcBelow != "" || m.WritableIndex() < 0 {
+		t.Errorf("directory of the user's at /proc/sys = %+v, want theirs and not the supervisor's read-only one", m)
+	}
+	for _, name := range []string{"irq", "bus", "fs"} {
+		if _, err := os.Stat("/proc/" + name); err != nil {
+			continue
+		}
+		if m := below.MountForPath("/proc/" + name + "/x"); m == nil || m.FSType != vfs.FSTypeProc || !m.ReadOnly {
+			t.Errorf("/proc/%s = %+v, want the supervisor's read-only mount: the user's mounts are elsewhere", name, m)
+		}
+	}
+	if m := below.MountForPath("/proc/self/status"); m == nil || m.Target != "/proc" || m.FSType != vfs.FSTypeProc {
+		t.Errorf("/proc with mounts below it = %+v, want the host's, served", m)
+	}
+
+	// deeper than a directory of the supervisor's is the user's, and the rest of it is still the supervisor's
+	deeper, err := BuildVFS(asHost(Config{Mounts: []MountSpec{TmpfsMount("/proc/sys/kernel")}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deeper.Close() //nolint:errcheck
+	if m := deeper.MountForPath("/proc/sys/kernel/hostname"); m == nil || m.Target != "/proc/sys/kernel" || m.FSType != vfs.FSTypeTmpfs {
+		t.Errorf("tmpfs at /proc/sys/kernel = %+v", m)
+	}
+	if m := deeper.MountForPath("/proc/sys/vm"); m == nil || m.Target != "/proc/sys" || m.FSType != vfs.FSTypeProc || !m.ReadOnly {
+		t.Errorf("/proc/sys beside it = %+v, want the supervisor's read-only mount", m)
+	}
+
+	// the host's /proc wherever it is bound is treated as the supervisor's own
+	for _, at := range []string{"/proc", "/elsewhere/proc"} {
+		w, err := BuildVFS(asHost(Config{Mounts: []MountSpec{BindMount("/proc", at).RO()}}))
+		if err != nil {
+			t.Errorf("host /proc at %s: %v", at, err)
+			continue
+		}
+		if m := w.MountForPath(at + "/self/status"); m == nil || m.FSType != vfs.FSTypeProc {
+			t.Errorf("host /proc at %s = %+v, want it served", at, m)
+		}
+		w.Close() //nolint:errcheck
 	}
 }
 

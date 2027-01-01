@@ -157,6 +157,21 @@ int main(int argc, char **argv) {
 	yes("fd-link-is-the-number", held >= 0 && (n = readlink(path, link, sizeof link - 1)) > 0 && (link[n] = 0, !strcmp(link, want)));
 	close(held);
 
+	/* the control groups: a line each of the form the kernel writes, a number, the controllers, and a path */
+	{
+		FILE *f = fopen("/proc/self/cgroup", "r");
+		char line[1024];
+		int lines = 0, whole = 0;
+		while (f && fgets(line, sizeof line, f)) {
+			int hierarchy;
+			char controllers[256], where[512];
+			lines++;
+			if (sscanf(line, "%d:%255[^:]:%511s", &hierarchy, controllers, where) == 3 || sscanf(line, "%d::%511s", &hierarchy, where) == 2) whole++;
+		}
+		if (f) fclose(f);
+		yes("cgroup-lines", lines > 0 && whole == lines);
+	}
+
 	/* what is mapped is named as the program's own path is: the program is among the files mapped, by the name that its link gives */
 	{
 		char exe[512];
