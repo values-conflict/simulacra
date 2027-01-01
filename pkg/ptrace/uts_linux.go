@@ -38,7 +38,7 @@ func (s *supervisor) handleUname(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 			}{utsMachine, machine})
 		}
 		for _, f := range fields {
-			if err := s.writeMem(hostPID, buf+uintptr(f.offset), utsField(f.value)); err != nil { // coverage exception: the kernel has just written the answer there, so that only a guest that unmaps it in the moment between (another thread of it) fails the write
+			if err := s.writeMem(hostPID, buf+uintptr(f.offset), utsField(f.value)); err != nil { // the kernel has just written the answer there, so that only a guest that unmaps it in the moment between (another thread of it) fails the write
 				slog.Debug("uname: writing a field of the answer", "pid", hostPID, "err", err)
 				return
 			}

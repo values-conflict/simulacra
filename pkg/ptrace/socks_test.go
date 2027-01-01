@@ -264,7 +264,7 @@ func TestSocksFlockPIDOffset(t *testing.T) {
 	}
 }
 
-// A field that names a task is made real by writing it into the guest's memory for the call, and when that cannot be done the call is EFAULT; a number that is no task of the simulation is ESRCH, except for capset, which refuses every task but the caller.
+// A field that names a task is made real by writing it into the guest's memory for the call, and when that cannot be done the call is EFAULT; a number that is no task of the simulation is ESRCH.
 func TestSocksSubstituteFieldWhereMemoryFails(t *testing.T) {
 	sim, proc := newTestProc(t, os.Getpid())
 	s := &supervisor{sim: sim}
@@ -275,28 +275,18 @@ func TestSocksSubstituteFieldWhereMemoryFails(t *testing.T) {
 		}
 	}
 	// the caller's own number, which is a task of the simulation, in memory that cannot be written
-	ctx := socksCtx(sim, proc, unix.SYS_CAPGET, 100)
+	ctx := socksCtx(sim, proc, unix.SYS_FCNTL, 100)
 	ctx.ReadMem = field(int32(proc.VirtualPID()))
-	s.handleCapability(ctx, &ptraceRegs{})
+	s.substituteField(ctx, &ptraceRegs{}, 104)
 	if got := socksAnswered(t, ctx); got != -int64(syscall.EFAULT) {
 		t.Errorf("a field that cannot be written = %d, want EFAULT", got)
 	}
 	// a number that is no task
-	ctx = socksCtx(sim, proc, unix.SYS_CAPGET, 100)
+	ctx = socksCtx(sim, proc, unix.SYS_FCNTL, 100)
 	ctx.ReadMem = field(123456789)
-	s.handleCapability(ctx, &ptraceRegs{})
+	s.substituteField(ctx, &ptraceRegs{}, 104)
 	if got := socksAnswered(t, ctx); got != -int64(syscall.ESRCH) {
-		t.Errorf("capget of no task = %d, want ESRCH", got)
-	}
-	// which capset leaves to the kernel, that refuses it as it refuses every task but the caller
-	var written []byte
-	ctx.Thread.HasPendingRaxRewrite = false
-	ctx = socksCtx(sim, proc, unix.SYS_CAPSET, 100)
-	ctx.ReadMem = field(123456789)
-	ctx.WriteMem = func(_ uintptr, buf []byte) error { written = append([]byte(nil), buf...); return nil }
-	s.handleCapability(ctx, &ptraceRegs{})
-	if ctx.Thread.HasPendingRaxRewrite || len(written) != 4 || int32(binary.LittleEndian.Uint32(written)) != noSuchPID {
-		t.Errorf("capset of no task left %v for the kernel, and was answered: %t", written, ctx.Thread.HasPendingRaxRewrite)
+		t.Errorf("a field that names no task = %d, want ESRCH", got)
 	}
 	// a timer for a thread, in memory that cannot be written
 	event := make([]byte, 20)

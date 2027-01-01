@@ -189,6 +189,8 @@ type runFlags struct {
 	hostname     string
 	unameMachine string
 
+	capAdd, capDrop []string
+
 	tmpfsBackend string
 
 	cpuProfile string
@@ -216,6 +218,8 @@ func (f *runFlags) register(flags *pflag.FlagSet) {
 	flags.BoolVar(&f.inMemory, "in-memory", false, "make the guest's tree writable in memory: a tmpfs over every other layer of /, which what the guest makes goes to, and which nothing of leaves the process")
 	flags.BoolVar(&f.readOnly, "read-only", false, "make the guest's tree read-only, the host's own files too: a change is refused with EROFS (without it, a bare run changes the host's files)")
 	flags.StringVarP(&f.workdir, "workdir", "w", "", "guest initial working directory (virtual path; resolved through the VFS)")
+	flags.StringArrayVar(&f.capAdd, "cap-add", nil, "give the guest's initial process a capability that it would not have: a name with or without CAP_, in either case, or ALL (repeatable).  A virtual root has every capability, and any other user has none, so this is for the second")
+	flags.StringArrayVar(&f.capDrop, "cap-drop", nil, "take a capability from the guest's initial process, as --cap-add gives one (repeatable; ALL is every capability, which --cap-add then restores some of)")
 	flags.StringVar(&f.hostname, "hostname", "", "the guest's host name, as uname and sethostname see it (default: the host's own, as it is when the guest asks; at most 64 bytes)")
 	flags.StringVar(&f.unameMachine, "uname-machine", "", "the machine that uname reports, as uname -m prints it (default: the kernel's answer, the host's machine; at most 64 bytes).  It is a string and no more: it does not make the guest run as another architecture")
 	flags.StringVar(&f.tmpfsBackend, "tmpfs-backend", "auto",
@@ -449,6 +453,7 @@ func (f *runFlags) apply(cfg *simulation.Config, host []string) error {
 
 	cfg.InMemory = f.inMemory
 	cfg.Hostname, cfg.UnameMachine = f.hostname, f.unameMachine
+	cfg.CapAdd, cfg.CapDrop = f.capAdd, f.capDrop
 
 	// the default identity is the host's own, as every default of a run is the host's (the kernel version, the hostname, the clock, the tree) and a flag is a departure from it
 	if f.user != "" {

@@ -176,6 +176,34 @@ func TestHostnameAndUnameMachineFlags(t *testing.T) {
 	}
 }
 
+// The capability flags are repeatable and reach the configuration as they were given, which is where their names are checked, and a run whose flags conflict does not start.
+func TestCapabilityFlags(t *testing.T) {
+	var f runFlags
+	flags := pflag.NewFlagSet("run", pflag.ContinueOnError)
+	f.register(flags)
+	var cfg simulation.Config
+	if err := flags.Parse([]string{"--cap-drop", "ALL", "--cap-add", "net_admin", "--cap-add", "CAP_CHOWN"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.apply(&cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cfg.CapAdd, []string{"net_admin", "CAP_CHOWN"}) || !slices.Equal(cfg.CapDrop, []string{"ALL"}) {
+		t.Errorf("added %q and dropped %q", cfg.CapAdd, cfg.CapDrop)
+	}
+	if sim, err := simulation.NewSimulation(cfg); err != nil {
+		t.Errorf("a configuration that drops every capability and adds two was refused: %v", err)
+	} else {
+		sim.Close()
+	}
+
+	cfg.CapDrop = []string{"chown"}
+	if sim, err := simulation.NewSimulation(cfg); err == nil {
+		sim.Close()
+		t.Error("a capability that is added and dropped was taken")
+	}
+}
+
 func TestRunFlags(t *testing.T) {
 	host := []string{"HOME=/h", "TERM=t"}
 	tests := []struct {

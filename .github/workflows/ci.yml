@@ -269,6 +269,9 @@ jobs:
           # Phase 6 (the UTS namespace): the host name and the machine that uname tells are the simulation's, which the host's are not
           [ "$(/tmp/simulacra run --hostname spoon --uname-machine aarch64 uname -n -m 2>/dev/null)" = 'spoon aarch64' ]
 
+          # Phase 6 (capabilities): what a guest reads of its capabilities is the simulation's, which the runner's are not (setpriv reads the inheritable set by capget, and says none for the runner's user)
+          [ "$(/tmp/simulacra run --user 0:0 --in-memory --cap-drop ALL --cap-add NET_RAW setpriv --dump 2>/dev/null | grep '^Inheritable')" = 'Inheritable capabilities: net_raw' ]
+
           # Phase 2 (VFS): --root confines the guest, so a command that is only on the host is not found
           mkdir -p /tmp/empty-root
           rc=0

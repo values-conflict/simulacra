@@ -39,6 +39,10 @@ type Config struct {
 	Hostname   string
 	Domainname string
 
+	// CapAdd and CapDrop are the capabilities (names, as `--cap-add` and `--cap-drop` take them: with or without CAP_, in either case, and ALL for every one) that the initial process has more or less of than a default one, which is every capability for virtual root and none, with a full bounding set, for any other user.  They are errors if a name is not a capability, if one is in both, or if one is given with ALL for the same flag, which says it already.
+	CapAdd  []string
+	CapDrop []string
+
 	// UnameMachine is the machine field in uname responses.  An empty string leaves what the kernel says of the guest, which is the host's machine, or the 32-bit one that a 32-bit program of a 64-bit ARM host is given (`armv8l`).  At most [UTSNameMax] bytes, with no NUL.
 	UnameMachine string
 

@@ -206,6 +206,9 @@ type SharedCreds struct {
 
 	// VirtualGroups is the supplementary group set (getgroups), kept sorted as the kernel keeps it.  Seeded from Config.SupplementaryGroups at simulation start, and changed by setgroups.
 	VirtualGroups []uint32
+
+	// VirtualCaps are the capability sets, which the process's threads share as they share the identity (libcap makes a change in every thread of a process, and the kernel's own is a thread's).  Seeded from [CapabilitiesFor] at simulation start, and changed by capset and prctl.
+	VirtualCaps Capabilities
 }
 
 // clone returns an independent copy of the credentials (a new thread group).
@@ -218,6 +221,7 @@ func (c *SharedCreds) clone() *SharedCreds {
 		VirtualRUID: s.RUID, VirtualEUID: s.EUID, VirtualSUID: s.SUID, VirtualFsUID: s.FsUID,
 		VirtualRGID: s.RGID, VirtualEGID: s.EGID, VirtualSGID: s.SGID, VirtualFsGID: s.FsGID,
 		VirtualGroups: s.Groups, // a reference-typed field added to SharedCreds needs its own copy here
+		VirtualCaps:   s.Caps,
 	}
 }
 

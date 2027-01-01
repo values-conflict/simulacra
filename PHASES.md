@@ -354,7 +354,7 @@ Implementation -- see DESIGN.md for full specification:
 
 **Goal:** `simulacra run --user 0:0 bash` works interactively.
 
-**Status:** begun: the UTS namespace (`--hostname`, `--uname-machine`, virtual `uname`, `sethostname` and `setdomainname`, `clone` and `unshare` with `CLONE_NEWUTS`), as built in DESIGN.md, "Hostname and domain name".  Not yet: `setns` into one (it needs `/proc/PID/ns/uts`) and the rest of this list, of which the synthetic `/proc`, the capabilities and the PTYs are the largest.
+**Status:** begun: the UTS namespace (`--hostname`, `--uname-machine`, virtual `uname`, `sethostname` and `setdomainname`, `clone` and `unshare` with `CLONE_NEWUTS`), as built in DESIGN.md, "Hostname and domain name"; and the capability sets (`--cap-add`, `--cap-drop`, `capget`, `capset`, the bounding set of `prctl`), as built in DESIGN.md, "`--cap-add` / `--cap-drop` flags".  Not yet: `setns` into a UTS namespace (it needs `/proc/PID/ns/uts`); the checks that ask a capability and not `EUID == 0`; the changes of the sets by `setuid` and `execve` (and file capabilities), `--no-new-privileges`, the ambient set, `PR_SET_KEEPCAPS` and `PR_SET_SECUREBITS`; and the rest of this list, of which the synthetic `/proc` and the PTYs are the largest.
 
 **Outer-seccomp caveat (vanilla `docker run`):** `sethostname`, `mount`, `umount`, `unshare`, and `setns` are blocked by Moby's default seccomp profile with ERRNO before USER_NOTIF fires.  Interactive bash works fine; bash scripts calling `hostname -b` or `mount` will fail in vanilla mode.  Requires `--security-opt seccomp=<(simulacra operator seccomp-profile)` or `--security-opt seccomp=unconfined` for full Phase 6 syscall coverage.
 

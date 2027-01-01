@@ -15,9 +15,8 @@ import (
 
 // offsets of the PID field within the structures that carry one (amd64)
 const (
-	capHeaderPID = 4  // struct __user_cap_header_struct
-	ownerExPID   = 4  // struct f_owner_ex
-	flockPID     = 24 // struct flock
+	ownerExPID = 4  // struct f_owner_ex
+	flockPID   = 24 // struct flock
 )
 
 // the lock queries, by the numbers the kernel has for them: x/sys's F_GETLK is not one of them on a 32-bit build, where it is the 64-bit-offset query that those builds' C libraries make (12), so the names here are the kernel's
@@ -64,9 +63,6 @@ func (s *supervisor) substituteField(ctx *simulation.SyscallCtx, regs *ptraceReg
 		return
 	}
 	hostID, ok := s.targetTask(simulation.VirtualPID(id))
-	if !ok && ctx.Nr == unix.SYS_CAPSET {
-		hostID, ok = noSuchPID, true // capset refuses a task that is not the caller (EPERM) before it looks for one, so that a number that is none is refused as one that is
-	}
 	if !ok {
 		s.intercept(ctx.Thread, regs, negErrno(syscall.ESRCH))
 		return
@@ -74,11 +70,6 @@ func (s *supervisor) substituteField(ctx *simulation.SyscallCtx, regs *ptraceReg
 	if err := rewriteMem(ctx, addr, binary.LittleEndian.AppendUint32(nil, uint32(hostID))); err != nil {
 		s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT))
 	}
-}
-
-// handleCapability translates the PID in the header of capget(2) and capset(2).
-func (s *supervisor) handleCapability(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
-	s.substituteField(ctx, regs, ctx.Args[0]+capHeaderPID)
 }
 
 // handleFcntlPIDs serves the fcntl commands that name or report a task, returning false for every other command.  Process group owners are refused until phase 6 virtualizes groups: the host's reach processes outside the simulation.

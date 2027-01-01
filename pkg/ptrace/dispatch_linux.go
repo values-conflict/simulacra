@@ -67,8 +67,6 @@ func init() {
 		ctx.Thread.PendingSiginfo = ctx.Args[1] // collected signals never reach a delivery stop
 	}, unix.SYS_RT_SIGTIMEDWAIT) // the siginfo it fills is read at the exit stop in the ABI's layout
 
-	serve(allABIs, (*supervisor).handleCapability, unix.SYS_CAPGET, unix.SYS_CAPSET) // the header and data structures have one layout
-
 	// the socket calls read their addresses and message headers through the ABI (msgLayout), and a 32-bit socketcall is unpacked into them
 	serve(allABIs, func(s *supervisor, ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		if !isSocket(ctx.HostPID, ctx.Args[0]) {
@@ -166,6 +164,8 @@ func init() {
 	serve(allABIs, (*supervisor).handleUnshare, unix.SYS_UNSHARE)
 	serve(allABIs, (*supervisor).handleSetns, unix.SYS_SETNS)
 	serve(allABIs, (*supervisor).handleUname, unix.SYS_UNAME)
+	serve(allABIs, (*supervisor).handleCapget, unix.SYS_CAPGET)
+	serve(allABIs, (*supervisor).handleCapset, unix.SYS_CAPSET)
 	serve(allABIs, (*supervisor).handleSethostname, unix.SYS_SETHOSTNAME)
 	serve(allABIs, (*supervisor).handleSetdomainname, unix.SYS_SETDOMAINNAME)
 

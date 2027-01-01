@@ -18,6 +18,7 @@ type Credentials struct {
 	RUID, EUID, SUID, FsUID uint32
 	RGID, EGID, SGID, FsGID uint32
 	Groups                  []uint32 // supplementary groups, in the order getgroups(2) lists them
+	Caps                    Capabilities
 }
 
 // Snapshot returns the identity as it is now.
@@ -28,6 +29,7 @@ func (c *SharedCreds) Snapshot() Credentials {
 		RUID: c.VirtualRUID, EUID: c.VirtualEUID, SUID: c.VirtualSUID, FsUID: c.VirtualFsUID,
 		RGID: c.VirtualRGID, EGID: c.VirtualEGID, SGID: c.VirtualSGID, FsGID: c.VirtualFsGID,
 		Groups: slices.Clone(c.VirtualGroups),
+		Caps:   c.VirtualCaps,
 	}
 }
 

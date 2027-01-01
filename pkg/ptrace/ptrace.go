@@ -308,6 +308,7 @@ func (s *supervisor) runTPtrace(ctx context.Context, binary string, args []strin
 		VirtualFsUID:  s.sim.VirtualUID,
 		VirtualFsGID:  s.sim.VirtualGID,
 		VirtualGroups: s.sim.SupplementaryGroups, // getgroups reflects Config.SupplementaryGroups
+		VirtualCaps:   s.sim.InitialCaps,
 	}
 	proc := simulation.NewProcess(hostPID, hostPID, vpid, s.sim.RootPIDNS, initRlimits, initCreds)
 	proc.SetCWD(virtualCWD)
@@ -694,7 +695,7 @@ func (s *supervisor) handleBootstrap(hostPID int, proc *simulation.Process, thre
 		thread.BootstrapComplete = true
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
 
-	default: // coverage exception: the first stop of a task that the supervisor traces is a trap or a stop, and a stop that is neither is one that is let go on, with a word of it
+	default: // coverage exception: the first stop of a task that the supervisor traces is a trap or a stop, and a stop that is neither (a signal that reaches the task before its first trap, which a run has now and then, and no test can make) is one that is let go on, with a word of it
 		slog.Warn("unexpected bootstrap stop", "pid", hostPID, "sig", sig)
 		thread.BootstrapComplete = true
 		s.ptraceSyscall(hostPID, 0) //nolint:errcheck
@@ -1072,6 +1073,9 @@ func (s *supervisor) handlePrctl(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 		}
 		s.intercept(ctx.Thread, regs, 0)
 		ctx.Thread.StageWrite(ctx.Args[1], binary.LittleEndian.AppendUint32(nil, v))
+
+	case unix.PR_CAPBSET_READ, unix.PR_CAPBSET_DROP:
+		s.handleCapbset(ctx, regs, int(int32(ctx.Args[0])))
 
 	default:
 		// other prctl operations: passthrough

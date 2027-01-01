@@ -231,6 +231,9 @@ type Simulation struct {
 	// KernelVer is the virtual kernel version returned by uname. Read-only after init.
 	KernelVer KernelVersion
 
+	// InitialCaps are the capabilities of the initial guest process, as [Config.CapAdd] and [Config.CapDrop] and the virtual identity made them. Read-only after init.
+	InitialCaps Capabilities
+
 	// UnameMachine is the machine field in uname responses. Read-only after init. An empty string leaves what the kernel says (Config.UnameMachine).
 	UnameMachine string
 
@@ -287,6 +290,10 @@ func NewSimulation(cfg Config) (*Simulation, error) {
 			return nil, &invalidOptionError{msg: fmt.Sprintf("the %s must be at most %d bytes, with no NUL: %q", name.what, UTSNameMax, name.value)}
 		}
 	}
+	initialCaps, err := CapabilitiesFor(cfg.VirtualUID == 0, cfg.CapAdd, cfg.CapDrop)
+	if err != nil {
+		return nil, &invalidOptionError{msg: err.Error()}
+	}
 	caps := runtimeCaps(cfg)
 	vfs, err := buildVFS(cfg, caps, osBackendHost())
 	if err != nil {
@@ -305,6 +312,7 @@ func NewSimulation(cfg Config) (*Simulation, error) {
 		requestedCgroupMode: cfg.CgroupMode,
 		KernelVer:           cfg.KernelVer,
 		UnameMachine:        cfg.UnameMachine,
+		InitialCaps:         initialCaps,
 		UnknownSyscall:      cfg.UnknownSyscall,
 		TimeMode:            cfg.TimeMode,
 		Plugins:             cfg.Plugins,
