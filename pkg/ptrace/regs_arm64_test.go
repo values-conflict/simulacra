@@ -109,3 +109,13 @@ func TestCompatResultRegister(t *testing.T) {
 		t.Errorf("a 64-bit task's result of 0xfffffffe = %d, want it untouched", got)
 	}
 }
+
+// The number of the call is in x8 for a 64-bit task and in r7 for an AArch32 one.
+func TestNumberRegister(t *testing.T) {
+	if got := numberRegister(false); got != 8 {
+		t.Errorf("numberRegister(false) = %d, want 8", got)
+	}
+	if got := numberRegister(true); got != regSyscall {
+		t.Errorf("numberRegister(true) = %d, want %d", got, regSyscall)
+	}
+}

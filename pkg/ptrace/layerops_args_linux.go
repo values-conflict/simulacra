@@ -141,11 +141,7 @@ func (s *supervisor) layerOpOf(ctx *simulation.SyscallCtx, regs *ptraceRegs, nr 
 		length := int64(a[1])
 		switch {
 		case narrowIs(regs, "truncate64"):
-			lo, hi := a[1], a[2]
-			if narrowPadsWideArgs { // the 64-bit argument starts at an even register
-				lo, hi = a[2], a[3]
-			}
-			length = int64(uint64(uint32(hi))<<32 | uint64(uint32(lo)))
+			length = int64(registerPair(a[:], 1, narrowPadsWideArgs))
 		case isNarrow(ctx):
 			length = int64(int32(a[1]))
 		}
@@ -442,4 +438,12 @@ func (s *supervisor) mutateLayerByDescriptor(ctx *simulation.SyscallCtx, regs *p
 		s.intercept(ctx.Thread, regs, negErrno(errno))
 	}
 	return handled
+}
+
+// registerPair is the 64-bit argument that a 32-bit ABI passes in the two registers from first, low half first.  An ABI that pads its wide arguments to an even register (pads: the ARM EABI does, and i386 does not) starts it at the next one where first is odd.
+func registerPair(a []uintptr, first int, pads bool) uint64 {
+	if pads && first%2 == 1 {
+		first++
+	}
+	return uint64(uint32(a[first+1]))<<32 | uint64(uint32(a[first]))
 }
