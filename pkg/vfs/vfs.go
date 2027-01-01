@@ -54,6 +54,9 @@ type Mount struct {
 
 	// DevFS is non-nil for FSTypeDevtmpfs mounts.  Shared across mount-namespace clones (do not deep-copy on unshare).
 	DevFS *DevFS
+
+	// ProcBelow is, for an FSTypeProc mount, where in the host's /proc the mount is the root of: "" for /proc itself (whose numbers are the guest's, and whose masked names are hidden), and the path of a directory that has a mount of its own ("/sys").
+	ProcBelow string
 }
 
 // ResidualFor returns the residual of layer i (nil if that layer has none).

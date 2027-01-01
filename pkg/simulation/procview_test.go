@@ -1,6 +1,7 @@
 package simulation
 
 import (
+	"os"
 	"slices"
 	"testing"
 
@@ -151,5 +152,37 @@ func TestProcViewLosesAThreadWhenItEnds(t *testing.T) {
 	}
 	if _, ok := view.Task(1); !ok {
 		t.Error("the process that a thread of it left is gone")
+	}
+}
+
+// The host's /proc is a mount with a read-only mount below it for each of the directories that a container's /proc has read-only, wherever the host's /proc is mounted; a /proc that the user made of something else has none.
+func TestProcHasTheReadOnlyMountsOfAContainer(t *testing.T) {
+	v, err := BuildVFS(asHost(Config{Mounts: []MountSpec{BindMount("/proc", "/elsewhere/proc").RO()}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close() //nolint:errcheck
+	for _, base := range []string{"/proc", "/elsewhere/proc"} {
+		if m := v.MountForPath(base + "/self/status"); m == nil || m.Target != base || m.ProcBelow != "" || m.FSType != vfs.FSTypeProc {
+			t.Errorf("mount of %s/self = %+v, want the host's /proc there", base, m)
+		}
+		for _, name := range vfs.ProcReadOnly {
+			if _, err := os.Stat("/proc/" + name); err != nil {
+				continue
+			}
+			m := v.MountForPath(base + "/" + name + "/inside")
+			if m == nil || m.Target != base+"/"+name || m.ProcBelow != "/"+name || m.FSType != vfs.FSTypeProc || !m.ReadOnly || m.WritableIndex() >= 0 {
+				t.Errorf("mount of %s/%s = %+v, want a read-only mount of its own", base, name, m)
+			}
+		}
+	}
+
+	other, err := BuildVFS(asHost(Config{Mounts: []MountSpec{BindMount(t.TempDir(), "/proc")}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close() //nolint:errcheck
+	if m := other.MountForPath("/proc/sys/x"); m == nil || m.Target != "/proc" || m.FSType != vfs.FSTypeBind {
+		t.Errorf("mount below a /proc of the user's = %+v, want the user's own", m)
 	}
 }

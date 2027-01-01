@@ -112,6 +112,7 @@ func buildVFS(cfg Config, caps RuntimeCaps, host backendHost) (*vfs.VirtualFS, e
 		byDst["/proc"] = &dstMounts{base: &MountSpec{Type: "bind", Source: "/proc", Destination: "/proc", Residual: ResidualModeOff}}
 	}
 
+	var procMounts []*vfs.Mount // the mounts of the host's /proc, each to have the read-only mounts below it that a container's /proc has
 	dsts := make([]string, 0, len(byDst))
 	for dst := range byDst {
 		dsts = append(dsts, dst)
@@ -160,8 +161,24 @@ func buildVFS(cfg Config, caps RuntimeCaps, host backendHost) (*vfs.VirtualFS, e
 		}
 		if len(specs) == 1 && specs[0].Type == "bind" && filepath.Clean(specs[0].Source) == "/proc" {
 			mount.FSType = vfs.FSTypeProc // the host's /proc, whose numbers are the host's: the guest's are its PID namespace's
+			procMounts = append(procMounts, mount)
 		}
 		v.AddMount(mount)
+	}
+
+	for _, pm := range procMounts {
+		for _, name := range vfs.ProcReadOnly {
+			src := "/proc/" + name
+			if _, err := os.Stat(src); err != nil { // coverage exception: a host that has not got one of these directories is none that a test can make
+				continue
+			}
+			layer, err := buildBindLayer(&MountSpec{Type: "bind", Source: src, Destination: pm.Target + "/" + name, Residual: ResidualModeOff}, true, false)
+			if err != nil { // coverage exception: the directory was seen a moment ago, and the host user may list what /proc lists
+				v.Close() //nolint:errcheck // what the layers built so far hold
+				return nil, fmt.Errorf("mount %s -> %s/%s: %w", src, pm.Target, name, err)
+			}
+			v.AddMount(&vfs.Mount{FSType: vfs.FSTypeProc, Target: pm.Target + "/" + name, ProcBelow: "/" + name, ReadOnly: true, NoSUID: true, NoExec: true, NoDev: true, SupervisorOwned: true, Layers: []vfs.Layer{layer}})
+		}
 	}
 
 	// the synthetic /dev is always present (devtmpfs defaults + guest-state table)

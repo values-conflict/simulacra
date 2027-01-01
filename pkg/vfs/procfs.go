@@ -115,17 +115,26 @@ func procFileOf(names []string, task *ProcTask) *ProcFile {
 	return nil
 }
 
-// procListing is the directory listing of the host's /proc, or of a task's "task" directory, with the tasks that the reader's PID namespace has in place of the host's: the numbers of the host's are dropped, and the virtual IDs are put in, as entries of directories the reader's tasks own.
+// procMasked are the names in /proc that a guest does not find: what a container's runtime covers with a file of nothing or a directory with none (the kernel's own memory, the keys of the host, the debugging files of its scheduler, its devices' directories, and the file that reboots the host), which a kernel that did not have them would answer ENOENT for.
+var procMasked = map[string]bool{
+	"acpi": true, "asound": true, "kcore": true, "keys": true, "latency_stats": true, "scsi": true,
+	"sched_debug": true, "sysrq-trigger": true, "timer_list": true, "timer_stats": true,
+}
+
+// ProcReadOnly are the directories of /proc that are read-only mounts of their own in a container, and are so here: a guest does not set what the host's kernel is (its parameters, its interrupts, its buses and its file systems), whatever the host lets the supervisor do.
+var ProcReadOnly = []string{"bus", "fs", "irq", "sys"}
+
+// procListing is the directory listing of the host's /proc, or of a task's "task" directory, for the reader: what is masked is left out, and where the reader has a PID namespace its tasks are in place of the host's (the numbers of the host's are dropped, and the virtual IDs put in, as entries of directories the reader's tasks own).
 func (v *VirtualFS) procListing(r *Resolved, entries []DirEntry, view ProcView) []DirEntry {
 	var ids []int
-	if r.Rel == "/" {
+	if view != nil && r.Rel == "/" {
 		ids = view.Groups()
-	} else if r.Proc != nil {
+	} else if view != nil && r.Proc != nil {
 		ids = view.Threads(r.Proc.Group)
 	}
 	out := make([]DirEntry, 0, len(entries)+len(ids))
 	for _, e := range entries {
-		if _, isTask := procNumber(e.Name); !isTask {
+		if _, isTask := procNumber(e.Name); (!isTask || view == nil) && !(r.Rel == "/" && procMasked[e.Name]) {
 			out = append(out, e)
 		}
 	}

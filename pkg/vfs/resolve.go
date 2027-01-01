@@ -340,7 +340,11 @@ func (v *VirtualFS) resolveLayers(m *Mount, rel, p string, opts ResolveOpts) (*R
 	parts := splitRel(rel)
 	names := parts // the names of the files in the layers: where the guest's numbers in /proc are its PID namespace's, they are the host's
 	var task *ProcTask
-	if m.FSType == FSTypeProc && opts.Self != nil && opts.Self.Procs != nil {
+	guestProc := m.FSType == FSTypeProc && m.ProcBelow == "" && opts.Self != nil // the guest's /proc itself, and not one of the directories below it that have a mount of their own
+	if guestProc && len(parts) > 0 && procMasked[parts[0]] {
+		return nil, "", syscall.ENOENT
+	}
+	if guestProc && opts.Self.Procs != nil {
 		var err error
 		if names, task, err = procWalk(parts, opts.Self.Procs); err != nil {
 			return nil, "", err
@@ -425,15 +429,19 @@ func procEntry(m *Mount, r *Resolved, names []string, task *ProcTask, opts Resol
 	if m.FSType != FSTypeProc || opts.Self == nil {
 		return
 	}
-	r.ProcFile = procFileOf(names, task)
+	r.ProcFile = procFileOf(append(splitRel(m.ProcBelow), names...), task) // the names of the system's files are by their path below /proc, where the mount is
+	if m.ProcBelow != "" {
+		return
+	}
+	r.ProcList = len(names) == 0 // what it lists is not all the host's, if only for what it hides
 	if opts.Self.Procs == nil {
 		return // the host's numbers are the guest's
 	}
 	if task != nil {
 		r.Proc = task
 		r.UID, r.GID = task.UID, task.GID // the kernel's owner of what is of a task is the task's effective identity
+		r.ProcList = r.ProcList || len(names) == 2 && names[1] == "task"
 	}
-	r.ProcList = len(names) == 0 || task != nil && len(names) == 2 && names[1] == "task"
 }
 
 // procMagicLink matches the host /proc symlinks whose text is a description rather than a path to follow.

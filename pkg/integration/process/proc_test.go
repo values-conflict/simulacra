@@ -380,3 +380,43 @@ int main(void) {
 }
 `)
 }
+
+// A guest does not set what the host's kernel is, and does not see what a container's runtime covers: /proc/sys and the directories below it are read-only, whatever the supervisor's own user may write; the kernel's memory, its keys, the file that reboots the host and the like are not there; and what is the guest's own to set (the name of its task, its score for the kernel's memory killer) it still sets.
+func TestProcIsReadOnlyAndMasked(t *testing.T) {
+	// the test guests are made read-only, and /proc is asked to be written, as a run that changes things is
+	runCGuestIn(t, simulation.Config{VirtualUID: 0, VirtualGID: 0, Mounts: []simulation.MountSpec{simulation.BindMount("/proc", "/proc").RW()}}, procHelpers+`
+int main(void) {
+	char text[256];
+	struct stat sb;
+
+	FAILS(1, open("/proc/sys/kernel/hostname", O_WRONLY), EROFS);
+	FAILS(2, open("/proc/sys/kernel/osrelease", O_WRONLY | O_TRUNC), EROFS);
+	FAILS(3, mkdir("/proc/sys/kernel/x", 0755), EROFS);
+	FAILS(4, chmod("/proc/sys/kernel/osrelease", 0600), EROFS);
+	FAILS(5, unlink("/proc/sys/kernel/osrelease"), EROFS);
+	FAILS(6, rename("/proc/sys/kernel/osrelease", "/proc/sys/kernel/x"), EROFS);
+	CHECK(7, slurp("/proc/sys/kernel/osrelease", text, sizeof text) > 0);
+
+	const char *masked[] = {"kcore", "keys", "sysrq-trigger", "timer_list", "sched_debug", "latency_stats", "acpi", "scsi", "asound", "timer_stats"};
+	for (int i = 0; i < (int)(sizeof masked / sizeof *masked); i++) {
+		char path[64];
+		snprintf(path, sizeof path, "/proc/%s", masked[i]);
+		FAILS(10 + i, open(path, O_RDONLY), ENOENT);
+		FAILS(30 + i, stat(path, &sb), ENOENT);
+		CHECK(50 + i, !names("/proc", masked[i]));
+	}
+	CHECK(70, names("/proc", "sys") && names("/proc", "self") && names("/proc", "uptime"));
+
+	/* what is of the guest's own to set, it sets: the name of the task, and its score for the memory killer */
+	int fd = open("/proc/self/comm", O_WRONLY);
+	CHECK(71, fd >= 0 && write(fd, "renamed", 7) == 7);
+	close(fd);
+	CHECK(72, slurp("/proc/self/comm", text, sizeof text) > 0 && !strcmp(text, "renamed\n"));
+	fd = open("/proc/self/oom_score_adj", O_WRONLY);
+	CHECK(73, fd >= 0 && write(fd, "100", 3) == 3);
+	close(fd);
+	CHECK(74, slurp("/proc/self/oom_score_adj", text, sizeof text) > 0 && !strcmp(text, "100\n"));
+	return 0;
+}
+`)
+}

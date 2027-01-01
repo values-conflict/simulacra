@@ -39,7 +39,7 @@ func (v *VirtualFS) ReadDirMergedFor(p string, opts ResolveOpts) ([]DirEntry, er
 		return nil, syscall.ENOTDIR
 	}
 	entries, err := v.readDirLayers(r)
-	if err == nil && r.ProcList && opts.Self != nil && opts.Self.Procs != nil {
+	if err == nil && r.ProcList && opts.Self != nil {
 		entries = v.procListing(r, entries, opts.Self.Procs)
 	}
 	return entries, err

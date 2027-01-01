@@ -251,3 +251,60 @@ func TestProcSystemFiles(t *testing.T) {
 		t.Errorf("/proc/cmdline of a resolution that is no guest's = %+v, %v, want the host's own", r.ProcFile, err)
 	}
 }
+
+// What a container's runtime covers in /proc is not found by a guest, as a kernel that had not got it would answer, and is not listed, whether or not the reader has a view of the tasks; the supervisor's own resolution is no guest's, and finds it.
+func TestProcMaskedNames(t *testing.T) {
+	v, opts, host := procVFS(t)
+	plain := ResolveOpts{Follow: true, Self: &Self{TGID: host, TID: host}}
+	for name := range procMasked {
+		for _, o := range []ResolveOpts{opts, plain} {
+			if _, err := v.Resolve("/proc/"+name, o); err != syscall.ENOENT {
+				t.Errorf("/proc/%s = %v, want ENOENT", name, err)
+			}
+			if _, err := v.Resolve("/proc/"+name+"/inside", o); err != syscall.ENOENT {
+				t.Errorf("/proc/%s/inside = %v, want ENOENT", name, err)
+			}
+		}
+	}
+	for _, o := range []ResolveOpts{opts, plain} {
+		entries, err := v.ReadDirMergedFor("/proc", o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if procMasked[e.Name] {
+				t.Errorf("/proc lists %s, which is masked", e.Name)
+			}
+		}
+	}
+	if _, err := os.Stat("/proc/sysrq-trigger"); err == nil {
+		if _, err := v.Resolve("/proc/sysrq-trigger", ResolveOpts{Follow: true}); err != nil {
+			t.Errorf("the supervisor's own resolution of /proc/sysrq-trigger = %v, want the host's file", err)
+		}
+	}
+	// a name that is masked at the top is only that: a task's directory has files of the same names
+	if _, err := v.Resolve("/proc/5/status", opts); err != nil {
+		t.Errorf("/proc/5/status = %v", err)
+	}
+}
+
+// A directory of /proc that has a mount of its own is not the guest's /proc: a number in it is a number of what it holds (the interrupts of /proc/irq), and not a task.
+func TestProcDirectoryWithAMountOfItsOwn(t *testing.T) {
+	v, opts, _ := procVFS(t)
+	dir := t.TempDir()
+	if err := os.MkdirAll(dir+"/7/inside", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := upper.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.AddMount(&Mount{FSType: FSTypeProc, Target: "/proc/irq", ProcBelow: "/irq", ReadOnly: true, Layers: []Layer{{Backend: backend}}})
+	r, err := v.Resolve("/proc/irq/7/inside", opts)
+	if err != nil || r.Proc != nil || r.VPath != "/proc/irq/7/inside" {
+		t.Errorf("/proc/irq/7/inside = %+v, %v, want the directory of the mount, with no task", r, err)
+	}
+	if entries, err := v.ReadDirMergedFor("/proc/irq", opts); err != nil || len(entries) != 1 || entries[0].Name != "7" {
+		t.Errorf("/proc/irq lists %v, %v, want what it holds: 7", entries, err)
+	}
+}
