@@ -476,3 +476,76 @@ int main(void) {
 }
 `)
 }
+
+// The links of a task are where the guest sees them lead, for any task and not only the reader: its working directory (a directory of a tmpfs, which the host has no name for), its root, the program it runs, and the descriptors that it holds by the names they were opened by; a pipe is the kernel's name for it, and a link that is followed (opened, or listed) is the guest's own file.
+func TestProcLinksAreTheGuests(t *testing.T) {
+	runCGuestIn(t, simulation.Config{VirtualUID: 0, VirtualGID: 0, Mounts: []simulation.MountSpec{simulation.TmpfsMount("/mnt")}}, procHelpers+`
+static ssize_t link_of(const char *path, char *out, size_t n) {
+	ssize_t r = readlink(path, out, n - 1);
+	if (r >= 0) out[r] = 0;
+	return r;
+}
+
+int main(void) {
+	char link[512], path[96], self_exe[512];
+	int ready[2], hold[2];
+
+	int fd = open("/mnt/f", O_CREAT | O_RDWR, 0644);
+	CHECK(1, fd >= 0);
+	snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+	CHECK(2, link_of(path, link, sizeof link) > 0 && !strcmp(link, "/mnt/f"));
+	CHECK(3, pipe(ready) == 0 && pipe(hold) == 0);
+	snprintf(path, sizeof path, "/proc/self/fd/%d", ready[0]);
+	CHECK(4, link_of(path, link, sizeof link) > 0 && !strncmp(link, "pipe:[", 6));
+	CHECK(5, link_of("/proc/self/exe", self_exe, sizeof self_exe) > 0);
+
+	pid_t child = fork();
+	if (child == 0) {
+		char b;
+		close(hold[1]);
+		if (chdir("/mnt") != 0) _exit(10);
+		write(ready[1], "x", 1);
+		read(hold[0], &b, 1);
+		_exit(0);
+	}
+	char b;
+	CHECK(6, read(ready[0], &b, 1) == 1);
+
+	/* what the child holds and where it is, as it sees them */
+	snprintf(path, sizeof path, "/proc/%d/cwd", child);
+	CHECK(10, link_of(path, link, sizeof link) > 0 && !strcmp(link, "/mnt"));
+	snprintf(path, sizeof path, "/proc/%d/root", child);
+	CHECK(11, link_of(path, link, sizeof link) > 0 && !strcmp(link, "/"));
+	snprintf(path, sizeof path, "/proc/%d/exe", child);
+	CHECK(12, link_of(path, link, sizeof link) > 0 && !strcmp(link, self_exe));
+	snprintf(path, sizeof path, "/proc/%d/fd/%d", child, fd);
+	CHECK(13, link_of(path, link, sizeof link) > 0 && !strcmp(link, "/mnt/f"));
+	snprintf(path, sizeof path, "/proc/%d/fd/%d", child, ready[1]);
+	CHECK(14, link_of(path, link, sizeof link) > 0 && !strncmp(link, "pipe:[", 6));
+	snprintf(path, sizeof path, "/proc/%d/task/%d/cwd", child, child);
+	CHECK(15, link_of(path, link, sizeof link) > 0 && !strcmp(link, "/mnt"));
+
+	/* followed, they are the guest's own: the directory it is in, and the file it holds */
+	snprintf(path, sizeof path, "/proc/%d/cwd", child);
+	DIR *d = opendir(path);
+	int listed = 0;
+	struct dirent *e;
+	while (d && (e = readdir(d))) if (!strcmp(e->d_name, "f")) listed = 1;
+	CHECK(16, d && listed);
+	if (d) closedir(d);
+	struct stat sb, want;
+	CHECK(17, stat(path, &sb) == 0 && stat("/mnt", &want) == 0 && S_ISDIR(sb.st_mode) && sb.st_ino == want.st_ino);
+	snprintf(path, sizeof path, "/proc/%d/fd/%d", child, fd);
+	CHECK(18, write(fd, "hello", 5) == 5);
+	int again = open(path, O_RDONLY);
+	char text[16] = "";
+	CHECK(19, again >= 0 && pread(again, text, 5, 0) == 5 && !memcmp(text, "hello", 5));
+	close(again);
+
+	close(hold[1]);
+	int status;
+	CHECK(20, waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	return 0;
+}
+`)
+}

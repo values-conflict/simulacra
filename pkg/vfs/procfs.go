@@ -28,6 +28,10 @@ type ProcView interface {
 	Groups() []int
 	// Threads lists the virtual IDs of the threads of the thread group, in order.
 	Threads(group int) []int
+	// Link is where the link of the task that is named "exe", "cwd" or "root" leads in the guest's view, or "" where the host's is right.
+	Link(id int, name string) string
+	// FD is the path that the task's descriptor was opened by, or "" if the supervisor has none for it (a pipe, a socket, a descriptor that it did not see opened), which the host's link says what it is.
+	FD(id, fd int) string
 }
 
 // ProcFile is a file of /proc that the supervisor writes the contents of, from what the host has and what the guest sees instead: a task's `status` and `stat`, and the files of the system that say what the guest is (the names of its UTS namespace, the command line of its kernel).
@@ -96,6 +100,43 @@ func ProcSystemFiles() []string {
 	}
 	slices.Sort(names)
 	return names
+}
+
+// procTail is what follows the directory of a task, or of one of its threads, in the names of the host's /proc that lead to something of it: nil for a name that is not below one.
+func procTail(names []string) []string {
+	switch {
+	case len(names) >= 2 && names[1] != "task":
+		return names[1:]
+	case len(names) >= 4 && names[1] == "task":
+		return names[3:]
+	}
+	return nil
+}
+
+// procLink is where the link that the names lead to ("exe", "cwd", "root" of the task) leads, in the guest's view, or "" for a name that is another, or where the host's link is right.
+func procLink(view ProcView, names []string, task *ProcTask) string {
+	tail := procTail(names)
+	if len(tail) != 1 {
+		return ""
+	}
+	switch tail[0] {
+	case "exe", "cwd", "root":
+		return view.Link(task.ID, tail[0])
+	}
+	return ""
+}
+
+// procFDLink is the name that the task opened the descriptor by, for the names that lead to one of its links in fd/, or "" for any other.
+func procFDLink(view ProcView, names []string, task *ProcTask) string {
+	tail := procTail(names)
+	if len(tail) != 2 || tail[0] != "fd" {
+		return ""
+	}
+	fd, err := strconv.Atoi(tail[1])
+	if err != nil || fd < 0 || strconv.Itoa(fd) != tail[1] {
+		return ""
+	}
+	return view.FD(task.ID, fd)
 }
 
 // procFileOf is the generated file that the names (of the host's /proc, as procWalk gives them) lead to, if they lead to one: a task's own, or a thread's below its "task" directory, or one of the system's.

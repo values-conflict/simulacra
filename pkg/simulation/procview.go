@@ -51,6 +51,36 @@ func (v procView) Threads(group int) []int {
 	return ids
 }
 
+// Link is where the task's link of that name leads: the program it runs, its working directory as it sees it from its root, and its root.
+func (v procView) Link(id int, name string) string {
+	p, ok := v.ns.Lookup(VirtualPID(id))
+	if !ok {
+		return ""
+	}
+	switch name {
+	case "exe":
+		return p.Exe()
+	case "cwd":
+		return SeenFromRoot(p.Root(), p.CWD())
+	case "root":
+		return "/"
+	}
+	return ""
+}
+
+// FD is the path that the task's descriptor was opened by.
+func (v procView) FD(id, fd int) string {
+	p, ok := v.ns.Lookup(VirtualPID(id))
+	if !ok {
+		return ""
+	}
+	e, ok := p.GetFD(VirtualFD(int32(fd)))
+	if !ok {
+		return ""
+	}
+	return e.VFSPath
+}
+
 // ProcTask is what the files of /proc say of the task that the supervisor knows the guest's values of: its IDs in the namespace, its identity and its capabilities.  The process group and session, which the kernel keeps, and whether the reader is the task, are for the caller to fill in.
 func (p *Process) ProcTask() proc.Task {
 	c := p.creds.Snapshot()

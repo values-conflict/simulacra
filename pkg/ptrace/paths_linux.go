@@ -124,7 +124,7 @@ func resolveOpts(proc *simulation.Process, follow bool) vfs.ResolveOpts {
 		Follow: follow,
 		Creds:  toVFSCreds(proc.Creds()),
 		// the kernel's working directory is where the process started, and its root the host's: both links are the guest's own
-		Self: &vfs.Self{TGID: proc.HostTGID(), TID: proc.HostPID(), Exe: proc.Exe(), Cwd: seenFromRoot(root, proc.CWD()), Root: "/"},
+		Self: &vfs.Self{TGID: proc.HostTGID(), TID: proc.HostPID(), Exe: proc.Exe(), Cwd: simulation.SeenFromRoot(root, proc.CWD()), Root: "/"},
 	}
 	if view := proc.ProcView(); view != nil { // the guest's /proc is of the tasks of its PID namespace, by the IDs it has for them
 		opts.Self.Procs = view

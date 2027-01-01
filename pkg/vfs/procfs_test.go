@@ -34,6 +34,25 @@ func (v testView) Groups() []int {
 	return ids
 }
 
+func (v testView) Link(id int, name string) string {
+	switch {
+	case id == 5 && name == "exe":
+		return "/bin/prog"
+	case id == 6 && name == "cwd":
+		return "/work"
+	case id == 9 && name == "root":
+		return "/"
+	}
+	return ""
+}
+
+func (v testView) FD(id, fd int) string {
+	if id == 5 && fd == 0 {
+		return "/bin/prog"
+	}
+	return ""
+}
+
 func (v testView) Threads(group int) []int {
 	var ids []int
 	for id, t := range v.tasks {
@@ -49,7 +68,14 @@ func (v testView) Threads(group int) []int {
 func procVFS(t *testing.T) (*VirtualFS, ResolveOpts, int) {
 	t.Helper()
 	host := os.Getpid()
-	v := buildTestVFS(t, t.TempDir(), "", nil, nil).V
+	dir := t.TempDir()
+	if err := os.MkdirAll(dir+"/bin", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/bin/prog", []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	v := buildTestVFS(t, dir, "", nil, nil).V
 	proc, err := upper.New("/proc")
 	if err != nil {
 		t.Fatal(err)
@@ -306,5 +332,44 @@ func TestProcDirectoryWithAMountOfItsOwn(t *testing.T) {
 	}
 	if entries, err := v.ReadDirMergedFor("/proc/irq", opts); err != nil || len(entries) != 1 || entries[0].Name != "7" {
 		t.Errorf("/proc/irq lists %v, %v, want what it holds: 7", entries, err)
+	}
+}
+
+// The links of a task that is another's to the reader lead where that task sees them (the program it runs, its working directory), and are followed as the guest's own paths; a descriptor that the supervisor saw opened is named by the path it was opened by, when the link is read, and it is the kernel's to follow when it is opened.
+func TestProcLinksOfAnotherTask(t *testing.T) {
+	v, opts, host := procVFS(t)
+	noFollow := opts
+	noFollow.Follow = false
+	for name, want := range map[string]string{
+		"/proc/5/exe":           "/bin/prog",
+		"/proc/5/task/6/cwd":    "/work",
+		"/proc/9/root":          "/",
+		"/proc/5/fd/0":          "/bin/prog",
+		"/proc/5/task/5/exe":    "/bin/prog",
+		"/proc/6/cwd":           "/work",
+		"/proc/self/exe":        "/bin/prog", // the reader is task 5
+		"/proc/thread-self/cwd": "/work",     // and thread 6
+	} {
+		r, err := v.Resolve(name, noFollow)
+		if err != nil || !r.IsSymlink || r.SymlinkTarget != want {
+			t.Errorf("%s = %q, %v, want a link to %s", name, r.SymlinkTarget, err, want)
+		}
+	}
+	// a descriptor that the view has no name for is the host's link, as it says, and a name that is no number is no descriptor
+	if r, err := v.Resolve("/proc/5/fd/1", noFollow); err != nil || !r.IsSymlink || r.SymlinkTarget == "" || r.SymlinkTarget == "/bin/prog" {
+		t.Errorf("/proc/5/fd/1 = %q, %v, want the host's own link", r.SymlinkTarget, err)
+	}
+	for _, name := range []string{"/proc/5/fd/x", "/proc/5/fd/00", "/proc/5/fd/-1"} {
+		if r, err := v.Resolve(name, noFollow); err == nil {
+			t.Errorf("%s = %+v, want no such descriptor", name, r)
+		}
+	}
+	// the host's own numbers are not the guest's: a link that the host has for the task is not read where a guest's is
+	if r, err := v.Resolve("/proc/5/exe", opts); err != nil || r.VPath != "/bin/prog" || r.Magic {
+		t.Errorf("/proc/5/exe followed = %+v, %v, want the guest's file /bin/prog", r, err)
+	}
+	// a descriptor is opened by the kernel: followed, it is a link of the host's, and is a magic one
+	if r, err := v.Resolve("/proc/5/fd/0", opts); err != nil || !r.Magic || r.HostPath != fmt.Sprintf("/proc/%d/fd/0", host) {
+		t.Errorf("/proc/5/fd/0 followed = %+v, %v, want the host's link of the descriptor, for the kernel to follow", r, err)
 	}
 }

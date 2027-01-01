@@ -622,7 +622,7 @@ func (s *supervisor) handleGetcwd(ctx *simulation.SyscallCtx, regs *ptraceRegs) 
 		s.intercept(ctx.Thread, regs, negErrno(syscall.ENOENT))
 		return
 	}
-	cwd := seenFromRoot(ctx.Process.Root(), ctx.Process.CWD()) // as the task sees it, from its root
+	cwd := simulation.SeenFromRoot(ctx.Process.Root(), ctx.Process.CWD()) // as the task sees it, from its root
 	// the size is an unsigned long, which the kernel compares as one: a length of 2^63 or more is room enough
 	if uint64(len(cwd)+1) > uint64(ctx.Args[1]) {
 		s.intercept(ctx.Thread, regs, negErrno(syscall.ERANGE))

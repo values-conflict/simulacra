@@ -186,3 +186,48 @@ func TestProcHasTheReadOnlyMountsOfAContainer(t *testing.T) {
 		t.Errorf("mount below a /proc of the user's = %+v, want the user's own", m)
 	}
 }
+
+// A task's links lead where the task sees them (the program it runs, its working directory as seen from its root, its root), and its descriptors are named by the paths that they were opened by; what the view has no name for is empty, and the host's link is right.
+func TestProcViewLinksAndDescriptors(t *testing.T) {
+	init, _, child, _ := procTree(t)
+	view := init.ProcView()
+	init.exe = "/bin/init"
+	init.SetCWD("/work/dir")
+	NewThreadEntry(300, init, 5, cloneFS) // made after the directory was set, and sharing it
+	child.SetRoot("/work")
+	child.SetCWD("/work/inside")
+	for _, tc := range []struct {
+		id         int
+		name, want string
+	}{
+		{1, "exe", "/bin/init"}, {1, "cwd", "/work/dir"}, {1, "root", "/"},
+		{2, "exe", "/bin/init"}, {5, "cwd", "/work/dir"}, // a thread of it: the process's program, and the working directory that it shares
+		{3, "cwd", "/inside"}, {3, "exe", ""}, {3, "root", "/"},
+		{1, "fd", ""}, {99, "exe", ""},
+	} {
+		if got := view.Link(tc.id, tc.name); got != tc.want {
+			t.Errorf("link %s of %d = %q, want %q", tc.name, tc.id, got, tc.want)
+		}
+	}
+	init.SetFD(7, NewPassthroughFDEntry(7, "/etc/passwd", 0))
+	init.SetFD(8, NewPassthroughFDEntry(8, "", 0))
+	for _, tc := range []struct {
+		id, fd int
+		want   string
+	}{{1, 7, "/etc/passwd"}, {1, 8, ""}, {1, 9, ""}, {99, 7, ""}} {
+		if got := view.FD(tc.id, tc.fd); got != tc.want {
+			t.Errorf("descriptor %d of %d = %q, want %q", tc.fd, tc.id, got, tc.want)
+		}
+	}
+}
+
+// A path as a task whose root is another directory sees it: from the root, as the root itself, or as unreachable where it is not under it.
+func TestSeenFromRoot(t *testing.T) {
+	for _, tc := range []struct{ root, path, want string }{
+		{"/", "/a/b", "/a/b"}, {"/x", "/x", "/"}, {"/x", "/x/a", "/a"}, {"/x", "/xy", "(unreachable)/xy"}, {"/x", "/", "(unreachable)/"},
+	} {
+		if got := SeenFromRoot(tc.root, tc.path); got != tc.want {
+			t.Errorf("SeenFromRoot(%q, %q) = %q, want %q", tc.root, tc.path, got, tc.want)
+		}
+	}
+}

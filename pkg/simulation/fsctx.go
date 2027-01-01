@@ -43,6 +43,19 @@ func (p *Process) CWD() string {
 	return f.cwd
 }
 
+// SeenFromRoot is the virtual path p as a task whose root directory is root sees it: from the root, or as unreachable, which is what the kernel says of a directory that is not under it.
+func SeenFromRoot(root, p string) string {
+	switch {
+	case root == "/":
+		return p
+	case p == root:
+		return "/"
+	case len(p) > len(root) && p[:len(root)] == root && p[len(root)] == '/':
+		return p[len(root):]
+	}
+	return "(unreachable)" + p
+}
+
 // Root returns the task's root directory as a virtual path: "/" unless chroot(2) has moved it.
 func (p *Process) Root() string {
 	f := p.filesystem()

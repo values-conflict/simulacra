@@ -145,7 +145,7 @@ func (s *supervisor) mountTable(sim *simulation.Simulation, task *simulation.Pro
 	})
 	var out []proc.Mount
 	for _, m := range all {
-		point := seenFromRoot(root, m.Target)
+		point := simulation.SeenFromRoot(root, m.Target)
 		if strings.HasPrefix(point, "(unreachable)") {
 			continue // the kernel does not list what is not under the root of the reader
 		}

@@ -81,7 +81,7 @@ static void *thread(void *arg) {
 
 int main(int argc, char **argv) {
 	static char st[8192], text[8192];
-	char v[256], link[64], path[96], want[32];
+	char v[256], link[512], path[96], want[32];
 	struct stat sb;
 
 	/* what the kernel says of the task, in the order that it says it: the names of the lines, and what the lines say of the task in relation to what the calls say */
@@ -140,6 +140,22 @@ int main(int argc, char **argv) {
 	yes("listed-number", listed("/proc", want));
 	yes("listed-task", listed("/proc/self/task", want));
 	yes("listed-files", listed("/proc/self", "status") && listed("/proc/self", "stat") && listed("/proc/self", "task") && listed("/proc/self", "fd"));
+
+	/* the links of this task are where the calls say it is, and a descriptor is the name it was opened by */
+	char cwd[512];
+	n = readlink("/proc/self/cwd", link, sizeof link - 1);
+	yes("cwd-link", n > 0 && (link[n] = 0, getcwd(cwd, sizeof cwd) && !strcmp(link, cwd)));
+	n = readlink("/proc/self/root", link, sizeof link - 1);
+	yes("root-link", n > 0 && (link[n] = 0, !strcmp(link, "/")));
+	int held = open("/proc/cmdline", O_RDONLY);
+	snprintf(path, sizeof path, "/proc/self/fd/%d", held);
+	yes("fd-link-is-the-name", held >= 0 && (n = readlink(path, link, sizeof link - 1)) > 0 && (link[n] = 0, !strcmp(link, "/proc/cmdline")));
+	close(held);
+	snprintf(want, sizeof want, "/proc/%d/status", getpid());
+	held = open("/proc/self/status", O_RDONLY);
+	snprintf(path, sizeof path, "/proc/self/fd/%d", held);
+	yes("fd-link-is-the-number", held >= 0 && (n = readlink(path, link, sizeof link - 1)) > 0 && (link[n] = 0, !strcmp(link, want)));
+	close(held);
 
 	/* the numbers that lead nowhere */
 	opn("no-task", "/proc/0/status", O_RDONLY, 0);
@@ -220,6 +236,7 @@ int main(int argc, char **argv) {
 	if (child == 0) {
 		char c;
 		close(hold[1]);
+		if (chdir("/proc") != 0) _exit(1);
 		read(hold[0], &c, 1);
 		_exit(0);
 	}
@@ -232,6 +249,13 @@ int main(int argc, char **argv) {
 	yes("child-sleeps", value(text, "State", v, sizeof v) && v[0] == 'S');
 	snprintf(want, sizeof want, "%d", child);
 	yes("child-listed", listed("/proc", want));
+	snprintf(path, sizeof path, "/proc/%d/cwd", child);
+	yes("child-cwd", (n = readlink(path, link, sizeof link - 1)) > 0 && (link[n] = 0, !strcmp(link, "/proc")));
+	snprintf(path, sizeof path, "/proc/%d/root", child);
+	yes("child-root", (n = readlink(path, link, sizeof link - 1)) > 0 && (link[n] = 0, !strcmp(link, "/")));
+	snprintf(path, sizeof path, "/proc/%d/exe", child);
+	char self_exe[512];
+	yes("child-exe", (n = readlink(path, link, sizeof link - 1)) > 0 && (link[n] = 0, readlink("/proc/self/exe", self_exe, sizeof self_exe - 1) == n) && !memcmp(link, self_exe, n));
 	pthread_t th;
 	if (pthread_create(&th, NULL, thread, NULL) != 0) return 1;
 	while (!ready) usleep(1000);

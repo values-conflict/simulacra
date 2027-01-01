@@ -380,6 +380,13 @@ func (v *VirtualFS) resolveLayers(m *Mount, rel, p string, opts ResolveOpts) (*R
 				host = joinHostPath(dir, curRel)
 			}
 			own := opts.Self.link(host)
+			fdText := ""
+			if guestProc && task != nil && opts.Self.Procs != nil { // the links of a task that is no one's own to the reader
+				if own == "" {
+					own = procLink(opts.Self.Procs, names[:i+1], task)
+				}
+				fdText = procFDLink(opts.Self.Procs, names[:i+1], task)
+			}
 			followed := !isFinal || opts.Follow
 			if followed && (own != "" || procMagicLink.MatchString(host)) {
 				if err := opts.Limits.magic(); err != nil {
@@ -402,6 +409,9 @@ func (v *VirtualFS) resolveLayers(m *Mount, rel, p string, opts ResolveOpts) (*R
 				case "/proc/thread-self":
 					r.SymlinkTarget = opts.Self.selfTarget(true)
 				}
+			}
+			if fdText != "" { // read and not followed: what the kernel leads to is the supervisor's to open, and a guest is told the name it opened it by
+				r.SymlinkTarget = fdText
 			}
 			if own != "" {
 				r.SymlinkTarget = own
