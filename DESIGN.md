@@ -2562,6 +2562,8 @@ Signals to virtual PID 1 (the init process for a virtual PID namespace) have spe
 
 This is required for correct behavior of interactive shells, terminal-attached processes, and systemd's service management (which relies heavily on process groups for service isolation).
 
+*As built (Phase 6):* a process group of the guest's is named by its leader's virtual PID, which is the host's group of that task where it leads one of its own (`setpgid(child, child)`); the group that the initial process starts in, which is the supervisor's and the terminal's and whoever started them, is the guest's group 1 whoever leads it, and a host group that no supervised task leads is read as 1 (the rule of `getpgid`).  The terminal's `TIOCGPGRP` and `TIOCGSID` report by those numbers, so that a shell's `tcgetpgrp(fd) == getpgrp()` is true when it is in the foreground, and `TIOCSPGRP` takes them (a group of the guest's own, or the initial process's, which is the terminal's; another is ESRCH), so that a shell can give its terminal to a job and take it back.  The selectors `PRIO_PGRP` and `IOPRIO_WHO_PGRP` act on the supervised tasks in the group, and only on those.  The owner of a descriptor's signals may be a group of the guest's own (`F_SETOWN` with a negative number, `F_SETOWN_EX` with `F_OWNER_PGRP`, and what `F_GETOWN_EX` reports), and not the initial process's group, which is the supervisor's and would be sent a signal that the kernel chose: that is EPERM.  What the call `F_GETOWN` reports of a group is left as the kernel says it, as a negative number that is not told from an error below 4096 (no C library asks for it: they ask `F_GETOWN_EX`, which is the guest's number).
+
 ---
 
 ## Virtual Filesystem

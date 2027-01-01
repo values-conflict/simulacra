@@ -7,6 +7,7 @@ package ptrace
 import (
 	"encoding/binary"
 	"log/slog"
+	"math"
 	"syscall"
 
 	"github.com/values-conflict/simulacra/pkg/simulation"
@@ -72,18 +73,69 @@ func (s *supervisor) substituteField(ctx *simulation.SyscallCtx, regs *ptraceReg
 	}
 }
 
-// handleFcntlPIDs serves the fcntl commands that name or report a task, returning false for every other command.  Process group owners are refused until phase 6 virtualizes groups: the host's reach processes outside the simulation.
+// hostGroup is the process group of the host that a group of the guest's is: one that a supervised task leads is the host's group of that task's ID, and, where withInit says so, the initial process's, which is the group that the supervisor and the terminal it runs in have, is that group, whoever leads it.  The initial process's group is for a terminal, and for a choice among the supervised tasks in it; it is no group to give a signal to by the kernel, which would reach the supervisor and the programs that started it.  A group that is none of these is none.
+func (s *supervisor) hostGroup(virtual simulation.VirtualPID, withInit bool) (int, bool) {
+	ns := s.sim.RootPIDNS
+	if ns.Identity() {
+		return int(virtual), virtual > 0
+	}
+	if host, ok := ns.HostTID(virtual); ok {
+		if g, err := syscall.Getpgid(host); err == nil && g == host {
+			return host, true // it leads a group of its own
+		}
+	}
+	if withInit && virtual == simulation.InitVirtualPID {
+		g, err := syscall.Getpgid(s.initHostPID)
+		return g, err == nil
+	}
+	return 0, false
+}
+
+// substituteGroup rewrites the process group that the guest gives in the int at addr (the terminal's, or a task's owner) to the host's for the length of the call, and fails the call ESRCH for one that the guest has none of, and EPERM for the initial process's where that is no group to name (see hostGroup).
+func (s *supervisor) substituteGroup(ctx *simulation.SyscallCtx, regs *ptraceRegs, addr uintptr, withInit bool) {
+	var field [4]byte
+	if ctx.ReadMem(addr, field[:]) != nil {
+		return // the kernel says EFAULT
+	}
+	id := int32(binary.LittleEndian.Uint32(field[:]))
+	if id <= 0 || s.sim.RootPIDNS.Identity() {
+		return // the kernel says what it says of a number that is no group
+	}
+	host, ok := s.hostGroup(simulation.VirtualPID(id), withInit)
+	if !ok {
+		s.intercept(ctx.Thread, regs, negErrno(s.noGroup(simulation.VirtualPID(id))))
+		return
+	}
+	if err := rewriteMem(ctx, addr, binary.LittleEndian.AppendUint32(nil, uint32(host))); err != nil { // coverage exception: the address was read a moment ago, and a page that the supervisor can read and not write is none that it is refused (it writes as the kernel does, through a page that is read-only)
+		s.intercept(ctx.Thread, regs, negErrno(syscall.EFAULT))
+	}
+}
+
+// noGroup is what a group that hostGroup would not give is refused with: the initial process's is EPERM, as a group that the guest may not signal, and any other ESRCH, as one that is not there.
+func (s *supervisor) noGroup(virtual simulation.VirtualPID) syscall.Errno {
+	if virtual == simulation.InitVirtualPID {
+		return syscall.EPERM
+	}
+	return syscall.ESRCH
+}
+
+// handleFcntlPIDs serves the fcntl commands that name or report a task, returning false for every other command.  A process group owner is a group of the host's that a supervised task leads, or the initial process's, and none else: the host's groups reach processes outside the simulation.
 func (s *supervisor) handleFcntlPIDs(ctx *simulation.SyscallCtx, regs *ptraceRegs) bool {
 	arg := ctx.Args[2]
 	switch uint32(ctx.Args[1]) {
 	case unix.F_SETOWN:
-		if int32(arg) < 0 {
-			s.intercept(ctx.Thread, regs, negErrno(syscall.EPERM))
-		} else {
+		if who := int32(arg); who < 0 && !s.sim.RootPIDNS.Identity() && who != math.MinInt32 {
+			host, ok := s.hostGroup(simulation.VirtualPID(-who), false)
+			if !ok {
+				s.intercept(ctx.Thread, regs, negErrno(s.noGroup(simulation.VirtualPID(-who))))
+				break
+			}
+			setArg(ctx.Thread, regs, 2, uint64(int64(-host)))
+		} else if who > 0 {
 			s.translatePIDs(ctx, regs, thirdArg)
 		}
 	case unix.F_GETOWN:
-		ctx.Thread.PendingPID = &simulation.PendingPID{}
+		ctx.Thread.PendingPID = &simulation.PendingPID{} // a group is a negative number, which is not told from an error below 4096: what the kernel says of one is left as it says it, as no C library asks (they ask F_GETOWN_EX)
 	case unix.F_SETOWN_EX:
 		var kind [4]byte
 		if ctx.ReadMem(arg, kind[:]) != nil {
@@ -93,10 +145,10 @@ func (s *supervisor) handleFcntlPIDs(ctx *simulation.SyscallCtx, regs *ptraceReg
 		case ownerTID, ownerPID:
 			s.substituteField(ctx, regs, arg+ownerExPID)
 		case ownerProcess:
-			s.intercept(ctx.Thread, regs, negErrno(syscall.EPERM))
+			s.substituteGroup(ctx, regs, arg+ownerExPID, false)
 		}
 	case unix.F_GETOWN_EX:
-		ctx.Thread.PendingPID = &simulation.PendingPID{Addr: arg + ownerExPID}
+		ctx.Thread.PendingPID = &simulation.PendingPID{Addr: arg + ownerExPID, Owner: true, TypeAddr: arg}
 	case fGetlk, fGetlk64, fOFDGetlk:
 		narrow := isNarrow(ctx)
 		if !narrow && uint32(ctx.Args[1]) == fGetlk64 {
@@ -114,24 +166,31 @@ func (s *supervisor) finishPID(hostPID int, ns *simulation.PIDNamespace, pending
 	if int64(regs.result()) < 0 || ns.Identity() {
 		return
 	}
-	virtual := func(id int32) int32 {
+	virtual := func(id int32, group bool) int32 {
 		if id <= 0 {
 			return id // unset, or not a task
 		}
 		v, ok := ns.VirtualID(int(id))
-		if !ok && pending.Group {
+		if !ok && group {
 			return int32(simulation.InitVirtualPID)
 		}
 		return int32(v)
 	}
 	if pending.Addr == 0 {
-		regs.setResult(uint64(int64(virtual(int32(regs.result())))))
+		regs.setResult(uint64(int64(virtual(int32(regs.result()), pending.Group))))
 		return
 	}
+	group := pending.Group
 	var field [4]byte
 	err := s.readMem(hostPID, pending.Addr, field[:])
+	if err == nil && pending.Owner {
+		var kind [4]byte // F_OWNER_PGRP makes the ID a group's, which the kernel has said
+		if err = s.readMem(hostPID, pending.TypeAddr, kind[:]); err == nil {
+			group = binary.LittleEndian.Uint32(kind[:]) == ownerProcess
+		}
+	}
 	if err == nil {
-		id := virtual(int32(binary.LittleEndian.Uint32(field[:])))
+		id := virtual(int32(binary.LittleEndian.Uint32(field[:])), group)
 		err = s.writeMem(hostPID, pending.Addr, binary.LittleEndian.AppendUint32(nil, uint32(id)))
 	}
 	if err != nil {

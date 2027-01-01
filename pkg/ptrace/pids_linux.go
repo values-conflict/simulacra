@@ -24,7 +24,7 @@ var (
 	ioprioSelectors = selectors{process: 1, group: 2, user: 3} // IOPRIO_WHO_{PROCESS,PGRP,USER}
 )
 
-// handlePriority serves getpriority, setpriority, ioprio_get, and ioprio_set.  A single process is translated; a user is selected over the supervised tasks whose real user it is (userPriority); a group is refused, because the host's groups reach processes outside the simulation, until phase 6 selects over supervised processes.
+// handlePriority serves getpriority, setpriority, ioprio_get, and ioprio_set.  A single process is translated; a user is selected over the supervised tasks whose real user it is (userPriority), and a group over the supervised tasks in it (groupPriority), because the host's users and groups reach processes outside the simulation.
 func (s *supervisor) handlePriority(ctx *simulation.SyscallCtx, regs *ptraceRegs, which selectors) {
 	switch uintptr(uint32(ctx.Args[0])) {
 	case which.process:
@@ -32,7 +32,7 @@ func (s *supervisor) handlePriority(ctx *simulation.SyscallCtx, regs *ptraceRegs
 	case which.user:
 		s.userPriority(ctx, regs, which == ioprioSelectors)
 	case which.group:
-		s.intercept(ctx.Thread, regs, negErrno(syscall.EPERM))
+		s.groupPriority(ctx, regs, which == ioprioSelectors)
 	}
 	// anything else: the kernel rejects it
 }
@@ -162,10 +162,9 @@ func ioprioBest(a, b uint16) uint16 {
 
 // userPriority serves the PRIO_USER and IOPRIO_WHO_USER forms of getpriority, setpriority, ioprio_get and ioprio_set: it makes the call, as the kernel does for every task of the user, for each supervised task whose real user is the one named (the caller's, for 0).  The host's own users are another matter, and reach processes of other simulations and of nobody's; the kernel is asked of the host IDs of the tasks only.
 func (s *supervisor) userPriority(ctx *simulation.SyscallCtx, regs *ptraceRegs, io bool) {
-	caller := ctx.Process.Creds().Snapshot()
 	who := uint32(ctx.Args[1])
 	if who == 0 {
-		who = caller.RUID
+		who = ctx.Process.Creds().Snapshot().RUID
 	}
 	var tasks []*simulation.Process
 	for _, p := range ctx.Sim.RootPIDNS.Tasks() {
@@ -173,6 +172,35 @@ func (s *supervisor) userPriority(ctx *simulation.SyscallCtx, regs *ptraceRegs, 
 			tasks = append(tasks, p)
 		}
 	}
+	s.selectedPriority(ctx, regs, io, tasks)
+}
+
+// groupPriority serves the PRIO_PGRP and IOPRIO_WHO_PGRP forms: the call is made for each supervised task in the process group that the guest names (its own, for 0), which is a group of the host's that a supervised task leads, or the initial process's, and none is ESRCH.
+func (s *supervisor) groupPriority(ctx *simulation.SyscallCtx, regs *ptraceRegs, io bool) {
+	host, ok := 0, true
+	if who := int32(ctx.Args[1]); who == 0 {
+		var err error
+		host, err = syscall.Getpgid(ctx.Process.HostTGID())
+		ok = err == nil
+	} else if who > 0 {
+		host, ok = s.hostGroup(simulation.VirtualPID(who), true)
+	} else {
+		ok = false
+	}
+	var tasks []*simulation.Process
+	if ok {
+		for _, p := range ctx.Sim.RootPIDNS.Tasks() {
+			if g, err := syscall.Getpgid(p.HostPID()); err == nil && g == host {
+				tasks = append(tasks, p)
+			}
+		}
+	}
+	s.selectedPriority(ctx, regs, io, tasks)
+}
+
+// selectedPriority makes the priority call for each of the tasks, as the kernel does for each that a user or a group selects, and answers with what they say together: the highest priority for a query, and the first error for a change that no task took.
+func (s *supervisor) selectedPriority(ctx *simulation.SyscallCtx, regs *ptraceRegs, io bool, tasks []*simulation.Process) {
+	caller := ctx.Process.Creds().Snapshot()
 	// ISOLATION: native syscall naming a task by host ID.
 	// Checked against: the isolation invariant -- no resource shared outside the supervised process tree is modified.
 	// Safe because: only the host IDs of tasks of this simulation are named, which the supervisor's table has.

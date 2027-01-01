@@ -54,13 +54,13 @@ Every place where the supervisor uses a resource of the host that guests share, 
   - Checked: a timer signals only a thread of the caller's own process.
   - Safe because: only IDs of supervised tasks resolve, and the kernel requires the thread to be in the caller's thread group.
 
+- `pkg/ptrace/pids_linux.go`, `supervisor.selectedPriority`: native syscall naming a task by host ID.
+  - Checked: no resource shared outside the supervised process tree is modified.
+  - Safe because: only the host IDs of tasks of this simulation are named, which the supervisor's table has.
+
 - `pkg/ptrace/pids_linux.go`, `supervisor.translatePIDs`: native syscall naming a task by host ID.
   - Checked: no resource shared outside the supervised process tree is modified.
   - Safe because: only IDs of supervised tasks resolve (outside --pid=host, which asks for host IDs by design).
-
-- `pkg/ptrace/pids_linux.go`, `supervisor.userPriority`: native syscall naming a task by host ID.
-  - Checked: no resource shared outside the supervised process tree is modified.
-  - Safe because: only the host IDs of tasks of this simulation are named, which the supervisor's table has.
 
 - `pkg/ptrace/process_linux.go`, `detachKilled`: native PTRACE_DETACH of a supervised task, by the supervisor that traces it.
   - Checked: only tasks of the simulation are touched.

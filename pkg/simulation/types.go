@@ -459,6 +459,9 @@ func (t *TracedThread) ExitRequested() bool { return t.exitRequested }
 type PendingPID struct {
 	Addr  uintptr
 	Group bool
+	// Owner says that the ID is the owner of a descriptor's signals, which is a group where the structure at TypeAddr (an f_owner_ex) says it is one.
+	Owner    bool
+	TypeAddr uintptr
 }
 
 // PendingExec is what the supervisor must know of the image an execve will run.

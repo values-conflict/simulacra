@@ -51,7 +51,11 @@ func TestMain(m *testing.M) {
 	// Bootstrap must be the first call: if _SIMULACRA_FUNC is set this process
 	// is a re-exec'd guest worker and Bootstrap will dispatch and os.Exit.
 	supervisor.Bootstrap()
-	os.Exit(m.Run())
+	code := m.Run()
+	if helperExit >= 0 { // this is the helper of a test that needs a terminal, whose status is its guest's
+		code = helperExit
+	}
+	os.Exit(code)
 }
 
 // newRT returns a Runtime suitable for integration tests, with the host's tree read-only, as `--read-only` has it: a run with no flag changes the host's own files, and these tests, which run their guests as the user who runs them (root, on a runner), are not to.

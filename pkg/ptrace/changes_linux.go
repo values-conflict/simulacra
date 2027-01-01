@@ -209,6 +209,12 @@ func (s *supervisor) handleIoctl(ctx *simulation.SyscallCtx, regs *ptraceRegs) {
 	cmd := uint32(ctx.Args[1])
 	kind := byte(cmd >> 8)
 	switch {
+	case cmd == unix.TIOCGPGRP || cmd == unix.TIOCGSID: // the terminal's foreground group and its session, which the kernel reports by the host's numbers
+		ctx.Thread.PendingPID = &simulation.PendingPID{Addr: ctx.Args[2], Group: true}
+		return
+	case cmd == unix.TIOCSPGRP:
+		s.substituteGroup(ctx, regs, ctx.Args[2], true)
+		return
 	case fileQueries[cmd] || kind == ttyIoctlType || kind == socketIoctlType:
 		return
 	case bytes.IndexByte(filesystemIoctlTypes, kind) >= 0:

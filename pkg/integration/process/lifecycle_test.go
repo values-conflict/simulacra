@@ -465,7 +465,7 @@ func TestInitialProcessStatus(t *testing.T) {
 	}
 }
 
-// fnPrioritySelectors verifies that group priority selectors are refused, and that a user selector is over the guest's own tasks, of which there are none of the user it names (the host's users are not the guest's to reach: see TestUserPriority for the user that has them).  Every ID used matches nothing, so a regression is harmless to the host.
+// fnPrioritySelectors verifies that a group selector and a user selector are over the guest's own tasks, of which there are none in the group or of the user that it names (the host's users and groups are not the guest's to reach: see TestUserPriority and TestGroupPriority for the ones that have them).  Every ID used matches nothing, so a regression is harmless to the host.
 var fnPrioritySelectors = supervisor.RegisterFunc("proc/priority_selectors", func() error {
 	const nobody = 0x3ffffff0
 	calls := []struct {
@@ -475,10 +475,10 @@ var fnPrioritySelectors = supervisor.RegisterFunc("proc/priority_selectors", fun
 		want      syscall.Errno
 		extraArgs uintptr
 	}{
-		{"setpriority(PRIO_PGRP)", syscall.SYS_SETPRIORITY, 1, syscall.EPERM, 0},
+		{"setpriority(PRIO_PGRP)", syscall.SYS_SETPRIORITY, 1, syscall.ESRCH, 0},
 		{"setpriority(PRIO_USER)", syscall.SYS_SETPRIORITY, 2, syscall.ESRCH, 0},
 		{"getpriority(PRIO_USER)", syscall.SYS_GETPRIORITY, 2, syscall.ESRCH, 0},
-		{"ioprio_set(IOPRIO_WHO_PGRP)", unix.SYS_IOPRIO_SET, 2, syscall.EPERM, 2<<13 | 4},
+		{"ioprio_set(IOPRIO_WHO_PGRP)", unix.SYS_IOPRIO_SET, 2, syscall.ESRCH, 2<<13 | 4},
 		{"ioprio_set(IOPRIO_WHO_USER)", unix.SYS_IOPRIO_SET, 3, syscall.ESRCH, 2<<13 | 4},
 		{"ioprio_get(IOPRIO_WHO_USER)", unix.SYS_IOPRIO_GET, 3, syscall.ESRCH, 0},
 		{"setpriority(bad selector)", syscall.SYS_SETPRIORITY, 99, syscall.EINVAL, 0},
