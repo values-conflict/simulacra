@@ -57,6 +57,18 @@ static int uname_release_is(const char *text) {
 	return uname(&u) == 0 && !strncmp(text, u.release, strlen(u.release));
 }
 
+/* the number of white-space separated words of a line */
+static int words(const char *line) {
+	int n = 0;
+	for (const char *p = line; *p;) {
+		while (*p == ' ' || *p == '\t' || *p == '\n') p++;
+		if (!*p) break;
+		n++;
+		while (*p && *p != ' ' && *p != '\t' && *p != '\n') p++;
+	}
+	return n;
+}
+
 static volatile int ready, release;
 static volatile long tid;
 
@@ -172,6 +184,34 @@ int main(int argc, char **argv) {
 	yes("cmdline-line", slurp("/proc/cmdline", text, sizeof text) > 1 && text[strlen(text) - 1] == '\n');
 	yes("filesystems-known", slurp("/proc/filesystems", text, sizeof text) > 0 && strstr(text, "\tproc\n") && strstr(text, "\ttmpfs\n"));
 	yes("osrelease-file", slurp("/proc/sys/kernel/osrelease", text, sizeof text) > 0 && uname_release_is(text));
+
+	/* the mounts: a line each of the form the kernel writes, with the root among them, and the same mounts in the other file */
+	{
+		FILE *f = fopen("/proc/self/mountinfo", "r");
+		char line[4096];
+		int lines = 0, whole = 0, root = 0;
+		while (f && fgets(line, sizeof line, f)) {
+			int id, parent, major, minor;
+			char rootdir[512], point[512];
+			char *sep = strstr(line, " - ");
+			lines++;
+			if (sep && sscanf(line, "%d %d %d:%d %511s %511s", &id, &parent, &major, &minor, rootdir, point) == 6 && words(sep + 3) == 3) whole++;
+			if (sep && !strcmp(point, "/")) root = 1;
+		}
+		if (f) fclose(f);
+		yes("mountinfo-lines", lines > 0 && whole == lines);
+		yes("mountinfo-root", root);
+		f = fopen("/proc/self/mounts", "r");
+		int mounts = 0, six = 0;
+		while (f && fgets(line, sizeof line, f)) {
+			mounts++;
+			size_t n = strlen(line);
+			if (words(line) == 6 && n > 5 && !strcmp(line + n - 5, " 0 0\n")) six++;
+		}
+		if (f) fclose(f);
+		yes("mounts-lines", mounts > 0 && six == mounts);
+		yes("mounts-link", readlink("/proc/mounts", text, sizeof text) == 11 && !strncmp(text, "self/mounts", 11));
+	}
 
 	/* a child, and a thread: named by the number that the calls give them */
 	int hold[2];

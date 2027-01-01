@@ -5,7 +5,9 @@
 package ptrace
 
 import (
+	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"syscall"
 
@@ -53,6 +55,14 @@ func (s *supervisor) procFileData(ctx *simulation.SyscallCtx, f *vfs.ProcFile) (
 	if !ok || target.Ended() { // gone since it was found
 		return nil, syscall.ENOENT
 	}
+	task := target.ProcTask()
+	task.Running = target == ctx.Process // the reader is running, whatever the host says of a task that the supervisor has stopped to answer
+	switch f.Name {                      // the mounts are the simulation's, and nothing of the host's
+	case "mounts":
+		return proc.Mounts(s.mountTable(ctx.Sim, target)), 0
+	case "mountinfo":
+		return proc.MountInfo(s.mountTable(ctx.Sim, target)), 0
+	}
 	// ISOLATION: read of the host's /proc for one supervised task.
 	// Checked against: the supervisor file access rule -- the path is the host's name for a task of the guest's own PID namespace, which the VFS made from the number that the guest named, and not from guest input.
 	// Safe because: nothing is modified, and what is read is rewritten to the guest's own values before the guest has any of it.
@@ -60,8 +70,6 @@ func (s *supervisor) procFileData(ctx *simulation.SyscallCtx, f *vfs.ProcFile) (
 	if err != nil {
 		return nil, vfs.ErrnoOf(err)
 	}
-	task := target.ProcTask()
-	task.Running = target == ctx.Process // the reader is running, whatever the host says of a task that the supervisor has stopped to answer
 	pgid, _ := syscall.Getpgid(target.HostPID())
 	sid, _ := unix.Getsid(target.HostPID())
 	task.PGID, task.SID = virtualGroup(ns, pgid), virtualGroup(ns, sid)
@@ -123,4 +131,84 @@ func sealedFile(data []byte) (*os.File, error) {
 		return nil, err
 	}
 	return file, nil
+}
+
+// mountTable is the mounts that the task sees: those whose point is under the task's root, with their points as seen from it, each after the one that it is on.
+func (s *supervisor) mountTable(sim *simulation.Simulation, task *simulation.Process) []proc.Mount {
+	root := task.Root()
+	all := sim.VFS.Mounts()
+	sort.SliceStable(all, func(i, j int) bool { // a mount is made on one that is there already, and the kernel lists them in the order they were made: the table of the simulation is not in that order (/dev is put in last)
+		if di, dj := strings.Count(all[i].Target, "/"), strings.Count(all[j].Target, "/"); di != dj {
+			return di < dj
+		}
+		return all[i].ID < all[j].ID
+	})
+	var out []proc.Mount
+	for _, m := range all {
+		point := seenFromRoot(root, m.Target)
+		if strings.HasPrefix(point, "(unreachable)") {
+			continue // the kernel does not list what is not under the root of the reader
+		}
+		fsType, source := mountNames(m)
+		out = append(out, proc.Mount{
+			ID: int(m.ID), Parent: int(parentMount(all, m)), Dev: mountDevice(sim.VFS, m), Root: "/", Point: point,
+			ReadOnly: m.ReadOnly || len(m.Layers) > 0 && m.WritableIndex() < 0,
+			NoSUID:   m.NoSUID, NoDev: m.NoDev, NoExec: m.NoExec,
+			FSType: fsType, Source: source,
+		})
+	}
+	return out
+}
+
+// parentMount is the number of the mount that m is on: the one whose point is the longest that is above its own, or at it and older (zero for the root's, whose parent is no mount of the table).
+func parentMount(all []*vfs.Mount, m *vfs.Mount) uint64 {
+	var parent *vfs.Mount
+	for _, o := range all {
+		if o == m || !vfs.PathIsUnder(o.Target, m.Target) || len(o.Target) == len(m.Target) && o.ID > m.ID {
+			continue
+		}
+		if parent == nil || len(o.Target) > len(parent.Target) || len(o.Target) == len(parent.Target) && o.ID > parent.ID {
+			parent = o
+		}
+	}
+	if parent == nil {
+		return 0
+	}
+	return parent.ID
+}
+
+// mountDevice is the "major:minor" that a mount says of its filesystem: the device that the files of it have, and for a filesystem with none (the synthetic ones) a number of its own out of the range that the kernel gives its anonymous devices, which starts at 0:40 here.
+func mountDevice(v *vfs.VirtualFS, m *vfs.Mount) string {
+	if r, err := v.Resolve(m.Target, vfs.ResolveOpts{Follow: true}); err == nil {
+		if st, err := r.StatT(); err == nil && st.Dev != 0 {
+			return fmt.Sprintf("%d:%d", unix.Major(st.Dev), unix.Minor(st.Dev))
+		}
+	}
+	return fmt.Sprintf("0:%d", 40+m.ID)
+}
+
+// mountNames are the type of the filesystem of a mount, and what it is said to be mounted from: a tree of layers is an overlay, and a directory of the host is the type that the host says it is, from nowhere in particular.
+func mountNames(m *vfs.Mount) (fsType, source string) {
+	switch {
+	case m.FSType == vfs.FSTypeProc || m.FSType == vfs.FSTypeDevtmpfs || m.FSType == vfs.FSTypeTmpfs:
+		return string(m.FSType), string(m.FSType)
+	case len(m.Layers) != 1 || m.Layers[0].IsMem():
+		return "overlay", "overlay"
+	}
+	var st unix.Statfs_t
+	// ISOLATION: statfs of a directory that a mount of the simulation is made of.
+	// Checked against: the supervisor file access rule -- the path is the directory of a layer that the user gave, or the host's own root.
+	// Safe because: nothing is modified, and only the type of the filesystem is taken from it.
+	if dir := m.Layers[0].Backend.Dir(); unix.Statfs(dir, &st) == nil {
+		if name, ok := filesystemTypes[uint64(uint32(st.Type))]; ok {
+			return name, "none"
+		}
+	}
+	return "unknown", "none"
+}
+
+// filesystemTypes are the names of the filesystems that a host is commonly on, by the magic number that statfs gives them.
+var filesystemTypes = map[uint64]string{
+	0xEF53: "ext4", 0x58465342: "xfs", 0x9123683E: "btrfs", 0x01021994: "tmpfs", 0x794c7630: "overlay", 0x2fc12fc1: "zfs",
+	0x65735546: "fuse", 0x6969: "nfs", 0x73717368: "squashfs", 0x858458f6: "ramfs", 0x4d44: "vfat", 0xF2F52010: "f2fs",
 }

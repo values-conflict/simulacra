@@ -322,3 +322,6 @@ func (v *VirtualFS) Close() error {
 	}
 	return first
 }
+
+// PathIsUnder reports whether the path p is the mount target t or below it.
+func PathIsUnder(t, p string) bool { return pathMatches(t, p) }

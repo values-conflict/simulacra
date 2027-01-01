@@ -420,3 +420,59 @@ int main(void) {
 }
 `)
 }
+
+// The mounts that a guest reads are the simulation's: its root and the ones it was given, the synthetic /dev and /proc with the read-only directories below it, each on the mount that it is on, and the host's own (its /sys, its /run) are not there; and a tmpfs that the guest mounts is listed while it is mounted, on the mount it is made on, and is gone from the lists when it is not.
+func TestProcMountsAreTheSimulations(t *testing.T) {
+	runCGuestIn(t, simulation.Config{VirtualUID: 0, VirtualGID: 0, Mounts: []simulation.MountSpec{simulation.TmpfsMount("/mnt")}}, procHelpers+`
+#include <sys/mount.h>
+
+/* the line of mountinfo whose mount point is point, and its fields: id, parent, and the type that follows the separator */
+static int entry(const char *file, const char *point, int *id, int *parent, char *type, char *options) {
+	FILE *f = fopen(file, "r");
+	char line[1024];
+	int found = 0;
+	while (f && fgets(line, sizeof line, f)) {
+		char dev[32], root[256], at[256], opts[128], sep[8], fs[64];
+		int i, p;
+		if (sscanf(line, "%d %d %31s %255s %255s %127s %7s %63s", &i, &p, dev, root, at, opts, sep, fs) == 8 && !strcmp(sep, "-") && !strcmp(at, point)) {
+			*id = i; *parent = p; strcpy(type, fs); strcpy(options, opts);
+			found = 1;
+		}
+	}
+	if (f) fclose(f);
+	return found;
+}
+
+int main(void) {
+	int id, parent, mnt;
+	char type[64], options[128], text[8192];
+
+	CHECK(1, entry("/proc/self/mountinfo", "/", &id, &parent, type, options) && parent == 0);
+	CHECK(2, entry("/proc/self/mountinfo", "/proc", &id, &parent, type, options) && !strcmp(type, "proc"));
+	CHECK(3, entry("/proc/self/mountinfo", "/proc/sys", &id, &parent, type, options) && !strcmp(type, "proc") && !strncmp(options, "ro,", 3) && strstr(options, "nosuid,nodev,noexec"));
+	int proc_id = id;
+	CHECK(4, entry("/proc/self/mountinfo", "/proc/sys", &id, &parent, type, options) && parent != 0);
+	CHECK(5, entry("/proc/self/mountinfo", "/dev", &id, &parent, type, options) && !strcmp(type, "devtmpfs") && !strncmp(options, "rw,", 3));
+	int dev_id = id;
+	CHECK(6, entry("/proc/self/mountinfo", "/dev/shm", &id, &parent, type, options) && !strcmp(type, "tmpfs") && parent == dev_id);
+	CHECK(7, entry("/proc/self/mountinfo", "/mnt", &mnt, &parent, type, options) && !strcmp(type, "tmpfs"));
+	CHECK(8, !entry("/proc/self/mountinfo", "/sys", &id, &parent, type, options) && !entry("/proc/self/mountinfo", "/run", &id, &parent, type, options));
+	(void)proc_id;
+
+	/* a tmpfs that the guest mounts is on the mount it is made in, is listed as it is mounted, and goes when it is unmounted */
+	CHECK(10, mkdir("/mnt/x", 0755) == 0 && mount("none", "/mnt/x", "tmpfs", MS_NOSUID, "size=1m") == 0);
+	CHECK(11, entry("/proc/self/mountinfo", "/mnt/x", &id, &parent, type, options) && !strcmp(type, "tmpfs") && parent == mnt && strstr(options, "nosuid"));
+	CHECK(12, slurp("/proc/self/mounts", text, sizeof text) > 0 && strstr(text, " /mnt/x tmpfs rw,nosuid,"));
+	CHECK(13, slurp("/proc/mounts", text, sizeof text) > 0 && strstr(text, " /mnt/x tmpfs "));
+	CHECK(14, umount("/mnt/x") == 0);
+	CHECK(15, !entry("/proc/self/mountinfo", "/mnt/x", &id, &parent, type, options));
+	CHECK(16, slurp("/proc/self/mounts", text, sizeof text) > 0 && !strstr(text, " /mnt/x "));
+
+	/* a file of the task, read by another as it is the other's: the same mounts */
+	struct stat sb;
+	CHECK(17, stat("/proc/self/mountinfo", &sb) == 0 && S_ISREG(sb.st_mode) && (sb.st_mode & 0777) == 0444);
+	CHECK(18, entry("/proc/1/mountinfo", "/dev/shm", &id, &parent, type, options));
+	return 0;
+}
+`)
+}

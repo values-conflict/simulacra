@@ -5,12 +5,15 @@ package ptrace
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 
+	"github.com/values-conflict/simulacra/pkg/proc"
 	"github.com/values-conflict/simulacra/pkg/simulation"
 	"github.com/values-conflict/simulacra/pkg/vfs"
+	"golang.org/x/sys/unix"
 )
 
 // The file of a task is made from the host's file of the task, as the guest that reads it sees it, and is not there for a task that the namespace does not have, one that has ended (its number is in the tables until it is retired), or a host file that is gone.
@@ -93,5 +96,118 @@ func TestSystemFilesAreMade(t *testing.T) {
 	}
 	if got, errno := s.procFileData(ctx, &vfs.ProcFile{Name: "filesystems", System: true}); errno != 0 || !strings.Contains(string(got), "nodev\ttmpfs\n") {
 		t.Errorf("filesystems = %q, %d", got, errno)
+	}
+}
+
+// The mounts of a task are those of the simulation, each after the one it is on, with the parent of each the mount whose point is the longest above its own, the flags the mounts have, and the types that the filesystems are: what the host has mounted that the simulation has not is no part of them.
+func TestMountTable(t *testing.T) {
+	sim, err := simulation.NewSimulation(simulation.Config{ReadOnly: true, Mounts: []simulation.MountSpec{simulation.TmpfsMount("/mnt").WithMode(0o755)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sim.Close()
+	task := simulation.NewProcess(os.Getpid(), os.Getpid(), 1, sim.RootPIDNS, &simulation.SharedRlimits{}, &simulation.SharedCreds{})
+	s := &supervisor{sim: sim}
+	table := s.mountTable(sim, task)
+
+	byPoint := map[string]int{}
+	seen := map[int]bool{0: true}
+	for i, m := range table {
+		byPoint[m.Point] = i
+		if !seen[m.Parent] {
+			t.Errorf("%s is listed before the mount %d that it is on", m.Point, m.Parent)
+		}
+		seen[m.ID] = true
+		if m.Dev == "" || m.Root != "/" || m.FSType == "" || m.Source == "" {
+			t.Errorf("%+v is not a whole mount", m)
+		}
+	}
+	point := func(p string) proc.Mount {
+		i, ok := byPoint[p]
+		if !ok {
+			t.Fatalf("no mount at %s in %+v", p, table)
+		}
+		return table[i]
+	}
+	if root := point("/"); root.Parent != 0 {
+		t.Errorf("the root is on mount %d, want none", root.Parent)
+	}
+	if got, want := point("/dev/shm").Parent, point("/dev").ID; got != want {
+		t.Errorf("/dev/shm is on %d, want /dev's %d", got, want)
+	}
+	if got, want := point("/proc/sys").Parent, point("/proc").ID; got != want {
+		t.Errorf("/proc/sys is on %d, want /proc's %d", got, want)
+	}
+	if m := point("/mnt"); m.FSType != "tmpfs" || m.Source != "tmpfs" || m.Parent != point("/").ID {
+		t.Errorf("/mnt = %+v, want a tmpfs on the root", m)
+	}
+	if m := point("/proc/sys"); m.FSType != "proc" || !m.ReadOnly || !m.NoSUID || !m.NoDev || !m.NoExec {
+		t.Errorf("/proc/sys = %+v, want a read-only proc mount that allows nothing", m)
+	}
+	if m := point("/dev"); m.FSType != "devtmpfs" || m.ReadOnly {
+		t.Errorf("/dev = %+v, want a devtmpfs that is written", m)
+	}
+	if _, listed := byPoint["/sys"]; listed {
+		t.Error("/sys, which the host has mounted and the simulation has not, is listed")
+	}
+
+	// a task whose root is below the others' points sees only what is under it, from it
+	under := simulation.NewProcess(os.Getpid()+1, os.Getpid()+1, 2, sim.RootPIDNS, &simulation.SharedRlimits{}, &simulation.SharedCreds{})
+	under.SetRoot("/proc")
+	var seenFromProc []string
+	for _, m := range s.mountTable(sim, under) {
+		seenFromProc = append(seenFromProc, m.Point)
+	}
+	if !slices.Contains(seenFromProc, "/") || !slices.Contains(seenFromProc, "/sys") || slices.Contains(seenFromProc, "/mnt") || slices.Contains(seenFromProc, "/dev") {
+		t.Errorf("mounts seen from /proc = %v, want the root and /sys of it only", seenFromProc)
+	}
+}
+
+// A filesystem of the host is named by its magic number, and one that is not known is unknown.
+func TestMountNames(t *testing.T) {
+	sim, err := simulation.NewSimulation(simulation.Config{ReadOnly: true, InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sim.Close()
+	for _, m := range sim.VFS.Mounts() {
+		if m.Target != "/" {
+			continue
+		}
+		if fsType, source := mountNames(m); fsType != "overlay" || source != "overlay" {
+			t.Errorf("a root of an in-memory layer over the host's = %s from %s, want an overlay", fsType, source)
+		}
+	}
+	plain, err := simulation.NewSimulation(simulation.Config{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Close()
+	for _, m := range plain.VFS.Mounts() {
+		if m.Target != "/" {
+			continue
+		}
+		want := "unknown"
+		var st unix.Statfs_t
+		if unix.Statfs("/", &st) == nil && filesystemTypes[uint64(uint32(st.Type))] != "" {
+			want = filesystemTypes[uint64(uint32(st.Type))]
+		}
+		if fsType, source := mountNames(m); fsType != want || source != "none" {
+			t.Errorf("the host's root = %s from %s, want %s from nowhere in particular", fsType, source, want)
+		}
+	}
+	if len(filesystemTypes) == 0 || filesystemTypes[0xEF53] != "ext4" {
+		t.Error("the table of filesystem types does not name ext4")
+	}
+	// a filesystem that the table does not know is unknown, and not a guess
+	known := filesystemTypes
+	filesystemTypes = map[uint64]string{}
+	defer func() { filesystemTypes = known }()
+	for _, m := range plain.VFS.Mounts() {
+		if m.Target == "/" {
+			if fsType, source := mountNames(m); fsType != "unknown" || source != "none" {
+				t.Errorf("a filesystem that is not in the table = %s from %s, want unknown", fsType, source)
+			}
+		}
 	}
 }

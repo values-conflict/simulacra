@@ -2,7 +2,7 @@
 
 Every place where the supervisor uses a resource of the host that guests share, or that a guest's choice could reach, carries an `// ISOLATION:` comment next to it, which says what it uses, which invariant of [DESIGN.md](DESIGN.md)'s "The Isolation Invariant" it was checked against, and why it is safe.  This file is generated from those comments by `go generate` (`gen_isolation.go`): do not edit it, change the comment.  A comment that is missing a part, or cites an invariant that DESIGN.md does not have, makes the generation fail.
 
-69 places.
+70 places.
 
 ## the isolation invariant
 
@@ -243,6 +243,10 @@ Every place where the supervisor uses a resource of the host that guests share, 
 - `pkg/ptrace/process_linux.go`, `tracedByUs`: read of the host's /proc for one task.
   - Checked: the path is built from a task ID that a ptrace event gave.
   - Safe because: nothing is modified, and what is read, who traces the task, decides only whether the event is taken for a new task of the simulation.
+
+- `pkg/ptrace/procfiles_linux.go`, `mountNames`: statfs of a directory that a mount of the simulation is made of.
+  - Checked: the path is the directory of a layer that the user gave, or the host's own root.
+  - Safe because: nothing is modified, and only the type of the filesystem is taken from it.
 
 - `pkg/ptrace/procfiles_linux.go`, `supervisor.procFileData`: read of the host's /proc for one supervised task.
   - Checked: the path is the host's name for a task of the guest's own PID namespace, which the VFS made from the number that the guest named, and not from guest input.

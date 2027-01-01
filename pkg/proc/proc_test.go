@@ -173,3 +173,30 @@ func TestName(t *testing.T) {
 		t.Errorf("empty name = %q", got)
 	}
 }
+
+// A mount is a line of each file in the form that the kernel writes it: numbers, the filesystem's device, the root and the point, the flags, the separator and the filesystem's own type, source and options, with a name that has a space or a backslash in it written in octal.
+func TestMountFiles(t *testing.T) {
+	mounts := []Mount{
+		{ID: 1, Dev: "0:41", Root: "/", Point: "/", FSType: "overlay", Source: "overlay"},
+		{ID: 2, Parent: 1, Dev: "0:5", Root: "/", Point: "/dev", NoSUID: true, NoExec: true, FSType: "devtmpfs", Source: "devtmpfs"},
+		{ID: 3, Parent: 1, Dev: "0:46", Root: "/", Point: "/proc/sys", ReadOnly: true, NoSUID: true, NoDev: true, NoExec: true, FSType: "proc", Source: "proc"},
+		{ID: 4, Parent: 1, Dev: "8:1", Root: "/a b", Point: `/mnt/x y\z`, FSType: "ext4", Source: "none"},
+	}
+	wantInfo := "1 0 0:41 / / rw,relatime - overlay overlay rw\n" +
+		"2 1 0:5 / /dev rw,nosuid,noexec,relatime - devtmpfs devtmpfs rw\n" +
+		"3 1 0:46 / /proc/sys ro,nosuid,nodev,noexec,relatime - proc proc ro\n" +
+		"4 1 8:1 /a\\040b /mnt/x\\040y\\134z rw,relatime - ext4 none rw\n"
+	if got := string(MountInfo(mounts)); got != wantInfo {
+		t.Errorf("mountinfo:\n%s\nwant:\n%s", got, wantInfo)
+	}
+	wantMounts := "overlay / overlay rw,relatime 0 0\n" +
+		"devtmpfs /dev devtmpfs rw,nosuid,noexec,relatime 0 0\n" +
+		"proc /proc/sys proc ro,nosuid,nodev,noexec,relatime 0 0\n" +
+		"none /mnt/x\\040y\\134z ext4 rw,relatime 0 0\n"
+	if got := string(Mounts(mounts)); got != wantMounts {
+		t.Errorf("mounts:\n%s\nwant:\n%s", got, wantMounts)
+	}
+	if len(MountInfo(nil)) != 0 || len(Mounts(nil)) != 0 {
+		t.Error("no mounts is an empty file")
+	}
+}

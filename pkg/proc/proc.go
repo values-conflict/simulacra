@@ -173,3 +173,66 @@ func Filesystems() []byte {
 
 // Name is the file of a name of a UTS namespace (`hostname`, `domainname` of the kernel's sysctl): the name and a newline.
 func Name(name string) []byte { return []byte(name + "\n") }
+
+// Mount is one mount of a task's view of the filesystem, as its `mountinfo` and `mounts` tell it.
+type Mount struct {
+	// ID is the mount's number, and Parent the number of the mount that it is on (zero if that is not in the table: the root's is).
+	ID, Parent int
+	// Dev is the "major:minor" of the filesystem's device.
+	Dev string
+	// Root is the directory of the filesystem that the mount is the root of, and Point is where it is mounted, as the task sees it from its own root.
+	Root, Point string
+	// ReadOnly, NoSUID, NoDev, NoExec are the flags of the mount.
+	ReadOnly, NoSUID, NoDev, NoExec bool
+	// FSType is the type of the filesystem, and Source what it was mounted from.
+	FSType, Source string
+}
+
+// options is the flags of the mount as the kernel writes them: the access, what is not allowed, and how the times are kept.
+func (m Mount) options() string {
+	opts := []string{"rw"}
+	if m.ReadOnly {
+		opts[0] = "ro"
+	}
+	for _, flag := range []struct {
+		set  bool
+		name string
+	}{{m.NoSUID, "nosuid"}, {m.NoDev, "nodev"}, {m.NoExec, "noexec"}} {
+		if flag.set {
+			opts = append(opts, flag.name)
+		}
+	}
+	return strings.Join(append(opts, "relatime"), ",")
+}
+
+// superOptions is the options of the filesystem itself: its access, which is the mount's unless another mount of it says otherwise.
+func (m Mount) superOptions() string {
+	if m.ReadOnly {
+		return "ro"
+	}
+	return "rw"
+}
+
+// mangle writes a name as the kernel does in these files, with the characters that would split a line or a field (space, tab, newline, backslash) as the octal of their value.
+func mangle(name string) string {
+	return strings.NewReplacer(" ", `\040`, "\t", `\011`, "\n", `\012`, `\`, `\134`).Replace(name)
+}
+
+// MountInfo is the file `mountinfo`: a line for each mount, in the order given.  No optional field is written: the propagation of a mount is not kept.
+func MountInfo(mounts []Mount) []byte {
+	var b strings.Builder
+	for _, m := range mounts {
+		fmt.Fprintf(&b, "%d %d %s %s %s %s - %s %s %s\n", m.ID, m.Parent, m.Dev, mangle(m.Root), mangle(m.Point), m.options(), m.FSType, mangle(m.Source), m.superOptions())
+	}
+	return []byte(b.String())
+}
+
+// Mounts is the file `mounts`: the same mounts, as the lines of a table of filesystems (source, point, type, options, and the two numbers that nothing uses).
+func Mounts(mounts []Mount) []byte {
+	var b strings.Builder
+	for _, m := range mounts {
+		// the options of the mount are those of the filesystem as well, as the kernel writes them here
+		fmt.Fprintf(&b, "%s %s %s %s 0 0\n", mangle(m.Source), mangle(m.Point), m.FSType, m.options())
+	}
+	return []byte(b.String())
+}
